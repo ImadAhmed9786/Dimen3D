@@ -74,6 +74,67 @@ class SlotFeature(BaseModel):
     depth: Optional[float] = None  # None = through-slot
 
 
+class SketchEntity(BaseModel):
+    """2D parametric sketch primitive in local sketch-plane coordinates (mm)."""
+    id: str = ""
+    kind: Literal["line", "rect", "circle", "arc", "slot"]
+    # Line / Arc endpoints
+    x1: Optional[float] = None
+    y1: Optional[float] = None
+    x2: Optional[float] = None
+    y2: Optional[float] = None
+    xm: Optional[float] = None  # 3-point arc midpoint
+    ym: Optional[float] = None
+    # Rect / Circle / Slot center & dimensions
+    cx: float = 0.0
+    cy: float = 0.0
+    w: Optional[float] = None
+    h: Optional[float] = None
+    r: Optional[float] = None
+    length: Optional[float] = None
+    width: Optional[float] = None
+    angle_deg: float = 0.0
+
+
+class SketchConstraint(BaseModel):
+    """Geometric / dimensional constraint applied before B-Rep profile construction."""
+    id: str = ""
+    kind: Literal["horizontal", "vertical", "equal", "concentric", "fix_center", "distance"]
+    entity_id: str
+    target_id: Optional[str] = None
+    value: Optional[float] = None
+
+
+class SketchPlaneRef(BaseModel):
+    """Reference plane or selected B-Rep planar face frame for a sketch or hole."""
+    kind: Literal["plane", "face"] = "plane"
+    plane: Literal["XY", "XZ", "YZ"] = "XY"
+    offset: float = 0.0
+    # Optional dynamic face attachment so editing parent length/width/height keeps child attached!
+    auto_face_side: Optional[Literal["+X", "-X", "+Y", "-Y", "+Z", "-Z"]] = None
+    # Face-frame vectors in world CAD mm (Z-up)
+    origin: List[float] = Field(default_factory=lambda: [0.0, 0.0, 0.0])
+    normal: List[float] = Field(default_factory=lambda: [0.0, 0.0, 1.0])
+    x_dir: List[float] = Field(default_factory=lambda: [1.0, 0.0, 0.0])
+    face_id: Optional[int] = None
+
+
+class CadOperation(BaseModel):
+    """Genuine parametric OpenCASCADE modeling operation applied after the base solid."""
+    id: str
+    name: str
+    op_type: Literal[
+        "extrude_boss", "extrude_cut", "revolve_boss", "revolve_cut",
+        "hole", "fillet", "chamfer", "linear_pattern", "circular_pattern", "transform",
+    ]
+    suppressed: bool = False
+    sketch_plane: Optional[SketchPlaneRef] = None
+    entities: List[SketchEntity] = Field(default_factory=list)
+    constraints: List[SketchConstraint] = Field(default_factory=list)
+    parent_op_id: Optional[str] = None
+    params: Dict[str, Any] = Field(default_factory=dict)
+
+
 class ParametricModelSpec(BaseModel):
     """Editable parametric CAD recipe executed by the genuine OpenCASCADE kernel."""
     part_type: Literal[
@@ -144,6 +205,8 @@ class ParametricModelSpec(BaseModel):
     # Explicit features
     holes: List[HoleFeature] = Field(default_factory=list)
     slots: List[SlotFeature] = Field(default_factory=list)
+    # Post-generation parametric CAD feature history (sketches, bosses, cuts, revolves, holes, fillets, patterns, transforms)
+    operations: List[CadOperation] = Field(default_factory=list)
 
 
 class VerifyDimensionsRequest(BaseModel):
@@ -159,7 +222,11 @@ class ReconstructRequest(BaseModel):
 
 
 class ExportRequest(BaseModel):
-    format: Literal["step", "iges", "stl", "sldprt"]
+    format: Literal["step", "iges", "stl", "dxf", "sldprt"]
+
+
+class OperationMoveRequest(BaseModel):
+    direction: Literal["up", "down"]
 
 
 class ExportRecordResponse(BaseModel):
@@ -202,6 +269,9 @@ class ConversionDetail(ConversionSummary):
     cad_result: Optional[Dict[str, Any]] = None
     report: Optional[Dict[str, Any]] = None
     exports: List[ExportRecordResponse] = Field(default_factory=list)
+    undo_count: int = 0
+    redo_count: int = 0
+    last_history_label: Optional[str] = None
 
 
 class SettingsUpdate(BaseModel):

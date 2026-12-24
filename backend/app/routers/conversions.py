@@ -15,10 +15,12 @@ from app.config import PREVIEW_DIR, UPLOAD_DIR, settings
 from app.database import get_db
 from app.models import Conversion, Project
 from app.schemas import (
+    CadOperation,
     ConversionDetail,
     ConversionSummary,
     EstimateMissingRequest,
     ExportRecordResponse,
+    OperationMoveRequest,
     ParametricModelSpec,
     PdfBreakdownPageRequest,
     PdfBreakdownRequest,
@@ -74,6 +76,28 @@ def _to_summary(c: Conversion) -> ConversionSummary:
     )
 
 
+def _get_history(c: Conversion) -> dict:
+    if not c.history_json:
+        return {"past": [], "future": []}
+    try:
+        obj = json.loads(c.history_json)
+        return {"past": list(obj.get("past", [])), "future": list(obj.get("future", []))}
+    except Exception:
+        return {"past": [], "future": []}
+
+
+def _push_undo(c: Conversion, label: str, prev_params: Optional[dict] = None) -> None:
+    snap_params = prev_params if prev_params is not None else (json.loads(c.parameters_json) if c.parameters_json else None)
+    if not snap_params:
+        return
+    hist = _get_history(c)
+    hist["past"].append({"label": label, "parameters": snap_params})
+    if len(hist["past"]) > 40:
+        hist["past"] = hist["past"][-40:]
+    hist["future"] = []
+    c.history_json = json.dumps(hist)
+
+
 def _to_detail(c: Conversion) -> ConversionDetail:
     exports = [
         ExportRecordResponse(
@@ -89,6 +113,7 @@ def _to_detail(c: Conversion) -> ConversionDetail:
         )
         for e in c.exports
     ]
+    hist = _get_history(c)
     return ConversionDetail(
         id=c.id,
         project_id=c.project_id,
@@ -111,6 +136,9 @@ def _to_detail(c: Conversion) -> ConversionDetail:
         cad_result=json.loads(c.cad_result_json) if c.cad_result_json else None,
         report=json.loads(c.report_json) if c.report_json else None,
         exports=exports,
+        undo_count=len(hist["past"]),
+        redo_count=len(hist["future"]),
+        last_history_label=hist["past"][-1]["label"] if hist["past"] else None,
     )
 
 
@@ -1044,6 +1072,8 @@ def reconstruct_3d_model(
 
     try:
         spec: ParametricModelSpec = payload.parameters
+        if c.parameters_json and json.loads(c.parameters_json) != spec.model_dump():
+            _push_undo(c, "Parameter Edit")
         if payload.dimensions is not None:
             c.dimensions_json = json.dumps([d.model_dump() for d in payload.dimensions])
 
@@ -1056,6 +1086,157 @@ def reconstruct_3d_model(
         c.error_message = str(exc)
         db.commit()
         raise HTTPException(status_code=500, detail=f"CAD reconstruction failed: {exc}")
+
+
+def _load_spec_or_400(c: Conversion) -> ParametricModelSpec:
+    if not c.parameters_json:
+        raise HTTPException(status_code=400, detail="No base parametric CAD model exists yet. Generate the 3D model first.")
+    return ParametricModelSpec(**json.loads(c.parameters_json))
+
+
+@router.post("/{conversion_id}/operations", response_model=ConversionDetail)
+def add_cad_operation(
+    conversion_id: str,
+    op: CadOperation,
+    db: Session = Depends(get_db),
+):
+    """Append a genuine parametric CAD operation (sketch extrude/cut/revolve, hole, fillet, chamfer, pattern, transform)."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    if not op.id:
+        op.id = f"op_{uuid.uuid4().hex[:8]}"
+    _push_undo(c, f"Add {op.name}")
+    spec.operations.append(op)
+    try:
+        _run_reconstruct(c, spec, db)
+        return _to_detail(c)
+    except Exception as exc:
+        logger.exception("Add operation failed for %s", conversion_id)
+        raise HTTPException(status_code=422, detail=f"Operation failed: {exc}")
+
+
+@router.put("/{conversion_id}/operations/{op_id}", response_model=ConversionDetail)
+def update_cad_operation(
+    conversion_id: str,
+    op_id: str,
+    op: CadOperation,
+    db: Session = Depends(get_db),
+):
+    """Edit an existing parametric operation or sketch and rebuild dependent B-Rep geometry."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    idx = next((i for i, existing in enumerate(spec.operations) if existing.id == op_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail=f"Operation '{op_id}' not found.")
+    _push_undo(c, f"Edit {op.name}")
+    op.id = op_id
+    spec.operations[idx] = op
+    try:
+        _run_reconstruct(c, spec, db)
+        return _to_detail(c)
+    except Exception as exc:
+        logger.exception("Update operation failed for %s/%s", conversion_id, op_id)
+        raise HTTPException(status_code=422, detail=f"Operation update failed: {exc}")
+
+
+@router.delete("/{conversion_id}/operations/{op_id}", response_model=ConversionDetail)
+def delete_cad_operation(
+    conversion_id: str,
+    op_id: str,
+    db: Session = Depends(get_db),
+):
+    """Remove an operation from the feature tree and rebuild the B-Rep solid."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    target = next((o for o in spec.operations if o.id == op_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"Operation '{op_id}' not found.")
+    _push_undo(c, f"Delete {target.name}")
+    spec.operations = [o for o in spec.operations if o.id != op_id and o.parent_op_id != op_id]
+    _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/operations/{op_id}/toggle", response_model=ConversionDetail)
+def toggle_cad_operation(
+    conversion_id: str,
+    op_id: str,
+    db: Session = Depends(get_db),
+):
+    """Suppress or unsuppress an operation in the feature manager tree."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    target = next((o for o in spec.operations if o.id == op_id), None)
+    if not target:
+        raise HTTPException(status_code=404, detail=f"Operation '{op_id}' not found.")
+    _push_undo(c, f"{'Unsuppress' if target.suppressed else 'Suppress'} {target.name}")
+    target.suppressed = not target.suppressed
+    _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/operations/{op_id}/move", response_model=ConversionDetail)
+def move_cad_operation(
+    conversion_id: str,
+    op_id: str,
+    payload: OperationMoveRequest,
+    db: Session = Depends(get_db),
+):
+    """Reorder an operation up or down in the parametric feature tree and rebuild."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    idx = next((i for i, o in enumerate(spec.operations) if o.id == op_id), None)
+    if idx is None:
+        raise HTTPException(status_code=404, detail=f"Operation '{op_id}' not found.")
+    swap_idx = idx - 1 if payload.direction == "up" else idx + 1
+    if 0 <= swap_idx < len(spec.operations):
+        _push_undo(c, f"Reorder {spec.operations[idx].name}")
+        spec.operations[idx], spec.operations[swap_idx] = spec.operations[swap_idx], spec.operations[idx]
+        _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/undo", response_model=ConversionDetail)
+def undo_cad_change(conversion_id: str, db: Session = Depends(get_db)):
+    """Revert to previous parametric model state and rebuild the OpenCASCADE solid."""
+    c = _get_or_404(conversion_id, db)
+    hist = _get_history(c)
+    if not hist["past"]:
+        raise HTTPException(status_code=400, detail="Nothing to undo.")
+    current_params = json.loads(c.parameters_json) if c.parameters_json else None
+    entry = hist["past"].pop()
+    if current_params:
+        hist["future"].append({"label": entry["label"], "parameters": current_params})
+    c.history_json = json.dumps(hist)
+    spec = ParametricModelSpec(**entry["parameters"])
+    _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/redo", response_model=ConversionDetail)
+def redo_cad_change(conversion_id: str, db: Session = Depends(get_db)):
+    """Re-apply an undone parametric model state and rebuild the OpenCASCADE solid."""
+    c = _get_or_404(conversion_id, db)
+    hist = _get_history(c)
+    if not hist["future"]:
+        raise HTTPException(status_code=400, detail="Nothing to redo.")
+    current_params = json.loads(c.parameters_json) if c.parameters_json else None
+    entry = hist["future"].pop()
+    if current_params:
+        hist["past"].append({"label": entry["label"], "parameters": current_params})
+    c.history_json = json.dumps(hist)
+    spec = ParametricModelSpec(**entry["parameters"])
+    _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/auto-verify", response_model=ConversionDetail)
+def run_auto_verification(conversion_id: str, db: Session = Depends(get_db)):
+    """Run full CHECK A-F projection/section verification & discrepancy report against original drawing."""
+    c = _get_or_404(conversion_id, db)
+    spec = _load_spec_or_400(c)
+    _run_reconstruct(c, spec, db)
+    return _to_detail(c)
 
 
 @router.delete("/{conversion_id}")

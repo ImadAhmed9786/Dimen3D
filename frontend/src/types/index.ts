@@ -111,6 +111,101 @@ export interface SlotFeature {
   depth?: number | null;
 }
 
+export interface SketchEntity {
+  id: string;
+  kind: 'line' | 'rect' | 'circle' | 'arc' | 'slot';
+  x1?: number;
+  y1?: number;
+  x2?: number;
+  y2?: number;
+  xm?: number;
+  ym?: number;
+  cx: number;
+  cy: number;
+  w?: number;
+  h?: number;
+  r?: number;
+  length?: number;
+  width?: number;
+  angle_deg?: number;
+}
+
+export interface SketchConstraint {
+  id: string;
+  kind: 'horizontal' | 'vertical' | 'equal' | 'concentric' | 'fix_center' | 'distance';
+  entity_id: string;
+  target_id?: string;
+  value?: number;
+}
+
+export interface SketchPlaneRef {
+  kind: 'plane' | 'face';
+  plane: 'XY' | 'XZ' | 'YZ';
+  offset: number;
+  auto_face_side?: '+X' | '-X' | '+Y' | '-Y' | '+Z' | '-Z' | null;
+  origin: number[];
+  normal: number[];
+  x_dir: number[];
+  face_id?: number | null;
+}
+
+export type CadOpType =
+  | 'extrude_boss'
+  | 'extrude_cut'
+  | 'revolve_boss'
+  | 'revolve_cut'
+  | 'hole'
+  | 'fillet'
+  | 'chamfer'
+  | 'linear_pattern'
+  | 'circular_pattern'
+  | 'transform';
+
+export interface CadOperation {
+  id: string;
+  name: string;
+  op_type: CadOpType;
+  suppressed?: boolean;
+  sketch_plane?: SketchPlaneRef | null;
+  entities?: SketchEntity[];
+  constraints?: SketchConstraint[];
+  parent_op_id?: string | null;
+  params: Record<string, unknown>;
+}
+
+export interface TopologyFace {
+  id: number;
+  kind: 'plane' | 'cylinder' | 'cone' | 'other';
+  center: number[];
+  normal: number[];
+  x_dir: number[];
+  area: number;
+  radius?: number;
+  diameter?: number;
+}
+
+export interface TopologyEdge {
+  id: number;
+  kind: string;
+  length: number;
+  radius?: number;
+  center: number[];
+  start: number[];
+  end: number[];
+  pts: number[][];
+}
+
+export interface TopologyVertex {
+  id: number;
+  pos: number[];
+}
+
+export interface CadTopology {
+  faces: TopologyFace[];
+  edges: TopologyEdge[];
+  vertices: TopologyVertex[];
+}
+
 export interface ParametricModelSpec {
   part_type: PartType;
   part_name: string;
@@ -161,6 +256,7 @@ export interface ParametricModelSpec {
   hole_margin: number;
   holes: HoleFeature[];
   slots: SlotFeature[];
+  operations?: CadOperation[];
 }
 
 export interface CadFeatureNode {
@@ -168,17 +264,21 @@ export interface CadFeatureNode {
   name: string;
   type: string;
   parameters: Record<string, unknown>;
-  status: 'ok' | 'warning';
+  status: 'ok' | 'warning' | 'suppressed';
   note?: string;
+  editable?: boolean;
+  suppressed?: boolean;
 }
 
 export interface CadMesh {
   vertices: number[];
   indices: number[];
   edges: number[];
+  face_tri_ids?: number[];
   vertex_count: number;
   triangle_count: number;
   edge_segment_count: number;
+  topology?: CadTopology;
 }
 
 export interface SolidProperties {
@@ -213,7 +313,7 @@ export interface CadResult {
 export interface ExportRecord {
   id: string;
   conversion_id: string;
-  format: 'step' | 'iges' | 'stl' | 'sldprt';
+  format: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt';
   filename: string;
   file_size_bytes: number;
   is_native: boolean;
@@ -325,6 +425,9 @@ export interface ConversionDetail extends ConversionSummary {
   cad_result: CadResult | null;
   report: ValidationReport | null;
   exports: ExportRecord[];
+  undo_count?: number;
+  redo_count?: number;
+  last_history_label?: string | null;
 }
 
 export interface DashboardData {

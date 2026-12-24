@@ -33,9 +33,9 @@ def perform_export(
             )
         return _export_native_solidworks(conversion_id, spec)
 
-    ext_map = {"step": ".step", "iges": ".igs", "stl": ".stl"}
+    ext_map = {"step": ".step", "iges": ".igs", "stl": ".stl", "dxf": ".dxf"}
     if fmt not in ext_map:
-        raise ExportError(f"Unsupported export format '{fmt}'. Supported: step, iges, stl, sldprt.")
+        raise ExportError(f"Unsupported export format '{fmt}'. Supported: step, iges, stl, dxf, sldprt.")
 
     safe_stem = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in spec.part_name)[:40] or "dimen3d_part"
     filename = f"{safe_stem}_{conversion_id[:8]}{ext_map[fmt]}"
@@ -73,6 +73,10 @@ def _validate_exported_file(path: Path, fmt: str) -> bool:
         return len(head) >= 80
     if fmt == "stl":
         return path.stat().st_size >= 84
+    if fmt == "dxf":
+        import ezdxf
+        doc = ezdxf.readfile(str(path))
+        return len(list(doc.modelspace())) > 0
     return False
 
 

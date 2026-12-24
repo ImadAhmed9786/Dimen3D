@@ -55,6 +55,7 @@ class Conversion(Base):
     parameters_json = Column(Text, nullable=True)     # Active parametric CAD model recipe
     cad_result_json = Column(Text, nullable=True)     # Mesh + edges + topology + properties
     report_json = Column(Text, nullable=True)         # Validation & reconstruction report
+    history_json = Column(Text, nullable=True)        # Undo/redo snapshot stack for parametric editing
     confidence_score = Column(Float, nullable=True)
     is_solid_valid = Column(Boolean, default=False)
     created_at = Column(DateTime, default=_utcnow)

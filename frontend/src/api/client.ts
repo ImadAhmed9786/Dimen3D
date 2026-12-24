@@ -1,4 +1,5 @@
 import type {
+  CadOperation,
   ConversionDetail,
   ConversionSummary,
   DashboardData,
@@ -149,7 +150,36 @@ export const api = {
   deleteConversion: (id: string) =>
     request<{ deleted: boolean }>(`/api/conversions/${id}`, { method: 'DELETE' }),
 
-  exportModel: (conversionId: string, format: 'step' | 'iges' | 'stl' | 'sldprt') =>
+  addOperation: (id: string, op: CadOperation) =>
+    request<ConversionDetail>(`/api/conversions/${id}/operations`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(op),
+    }),
+  updateOperation: (id: string, opId: string, op: CadOperation) =>
+    request<ConversionDetail>(`/api/conversions/${id}/operations/${opId}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(op),
+    }),
+  deleteOperation: (id: string, opId: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/operations/${opId}`, { method: 'DELETE' }),
+  toggleOperation: (id: string, opId: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/operations/${opId}/toggle`, { method: 'POST' }),
+  moveOperation: (id: string, opId: string, direction: 'up' | 'down') =>
+    request<ConversionDetail>(`/api/conversions/${id}/operations/${opId}/move`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction }),
+    }),
+  undoChange: (id: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/undo`, { method: 'POST' }),
+  redoChange: (id: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/redo`, { method: 'POST' }),
+  autoVerify: (id: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/auto-verify`, { method: 'POST' }),
+
+  exportModel: (conversionId: string, format: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt') =>
     request<ExportRecord>(`/api/exports/${conversionId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

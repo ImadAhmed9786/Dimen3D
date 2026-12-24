@@ -78,6 +78,7 @@ def download_export(export_id: str, db: Session = Depends(get_db)):
         "step": "application/step",
         "iges": "model/iges",
         "stl": "model/stl",
+        "dxf": "application/dxf",
         "sldprt": "application/octet-stream",
     }
     return FileResponse(

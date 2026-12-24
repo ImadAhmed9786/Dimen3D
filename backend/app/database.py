@@ -32,5 +32,11 @@ def get_db():
 
 
 def init_db() -> None:
+    from sqlalchemy import text
     from app import models  # noqa: F401
     Base.metadata.create_all(bind=engine)
+    # Safe lightweight schema migration for existing SQLite databases
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.execute(text("PRAGMA table_info(conversions)")).fetchall()}
+        if "history_json" not in cols:
+            conn.execute(text("ALTER TABLE conversions ADD COLUMN history_json TEXT"))

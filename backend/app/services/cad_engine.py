@@ -910,8 +910,10 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 "status": "ok",
             })
 
-    # Apply explicit holes
-    for idx, hole in enumerate(spec.holes):
+    _SPECIALIZED = ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script", "multiview_feature_graph")
+
+    # Apply explicit template holes (specialized engines define their own geometry; post-gen cuts use spec.operations)
+    for idx, hole in enumerate([] if spec.part_type in _SPECIALIZED else spec.holes):
         hd = float(hole.diameter)
         depth = float(hole.depth) if hole.depth else part_total_h + 4.0
         z_center = (z_max - depth / 2.0 + 0.5) if hole.depth else (z_min + z_max) / 2.0
@@ -928,8 +930,8 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         except Exception as exc:
             logger.warning("Explicit hole %s failed: %s", hole.id, exc)
 
-    # Apply explicit slots
-    for idx, slot in enumerate(spec.slots):
+    # Apply explicit template slots
+    for idx, slot in enumerate([] if spec.part_type in _SPECIALIZED else spec.slots):
         sl = max(float(slot.length), float(slot.width) + 0.2)
         sw = float(slot.width)
         depth = float(slot.depth) if slot.depth else part_total_h + 4.0
@@ -980,38 +982,61 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         except Exception as exc:
             logger.warning("Mirror Y failed: %s", exc)
 
+    # Apply user-created parametric SolidWorks-style feature stack (sketches, bosses, cuts, revolves, holes, fillets, patterns, transforms)
+    if getattr(spec, "operations", None):
+        from app.services.feature_operations import apply_operations
+        part = apply_operations(part, spec.operations, feature_log)
+
     return part, feature_log
 
 
 def tessellate_solid(shape: Any, linear_deflection: float = 0.25) -> Dict[str, Any]:
-    """Tessellate an OpenCASCADE B-Rep solid into triangles and crisp edge polylines for Three.js."""
-    vertices, triangles = shape.tessellate(tolerance=linear_deflection, angular_tolerance=0.2)
-
+    """Tessellate an OpenCASCADE B-Rep solid per face (with selectable topology metadata) for Three.js."""
+    topology: Dict[str, Any] = {"faces": [], "edges": [], "vertices": []}
+    face_tri_ids: List[int] = []
     flat_verts: List[float] = []
-    for v in vertices:
-        flat_verts.extend([round(float(v.X), 4), round(float(v.Y), 4), round(float(v.Z), 4)])
-
     flat_indices: List[int] = []
-    for tri in triangles:
-        flat_indices.extend([int(tri[0]), int(tri[1]), int(tri[2])])
-
-    # Extract sampled B-Rep edge segments for CAD edge inspection
     edge_segments: List[float] = []
+    vert_count = 0
+    tri_count = 0
+
     try:
-        for edge in shape.edges():
-            n_pts = 2 if edge.geom_type.name == "LINE" else 20
-            try:
-                pts = [edge.position_at(i / n_pts) for i in range(n_pts + 1)]
-                for i in range(len(pts) - 1):
-                    p0, p1 = pts[i], pts[i + 1]
-                    edge_segments.extend([
-                        round(float(p0.X), 3), round(float(p0.Y), 3), round(float(p0.Z), 3),
-                        round(float(p1.X), 3), round(float(p1.Y), 3), round(float(p1.Z), 3),
-                    ])
-            except Exception:
-                continue
-    except Exception:
-        pass
+        from app.services.feature_operations import extract_brep_topology_mesh
+        topo_mesh = extract_brep_topology_mesh(shape, linear_deflection=linear_deflection)
+        if topo_mesh["triangle_count"] > 0:
+            flat_verts = topo_mesh["vertices"]
+            flat_indices = topo_mesh["indices"]
+            edge_segments = topo_mesh["edges"]
+            face_tri_ids = topo_mesh["face_tri_ids"]
+            vert_count = topo_mesh["vertex_count"]
+            tri_count = topo_mesh["triangle_count"]
+            topology = topo_mesh["topology"]
+    except Exception as exc:
+        logger.warning("Per-face topology tessellation fallback: %s", exc)
+
+    if tri_count == 0:
+        vertices, triangles = shape.tessellate(tolerance=linear_deflection, angular_tolerance=0.2)
+        for v in vertices:
+            flat_verts.extend([round(float(v.X), 4), round(float(v.Y), 4), round(float(v.Z), 4)])
+        for tri in triangles:
+            flat_indices.extend([int(tri[0]), int(tri[1]), int(tri[2])])
+        vert_count = len(vertices)
+        tri_count = len(triangles)
+        try:
+            for edge in shape.edges():
+                n_pts = 2 if edge.geom_type.name == "LINE" else 20
+                try:
+                    pts = [edge.position_at(i / n_pts) for i in range(n_pts + 1)]
+                    for i in range(len(pts) - 1):
+                        p0, p1 = pts[i], pts[i + 1]
+                        edge_segments.extend([
+                            round(float(p0.X), 3), round(float(p0.Y), 3), round(float(p0.Z), 3),
+                            round(float(p1.X), 3), round(float(p1.Y), 3), round(float(p1.Z), 3),
+                        ])
+                except Exception:
+                    continue
+        except Exception:
+            pass
 
     bb = shape.bounding_box()
     volume = float(getattr(shape, "volume", 0.0) or 0.0)
@@ -1023,9 +1048,11 @@ def tessellate_solid(shape: Any, linear_deflection: float = 0.25) -> Dict[str, A
             "vertices": flat_verts,
             "indices": flat_indices,
             "edges": edge_segments,
-            "vertex_count": len(vertices),
-            "triangle_count": len(triangles),
+            "face_tri_ids": face_tri_ids,
+            "vertex_count": vert_count,
+            "triangle_count": tri_count,
             "edge_segment_count": len(edge_segments) // 6,
+            "topology": topology,
         },
         "properties": {
             "is_valid_solid": is_valid,
@@ -1085,5 +1112,77 @@ def export_solid_file(part: Any, fmt: str, out_path: Path) -> None:
             raise RuntimeError("OpenCASCADE IGESControl_Writer failed to write IGES file.")
     elif fmt == "stl":
         bd.export_stl(part, str(out_path), tolerance=0.1, angular_tolerance=0.2)
+    elif fmt == "dxf":
+        _export_orthographic_dxf(part, out_path)
     else:
         raise ValueError(f"Unsupported CAD export format: {fmt}")
+
+
+def _export_orthographic_dxf(part: Any, out_path: Path) -> None:
+    """Export genuine 1:1 mm 2D orthographic CAD drawing (Front / Top / Side) via OpenCASCADE HLR + ezdxf."""
+    import ezdxf
+    import numpy as np
+    from OCP.BRepAdaptor import BRepAdaptor_Curve
+    from OCP.BRepLib import BRepLib
+    from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+    from OCP.HLRAlgo import HLRAlgo_Projector
+    from OCP.HLRBRep import HLRBRep_Algo, HLRBRep_HLRToShape
+    from OCP.TopAbs import TopAbs_EDGE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    doc = ezdxf.new("R2010")
+    doc.units = ezdxf.units.MM
+    msp = doc.modelspace()
+    doc.layers.add("VISIBLE", color=7)
+    doc.layers.add("LABELS", color=4)
+
+    bb = part.bounding_box()
+    sx, sy, sz = float(bb.size.X), float(bb.size.Y), float(bb.size.Z)
+    gap = max(25.0, max(sx, sy, sz) * 0.30)
+
+    # Third-angle orthographic sheet layout (1:1 mm)
+    views = [
+        ("FRONT VIEW (X-Z)", (0.0, -1.0, 0.0), (1.0, 0.0, 0.0), 0.0, 0.0, False),
+        ("TOP VIEW (X-Y)", (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), 0.0, max(sz, 20.0) + gap, False),
+        ("SIDE VIEW (Y-Z)", (1.0, 0.0, 0.0), (0.0, 1.0, 0.0), max(sx, 20.0) + gap, 0.0, False),
+    ]
+
+    for label, vdir, xdir, ox, oy, flip_v in views:
+        hlr = HLRBRep_Algo()
+        hlr.Add(part.wrapped)
+        hlr.Projector(HLRAlgo_Projector(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(*vdir), gp_Dir(*xdir))))
+        hlr.Update()
+        hlr.Hide()
+        hls = HLRBRep_HLRToShape(hlr)
+        min_x, max_y = 1e9, -1e9
+        for comp in (hls.VCompound(), hls.OutLineVCompound()):
+            if comp is None or comp.IsNull():
+                continue
+            exp = TopExp_Explorer(comp, TopAbs_EDGE)
+            while exp.More():
+                e = TopoDS.Edge_s(exp.Current())
+                try:
+                    BRepLib.BuildCurve3d_s(e)
+                    cur = BRepAdaptor_Curve(e)
+                    u0, u1 = cur.FirstParameter(), cur.LastParameter()
+                    n_pts = 2 if cur.GetType().name == "GeomAbs_Line" else 24
+                    pts = []
+                    for u in np.linspace(u0, u1, n_pts):
+                        p = cur.Value(float(u))
+                        px = ox + float(p.X())
+                        py = oy + (-float(p.Y()) if flip_v else float(p.Y()))
+                        pts.append((px, py))
+                        min_x = min(min_x, px)
+                        max_y = max(max_y, py)
+                    if len(pts) >= 2:
+                        msp.add_lwpolyline(pts, dxfattribs={"layer": "VISIBLE"})
+                except Exception:
+                    pass
+                exp.Next()
+        if min_x < 1e8:
+            msp.add_text(label, dxfattribs={"layer": "LABELS", "height": max(3.5, max(sx, sy, sz) * 0.035)}).set_placement(
+                (min_x, max_y + 6.0)
+            )
+
+    doc.saveas(str(out_path))
