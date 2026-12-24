@@ -21,7 +21,8 @@ export type PartType =
   | 'revolved_housing'
   | 'revolved_vessel'
   | 'custom_profile'
-  | 'custom_script';
+  | 'custom_script'
+  | 'multiview_feature_graph';
 
 export interface MissingDimEntry {
   key: string;
@@ -118,6 +119,7 @@ export interface ParametricModelSpec {
   profile_holes?: number[][][];
   cad_script?: string | null;
   script_params?: Record<string, number>;
+  feature_graph?: Record<string, unknown>;
   units: Units;
   projection: Projection;
   length: number;

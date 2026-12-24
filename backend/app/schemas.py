@@ -80,7 +80,7 @@ class ParametricModelSpec(BaseModel):
         "plate_with_holes", "block", "cylinder_flange", "l_bracket",
         "revolved_shaft", "enclosure_shell", "stepped_block", "slotted_rib_bracket",
         "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile",
-        "custom_script",
+        "custom_script", "multiview_feature_graph",
     ] = "plate_with_holes"
     part_name: str = "Reconstructed Part"
     classification_note: Optional[str] = None
@@ -88,6 +88,7 @@ class ParametricModelSpec(BaseModel):
     profile_holes: List[List[List[float]]] = Field(default_factory=list)
     cad_script: Optional[str] = None
     script_params: Dict[str, float] = Field(default_factory=dict)
+    feature_graph: Dict[str, Any] = Field(default_factory=dict)
     units: Literal["mm", "in"] = "mm"
     projection: Literal["first_angle", "third_angle"] = "third_angle"
 

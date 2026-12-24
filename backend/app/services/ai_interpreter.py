@@ -120,6 +120,13 @@ PART_REQUIRED_PARAMS: Dict[str, List[Dict[str, Any]]] = {
     "custom_script": [
         {"key": "length", "label": "Overall Envelope (X)", "axis": "front_w", "default": 100.0},
     ],
+    "multiview_feature_graph": [
+        {"key": "length", "label": "Overall Width (X)", "axis": "front_w", "default": 100.0},
+        {"key": "width", "label": "Overall Depth (Y)", "axis": "side_w", "default": 60.0},
+        {"key": "height", "label": "Overall Height (Z)", "axis": "front_h", "default": 60.0},
+        {"key": "outer_diameter", "label": "Max Outer Ø", "axis": "none", "default": 80.0},
+        {"key": "inner_diameter", "label": "Min Bore Ø", "axis": "none", "default": 0.0},
+    ],
 }
 
 

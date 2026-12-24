@@ -110,11 +110,14 @@ def test_multipage_pdf_breakdown_and_zip_export(tmp_path: Path):
             assert pt["is_solid_valid"] is True
             assert pt["bbox"] is not None
 
-        # Verify PDF analysis also extracted front-view profile (bug fix!)
+        # Verify PDF analysis extracted real geometry (either multiview_feature_graph or single-view front profile)
         part1_id = bd_data["parts"][0]["conversion_id"]
         part1 = client.get(f"/api/conversions/{part1_id}").json()
         assert part1["analysis"]["source_type"] == "pdf"
-        assert part1["analysis"].get("extracted_profile") is not None
+        assert (
+            part1["parameters"]["part_type"] == "multiview_feature_graph"
+            or part1["analysis"].get("extracted_profile") is not None
+        )
 
         # 5. Export entire project as SolidWorks-ready STEP .zip
         zip_resp = client.get(bd_data["zip_download_url"])

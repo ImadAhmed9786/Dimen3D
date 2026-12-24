@@ -1,8 +1,11 @@
 """Multi-view orthographic understanding, consistency checks, and parameter inference."""
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import Any, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 def _to_mm(val: float, unit: str) -> float:
@@ -14,6 +17,7 @@ def analyze_multiview(
     extracted_dims: List[Dict[str, Any]],
     projection: str = "third_angle",
     default_unit: str = "mm",
+    image_path: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Identify orthographic views, check projection consistency, and flag missing info."""
     regions = geometry.get("view_regions", [])
@@ -59,13 +63,17 @@ def analyze_multiview(
                     "confidence": 0.92,
                 })
 
-    # Always merge CV layout-classified regions so a single text label (like "A-A") never hides the other views!
+    # Always merge CV layout-classified regions AND attach bounds onto text-label views that lacked them!
     hints = geometry.get("detected_views_hint", [])
     if hints:
         if not detected_views:
             detected_views = list(hints)
-        elif len(detected_views) < len(hints):
+        else:
+            hint_by_type = {h["view_type"]: h.get("bounds") for h in hints if h.get("bounds")}
             existing_types = {v["view_type"] for v in detected_views}
+            for v in detected_views:
+                if not v.get("bounds") and v["view_type"] in hint_by_type:
+                    v["bounds"] = hint_by_type[v["view_type"]]
             for h in hints:
                 if h["view_type"] not in existing_types:
                     detected_views.append(h)
@@ -153,8 +161,133 @@ def analyze_multiview(
     # Build a sensible initial ParametricModelSpec strictly prioritizing explicit dimensions
     suggested = _infer_parameters(geometry, extracted_dims, default_unit, projection)
 
-    # Run heuristic AI part-family classification when raster/PDF multi-view drawing has rich cues
-    if source_type in ("raster", "pdf"):
+    # True general-purpose multi-view geometric reconstruction (replaces blind custom_profile silhouette extrusion!)
+    section_profile = None
+    circular_info = None
+    ortho_corr = None
+    if source_type in ("raster", "pdf") and image_path is not None and (len(view_types) >= 2 or "section" in view_types):
+        try:
+            from pathlib import Path as _P
+            from app.services.section_geometry import (
+                correlate_orthographic_extents,
+                extract_circular_and_bolt_patterns,
+                extract_section_profile,
+            )
+
+            img_p = _P(str(image_path))
+            ortho_corr = correlate_orthographic_extents(detected_views, extracted_dims)
+            inconsistencies.extend(ortho_corr.get("inconsistencies", []))
+            views_map = ortho_corr.get("views_with_bounds", {})
+
+            # Pick the best section view candidate (explicit 'section', else view with hatched cues / side)
+            sec_bounds = views_map.get("section") or (views_map.get("side") if counts.get("section_lines", 0) > 0 else None)
+            if sec_bounds is None and counts.get("section_lines", 0) > 0:
+                sec_bounds = views_map.get("top") or views_map.get("front")
+
+            if sec_bounds is not None:
+                section_profile = extract_section_profile(img_p, sec_bounds, extracted_dims)
+
+            front_b = views_map.get("front") or bbox
+            scale_est = section_profile["scale_mm_per_px"] if section_profile else None
+            circular_info = extract_circular_and_bolt_patterns(img_p, front_b, circles, scale_mm_per_px=scale_est)
+
+            # Build parametric feature graph whenever multi-view or sectional geometry exists!
+            if section_profile is not None or len(views_map) >= 2:
+                fg: Dict[str, Any] = {
+                    "source": "multiview_section_reconstruction",
+                    "section_extracted": bool(section_profile is not None),
+                    "ortho_views_used": sorted(views_map.keys()),
+                }
+                if section_profile is not None:
+                    fg["revolve_segments"] = section_profile["segments"]
+                    fg["revolve_axis"] = "Y"
+                    fg["symmetry_score"] = section_profile["symmetry_score"]
+                    fg["hatch_detected"] = section_profile["use_hatch"]
+                    fg["scale_verified"] = section_profile["scale_verified"]
+                    missing_info.extend(section_profile.get("missing_dimensions", []))
+                    max_od = float(section_profile["outer_diameter_mm"])
+                    rev_len = float(section_profile["total_length_mm"])
+                    suggested["outer_diameter"] = round(max_od, 2)
+                    suggested["inner_diameter"] = round(float(section_profile["min_bore_mm"]), 2)
+                    suggested["width"] = round(max(10.0, rev_len), 2)
+                    suggested["length"] = round(max(10.0, max_od), 2)
+                    suggested["height"] = round(max(10.0, max_od), 2)
+
+                    # Detect mounting base / feet if front view height exceeds revolved OD significantly
+                    if ortho_corr.get("h_over_w") and ortho_corr["h_over_w"] > 1.04:
+                        est_h = round(max_od * min(1.5, float(ortho_corr["h_over_w"])), 1)
+                        # Snap overall height / width to explicit linear callouts when available
+                        exp_lin = sorted({
+                            _to_mm(float(d["value"]), d.get("unit", default_unit))
+                            for d in extracted_dims
+                            if d.get("unit") != "deg" and d.get("kind") != "diameter"
+                            and float(d.get("confidence", 0.8)) >= 0.50
+                            and 10.0 <= float(d.get("value", 0)) <= 9000.0
+                        })
+                        if exp_lin:
+                            cand_h = min(exp_lin, key=lambda v: abs(v - est_h))
+                            if abs(cand_h - est_h) <= max(10.0, est_h * 0.14):
+                                est_h = cand_h
+                        if est_h > max_od + 6.0:
+                            base_w = max_od
+                            if exp_lin:
+                                cand_w = [v for v in exp_lin if max_od * 0.85 <= v <= max_od * 1.45 and abs(v - est_h) > 4.0]
+                                if cand_w:
+                                    base_w = max(cand_w)
+                            base_d = max(rev_len, base_w * 0.65)
+                            if exp_lin:
+                                cand_d = [v for v in exp_lin if rev_len * 0.8 <= v <= max_od * 1.35 and v not in (est_h, base_w)]
+                                if cand_d:
+                                    base_d = min(cand_d, key=lambda v: abs(v - base_d))
+                            bt = max(8.0, min(28.0, round(est_h * 0.09, 1)))
+                            drop = round(est_h - max_od / 2.0, 2)
+                            fg["base_plate"] = {
+                                "enabled": True,
+                                "width_x": round(base_w, 2),
+                                "depth_y": round(base_d, 2),
+                                "thickness_z": bt,
+                                "center_to_bottom_z": drop,
+                                "barrel_overlap": 4.0,
+                                "bolt_count": 4,
+                                "bolt_diameter_mm": round(max(6.0, min(16.0, base_w * 0.06)), 1),
+                            }
+                            fg["ribs"] = {"enabled": True, "thickness": max(6.0, round(bt * 0.6, 1))}
+                            suggested["length"] = round(base_w, 2)
+                            suggested["width"] = round(base_d, 2)
+                            suggested["height"] = round(est_h, 2)
+                            missing_info.append("Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions — verify against drawing.")
+                else:
+                    # Pure multi-view prismatic part (no hatched section detected)
+                    fw_mm = float(suggested.get("length", 100.0))
+                    h_ratio = float(ortho_corr["h_over_w"]) if ortho_corr.get("h_over_w") else 0.75
+                    d_ratio = float(ortho_corr["d_over_w"]) if ortho_corr.get("d_over_w") else 0.50
+                    if suggested.get("height", 12.0) <= 12.0 and h_ratio > 0.2:
+                        suggested["height"] = round(max(10.0, fw_mm * h_ratio), 2)
+                    if suggested.get("width", 60.0) <= 60.0 and d_ratio > 0.15:
+                        suggested["width"] = round(max(10.0, fw_mm * d_ratio), 2)
+                    missing_info.append("No hatched sectional view detected — internal bores/cavities require manual confirmation or section view.")
+
+                if circular_info and circular_info.get("bolt_patterns"):
+                    fg["bolt_patterns"] = circular_info["bolt_patterns"]
+                    if not any(bp.get("verified") for bp in circular_info["bolt_patterns"]):
+                        missing_info.append("Bolt-circle PCD and hole diameters require explicit scale confirmation.")
+
+                suggested["part_type"] = "multiview_feature_graph"
+                suggested["feature_graph"] = fg
+                suggested["hole_pattern_type"] = "none"
+                suggested["hole_pattern_count"] = 0
+                suggested["classification_note"] = (
+                    f"Multi-view CAD feature reconstruction using {len(views_map)} orthographic/section views "
+                    f"({'revolve from section profile' if section_profile else 'prismatic multi-view extrude'}"
+                    f"{' + mounting base/ribs' if fg.get('base_plate') else ''}"
+                    f"{' + bolt circle' if fg.get('bolt_patterns') else ''}). "
+                    "Silhouette extrusion bypassed."
+                )
+        except Exception as exc:
+            logger.warning("Multi-view section geometry extraction failed: %s", exc)
+
+    # Run heuristic AI part-family classification ONLY if multi-view feature graph did not already build!
+    if source_type in ("raster", "pdf") and suggested.get("part_type") != "multiview_feature_graph":
         try:
             from app.services.ai_interpreter import classify_part_family_heuristic
             fake_analysis = {
@@ -239,6 +372,15 @@ def analyze_multiview(
         except Exception:
             pass
 
+    # Never overwrite a multi-view drawing with blind custom_profile silhouette extrusion!
+    if suggested.get("part_type") == "custom_profile" and (len(view_types) >= 2 or "section" in view_types):
+        suggested["part_type"] = "multiview_feature_graph"
+        suggested["feature_graph"] = suggested.get("feature_graph") or {"source": "multiview_guard"}
+        suggested["classification_note"] = (
+            "Multi-view/section drawing detected: blocked flat silhouette extrusion (custom_profile). "
+            "Verify missing dimensions to refine the multi-view solid."
+        )
+
     # Compute honest analysis confidence
     conf = 0.50
     if source_type in ("vector_dxf", "vector_svg"):
@@ -263,6 +405,9 @@ def analyze_multiview(
         "missing_info": missing_info,
         "confidence_score": conf,
         "suggested_parameters": suggested,
+        "section_profile": section_profile,
+        "circular_features": circular_info,
+        "orthographic_correlation": ortho_corr,
     }
 
 

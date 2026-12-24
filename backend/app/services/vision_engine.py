@@ -35,36 +35,84 @@ def _strip_border_and_title_block(binary: np.ndarray, w: int, h: int) -> np.ndar
     return cleaned
 
 
+def _split_by_whitespace_valleys(cleaned: np.ndarray, rect: Dict[str, Any], min_gap_px: int = 12, depth: int = 0) -> List[Dict[str, Any]]:
+    """Recursively split an oversized sheet box into distinct drawing views along low-ink whitespace valleys."""
+    h_img, w_img = cleaned.shape[:2]
+    x, y, bw, bh = rect["x"], rect["y"], rect["w"], rect["h"]
+    if depth >= 3 or (bw * bh) < (w_img * h_img * 0.22):
+        return [rect]
+    roi = (cleaned[y:y + bh, x:x + bw] > 0).astype(np.float32)
+
+    def _find_best_cut(profile: np.ndarray) -> Optional[Tuple[int, int]]:
+        lo = int(len(profile) * 0.20)
+        hi = int(len(profile) * 0.80)
+        thresh = max(0.015, float(np.percentile(profile[lo:hi], 15)) * 1.4)
+        thresh = min(thresh, 0.045)
+        low = profile <= thresh
+        best_span = None
+        i = lo
+        while i < hi:
+            if low[i]:
+                j = i
+                while j < hi and low[j]:
+                    j += 1
+                if (j - i) >= min_gap_px:
+                    if best_span is None or (j - i) > (best_span[1] - best_span[0]):
+                        best_span = (i, j)
+                i = j
+            else:
+                i += 1
+        return best_span
+
+    col_occ = np.mean(roi, axis=0)
+    row_occ = np.mean(roi, axis=1)
+    cx_cut = _find_best_cut(col_occ)
+    cy_cut = _find_best_cut(row_occ)
+    if not cx_cut and not cy_cut:
+        return [rect]
+
+    # Split along the wider clear whitespace valley
+    cw = (cx_cut[1] - cx_cut[0]) if cx_cut else 0
+    ch = (cy_cut[1] - cy_cut[0]) if cy_cut else 0
+    if cw >= ch and cx_cut:
+        mid = x + (cx_cut[0] + cx_cut[1]) // 2
+        left = {"x": x, "y": y, "w": mid - x, "h": bh, "area": float((mid - x) * bh), "cx": (x + mid) // 2, "cy": y + bh // 2, "aspect_ratio": round((mid - x) / max(float(bh), 1.0), 3)}
+        right = {"x": mid, "y": y, "w": x + bw - mid, "h": bh, "area": float((x + bw - mid) * bh), "cx": (mid + x + bw) // 2, "cy": y + bh // 2, "aspect_ratio": round((x + bw - mid) / max(float(bh), 1.0), 3)}
+        return _split_by_whitespace_valleys(cleaned, left, min_gap_px, depth + 1) + _split_by_whitespace_valleys(cleaned, right, min_gap_px, depth + 1)
+    elif cy_cut:
+        mid = y + (cy_cut[0] + cy_cut[1]) // 2
+        top = {"x": x, "y": y, "w": bw, "h": mid - y, "area": float(bw * (mid - y)), "cx": x + bw // 2, "cy": (y + mid) // 2, "aspect_ratio": round(bw / max(float(mid - y), 1.0), 3)}
+        bot = {"x": x, "y": mid, "w": bw, "h": y + bh - mid, "area": float(bw * (y + bh - mid)), "cx": x + bw // 2, "cy": (mid + y + bh) // 2, "aspect_ratio": round(bw / max(float(y + bh - mid), 1.0), 3)}
+        return _split_by_whitespace_valleys(cleaned, top, min_gap_px, depth + 1) + _split_by_whitespace_valleys(cleaned, bot, min_gap_px, depth + 1)
+    return [rect]
+
+
 def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, Any]]:
-    """Group nearby geometry/annotations into distinct orthographic/isometric view bounding boxes."""
-    # Dilate moderately so edges + dimension lines inside a single view merge,
-    # while separate views stay distinct.
-    kx = max(11, int(w * 0.022))
-    ky = max(11, int(h * 0.018))
+    """Group nearby geometry/annotations into distinct orthographic/isometric/section view boxes."""
+    # Moderate dilation keeps distinct engineering views separated while grouping each view's dimension ticks
+    kx = max(6, int(w * 0.011))
+    ky = max(6, int(h * 0.011))
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (kx, ky))
-    grouped = cv2.dilate(cleaned, kernel, iterations=2)
+    grouped = cv2.dilate(cleaned, kernel, iterations=1)
 
     contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_area = (w * h) * 0.012
-    regions: List[Dict[str, Any]] = []
+    min_area = (w * h) * 0.014
+    raw_regions: List[Dict[str, Any]] = []
 
-    for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:16]:
+    for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:18]:
         area = cv2.contourArea(cnt)
         if area < min_area:
             continue
         x, y, bw, bh = cv2.boundingRect(cnt)
-        # Skip thin corner header/footer strips or title blocks
         if bw > w * 0.85 and bh < h * 0.16:
             continue
         if bh < h * 0.06:
             continue
-        # Exclude bottom title-block band (typically bottom 10% right-aligned)
         if y > h * 0.88:
             continue
-        # Exclude top-left/top-right tiny header boxes
         if y + bh < h * 0.08:
             continue
-        regions.append({
+        rec = {
             "x": int(x),
             "y": int(y),
             "w": int(bw),
@@ -73,9 +121,61 @@ def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, 
             "cx": int(x + bw // 2),
             "cy": int(y + bh // 2),
             "aspect_ratio": round(float(bw) / max(float(bh), 1.0), 3),
-        })
+        }
+        # If one merged box still spans > 45% of the sheet, split cleanly along whitespace valleys!
+        if (bw * bh) > (w * h * 0.45):
+            raw_regions.extend(_split_by_whitespace_valleys(cleaned, rec, min_gap_px=max(10, int(min(w, h) * 0.016))))
+        else:
+            raw_regions.append(rec)
 
-    # Keep up to 6 largest genuine drawing views
+    # Filter tiny empty or title-block-only splits & sort largest first
+    regions = [
+        r for r in raw_regions
+        if r["w"] > w * 0.10 and r["h"] > h * 0.10 and r["y"] < h * 0.86
+        and not (r["y"] > h * 0.62 and (r["w"] / max(float(r["h"]), 1.0)) > 2.4)
+        and int(np.count_nonzero(cleaned[r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]])) > 120
+    ]
+    # Merge vertically adjacent hatched halves that a whitespace valley split across a hollow section bore!
+    try:
+        from app.services.section_geometry import _detect_hatch_mask
+
+        merged = True
+        while merged and len(regions) >= 2:
+            merged = False
+            for i in range(len(regions)):
+                for j in range(i + 1, len(regions)):
+                    a, b = regions[i], regions[j]
+                    x_ov = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
+                    if x_ov < min(a["w"], b["w"]) * 0.70:
+                        continue
+                    # Adjacent vertically (gap <= 10% of image height)
+                    top_r, bot_r = (a, b) if a["y"] <= b["y"] else (b, a)
+                    y_gap = bot_r["y"] - (top_r["y"] + top_r["h"])
+                    if y_gap > h * 0.10 or y_gap < -h * 0.10:
+                        continue
+                    _, ha = _detect_hatch_mask(cleaned[top_r["y"]:top_r["y"] + top_r["h"], top_r["x"]:top_r["x"] + top_r["w"]])
+                    _, hb = _detect_hatch_mask(cleaned[bot_r["y"]:bot_r["y"] + bot_r["h"], bot_r["x"]:bot_r["x"] + bot_r["w"]])
+                    if ha >= 0.08 and hb >= 0.08 and (top_r["h"] + bot_r["h"]) < h * 0.72:
+                        nx = min(top_r["x"], bot_r["x"])
+                        ny = min(top_r["y"], bot_r["y"])
+                        nx2 = max(top_r["x"] + top_r["w"], bot_r["x"] + bot_r["w"])
+                        ny2 = max(top_r["y"] + top_r["h"], bot_r["y"] + bot_r["h"])
+                        nw, nh = nx2 - nx, ny2 - ny
+                        regions[i] = {
+                            "x": nx, "y": ny, "w": nw, "h": nh,
+                            "area": float(nw * nh),
+                            "cx": nx + nw // 2, "cy": ny + nh // 2,
+                            "aspect_ratio": round(nw / max(float(nh), 1.0), 3),
+                        }
+                        regions.pop(j)
+                        merged = True
+                        break
+                if merged:
+                    break
+    except Exception:
+        pass
+
+    regions.sort(key=lambda r: r["w"] * r["h"], reverse=True)
     return regions[:6]
 
 
@@ -321,9 +421,34 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
                     "line_type": "visible",
                 })
 
-    # 3. Detect distinct orthographic/isometric view regions (border & title block stripped!)
+    # 3. Detect distinct orthographic/isometric/section view regions (border & title block stripped!)
     view_regions_raw = _detect_view_regions(cleaned, w, h)
     labeled_views_raw = _classify_view_layout(view_regions_raw, w, h)
+    # Tag ONLY the single best hatched view (preferring larger upper-sheet principal sections over small lower iso thumbnails!)
+    try:
+        from app.services.section_geometry import _detect_hatch_mask
+        best_sec_idx, best_score = None, 0.0
+        for i, lv in enumerate(labeled_views_raw):
+            b = lv.get("bounds")
+            if not b:
+                continue
+            if b["y"] > h * 0.60 and (b["w"] / max(float(b["h"]), 1.0)) > 2.4:
+                continue
+            sub = cleaned[b["y"]:b["y"] + b["h"], b["x"]:b["x"] + b["w"]]
+            if sub.size > 400:
+                _, hr = _detect_hatch_mask(sub)
+                if hr >= 0.08:
+                    area_frac = (b["w"] * b["h"]) / max(float(w * h), 1.0)
+                    pos_w = 1.25 if (b["y"] + b["h"] * 0.5) < h * 0.55 else 0.65
+                    sc = hr * pos_w * (area_frac ** 0.5)
+                    if sc > best_score:
+                        best_score = sc
+                        best_sec_idx = i
+        if best_sec_idx is not None:
+            labeled_views_raw[best_sec_idx]["view_type"] = "section"
+            labeled_views_raw[best_sec_idx]["detection_source"] = "hatch_section_detected"
+    except Exception:
+        pass
     view_regions = [_scale_rect(r) for r in view_regions_raw]
     labeled_views = [
         {**lv, "bounds": _scale_rect(lv["bounds"])} if "bounds" in lv else lv

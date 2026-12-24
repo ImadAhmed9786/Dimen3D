@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import type { ParametricModelSpec, PartType } from '../types';
 
 const PART_TYPES: Array<{ value: PartType; label: string }> = [
+  { value: 'multiview_feature_graph', label: 'Multi-View Feature Graph (Revolve/Extrude/Cut)' },
   { value: 'custom_script', label: 'AI Parametric CAD Script (build123d)' },
   { value: 'revolved_housing', label: 'Revolved Flanged Housing (Sec A-A)' },
   { value: 'revolved_vessel', label: 'Revolved Drum / Vessel / Separator' },

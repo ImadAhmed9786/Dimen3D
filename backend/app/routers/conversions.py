@@ -45,7 +45,10 @@ from app.services.file_processor import (
 from app.services.multiview_engine import analyze_multiview
 from app.services.ocr_engine import extract_dimensions_from_texts, run_ocr_on_image
 from app.services.sample_generator import create_mounting_plate_dxf
-from app.services.validation_engine import generate_validation_report
+from app.services.validation_engine import (
+    generate_validation_report,
+    reconstruct_and_revalidate_multiview,
+)
 from app.services.vision_engine import analyze_raster_drawing
 
 logger = logging.getLogger(__name__)
@@ -165,6 +168,7 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         extracted_dims=dims,
         projection=c.projection,
         default_unit=c.units,
+        image_path=preview_path if source_type in ("raster", "pdf") else None,
     )
 
     analysis_payload: dict = {
@@ -196,8 +200,8 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
 
     suggested_params = dict(mv["suggested_parameters"])
 
-    # Extract real front-view silhouette & inner holes for BOTH raster images AND PDF pages!
-    if source_type in ("raster", "pdf"):
+    # Extract real front-view silhouette ONLY for single-view / fallback drawings (NOT multi-view feature graphs!)
+    if source_type in ("raster", "pdf") and suggested_params.get("part_type") != "multiview_feature_graph":
         front_v = next((v for v in mv["detected_views"] if v.get("view_type") == "front"), None)
         front_bounds = front_v.get("bounds") if front_v else geometry.get("bbox")
         prof = extract_front_view_profile(
@@ -253,9 +257,6 @@ def _run_reconstruct(
     """Build genuine OpenCASCADE B-Rep solid, run CHECK A-F verification, render 6-panel sheet & report."""
     from app.services.cad_verifier import verify_cad_against_drawing
 
-    part, cad_result = generate_cad_result(spec)
-    is_valid = bool(cad_result["properties"]["is_valid_solid"])
-
     analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
     mv_data = analysis_data.get("multiview", {})
     dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
@@ -264,44 +265,90 @@ def _run_reconstruct(
 
     front_v = next((v for v in mv_data.get("detected_views", []) if v.get("view_type") == "front"), None)
     front_bounds = front_v.get("bounds") if front_v else analysis_data.get("bbox")
+    view_bounds_map = {
+        v["view_type"]: v["bounds"]
+        for v in mv_data.get("detected_views", [])
+        if v.get("view_type") and v.get("bounds")
+    }
 
     if ai_bundle and ai_bundle.get("verification"):
+        part, cad_result = generate_cad_result(spec)
+        is_valid = bool(cad_result["properties"]["is_valid_solid"])
         verif = ai_bundle["verification"]
         iteration_history = ai_bundle.get("iteration_history", [])
         discrepancies_extra = [
             f"[{d.get('view', 'all').upper()} / {d.get('severity', 'major')}] {d.get('description', '')}"
             for d in (ai_bundle.get("discrepancies") or [])
         ]
-    else:
-        verif = verify_cad_against_drawing(
-            part=part,
+        report = generate_validation_report(
+            filename=c.original_filename,
+            analysis={
+                "confidence_score": c.confidence_score or 0.75,
+                "view_count": mv_data.get("view_count", 1),
+                "missing_info": list(verif.get("missing_dimensions") or mv_data.get("missing_info", [])),
+                "warnings": mv_data.get("warnings", []),
+                "inconsistencies": mv_data.get("inconsistencies", []),
+            },
+            dimensions=dims_data,
+            parameters=spec.model_dump(),
             cad_result=cad_result,
-            original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
-            explicit_dims=dims_data,
-            front_view_bounds=front_bounds,
-            out_image_path=verif_path,
-            title=spec.part_name,
-            section_plane="YZ",
-            iteration=1,
-            critic_verdict=None,
-            missing_dimensions=mv_data.get("missing_info", []),
         )
+    elif spec.part_type == "multiview_feature_graph":
+        # Run deterministic offline discrepancy-driven multi-view reconstruction & revalidation loop!
+        part, cad_result, report, updated_spec_dict, iteration_history = reconstruct_and_revalidate_multiview(
+            spec_dict=spec.model_dump(),
+            filename=c.original_filename,
+            analysis={
+                "confidence_score": c.confidence_score or 0.65,
+                "view_count": mv_data.get("view_count", 1),
+                "missing_info": mv_data.get("missing_info", []),
+                "warnings": mv_data.get("warnings", []),
+                "inconsistencies": mv_data.get("inconsistencies", []),
+            },
+            dimensions=dims_data,
+            original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
+            view_bounds_map=view_bounds_map,
+            out_verification_path=verif_path,
+            max_iterations=6,
+        )
+        spec = ParametricModelSpec(**updated_spec_dict)
+        is_valid = bool(cad_result["properties"]["is_valid_solid"])
+        verif = {
+            "accuracy_status": report["accuracy_status"],
+            "checks": report.get("checks", {}),
+            "missing_dimensions": report.get("missing_information", []),
+        }
+        discrepancies_extra = []
+    else:
+        part, cad_result = generate_cad_result(spec)
+        is_valid = bool(cad_result["properties"]["is_valid_solid"])
+        report = generate_validation_report(
+            filename=c.original_filename,
+            analysis={
+                "confidence_score": c.confidence_score or 0.75,
+                "view_count": mv_data.get("view_count", 1),
+                "missing_info": mv_data.get("missing_info", []),
+                "warnings": mv_data.get("warnings", []),
+                "inconsistencies": mv_data.get("inconsistencies", []),
+            },
+            dimensions=dims_data,
+            parameters=spec.model_dump(),
+            cad_result=cad_result,
+            part=part,
+            original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
+            view_bounds_map=view_bounds_map,
+            out_verification_path=verif_path,
+            critic_verdict=None,
+            iteration=1,
+        )
+        verif = {
+            "accuracy_status": report["accuracy_status"],
+            "checks": report.get("checks", {}),
+            "missing_dimensions": report.get("missing_information", []),
+        }
         iteration_history = []
         discrepancies_extra = []
 
-    report = generate_validation_report(
-        filename=c.original_filename,
-        analysis={
-            "confidence_score": c.confidence_score or 0.75,
-            "view_count": mv_data.get("view_count", 1),
-            "missing_info": list(verif.get("missing_dimensions") or mv_data.get("missing_info", [])),
-            "warnings": mv_data.get("warnings", []),
-            "inconsistencies": mv_data.get("inconsistencies", []),
-        },
-        dimensions=dims_data,
-        parameters=spec.model_dump(),
-        cad_result=cad_result,
-    )
     if extra_assumptions:
         report["assumptions"] = list(report.get("assumptions") or []) + list(extra_assumptions)
     if discrepancies_extra:

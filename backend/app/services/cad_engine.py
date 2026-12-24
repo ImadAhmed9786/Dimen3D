@@ -72,6 +72,237 @@ def _safe_chamfer(shape: Any, size: float, feature_log: List[Dict[str, Any]]) ->
         return shape
 
 
+def _as_single_solid(obj: Any) -> Any:
+    if hasattr(obj, "bounding_box"):
+        try:
+            if hasattr(obj, "solids"):
+                sols = list(obj.solids())
+                if len(sols) > 1:
+                    return obj
+        except Exception:
+            pass
+        return obj
+    if hasattr(obj, "solids"):
+        sols = list(obj.solids())
+        if sols:
+            return max(sols, key=lambda s: float(s.volume))
+    if isinstance(obj, (list, tuple)) and obj:
+        return max(obj, key=lambda s: float(getattr(s, "volume", 0.0)))
+    return obj
+
+
+def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[Dict[str, Any]]) -> Any:
+    """General-purpose multi-view feature-graph B-Rep builder (NO hardcoded part geometry!).
+
+    Executes real OpenCASCADE CAD operations driven strictly by spec.feature_graph extracted from
+    orthographic and sectional views:
+      1. Stepped revolve profile (hollow or solid) around the Y axis (so Front X-Z shows circular
+         face/bores, Side/Section Y-Z shows axial stepped cross-section, Top X-Y shows width×depth).
+         Falls back to prismatic base extrude ONLY when no revolved/sectional profile was detected.
+      2. Optional mounting base / feet (extrude + boolean_union, overlapped to guarantee 1 connected solid).
+      3. Optional triangular gusset ribs (extrude + boolean_union).
+      4. Optional bolt-circle hole patterns (circular_pattern boolean_cut).
+      5. Optional forced axial bore cut (used by discrepancy repair if section lacks cavity).
+    """
+    import build123d as bd
+
+    fg = dict(spec.feature_graph or {})
+    segs = list(fg.get("revolve_segments") or [])
+    part = None
+    max_outer_r = 0.0
+    axial_len = float(spec.width)
+
+    if segs:
+        # Clean & validate stepped segments [(x0, x1, r_in, r_out)]
+        clean_segs = []
+        for s in segs:
+            x0, x1 = float(s.get("x0", 0.0)), float(s.get("x1", 0.0))
+            if x1 <= x0 + 0.5:
+                continue
+            ro = max(3.0, float(s.get("r_out", 20.0)))
+            ri = max(0.0, float(s.get("r_in", 0.0)))
+            if ri >= ro - 1.5:
+                ri = max(0.0, ro - 3.0)
+            clean_segs.append((x0, x1, ri, ro))
+
+        if clean_segs:
+            # Build closed half-section polygon around X axis in Plane.XY: outer forward, inner backward
+            outer_pts: List[Tuple[float, float]] = [(clean_segs[0][0], clean_segs[0][3])]
+            for x0, x1, _, ro in clean_segs:
+                outer_pts.append((x0, ro))
+                outer_pts.append((x1, ro))
+            inner_pts: List[Tuple[float, float]] = []
+            for x0, x1, ri, _ in reversed(clean_segs):
+                inner_pts.append((x1, ri))
+                inner_pts.append((x0, ri))
+            # Remove consecutive duplicates
+            raw_poly = outer_pts + inner_pts
+            dedup: List[Tuple[float, float]] = []
+            for pt in raw_poly:
+                if not dedup or (abs(pt[0] - dedup[-1][0]) > 0.05 or abs(pt[1] - dedup[-1][1]) > 0.05):
+                    dedup.append(pt)
+            if len(dedup) >= 3:
+                if dedup[0] != dedup[-1]:
+                    dedup.append(dedup[0])
+                with bd.BuildPart() as bp_rev:
+                    with bd.BuildSketch(bd.Plane.XY):
+                        bd.Polygon(*dedup, align=None)
+                    bd.revolve(axis=bd.Axis.X)
+                # Rotate +90° around Z so revolution axis lies along Y (centered at Y=0)
+                axial_start = clean_segs[0][0]
+                axial_end = clean_segs[-1][1]
+                axial_len = max(1.0, axial_end - axial_start)
+                max_outer_r = max(s[3] for s in clean_segs)
+                part = _as_single_solid(bp_rev.part).moved(bd.Location((-(axial_start + axial_end) / 2.0, 0.0, 0.0))).rotate(bd.Axis.Z, 90.0)
+                feature_log.append({
+                    "id": "mv_revolve",
+                    "name": f"Section Revolve ({len(clean_segs)} steps, Ø{2 * max_outer_r:.1f} max × L={axial_len:.1f} mm)",
+                    "type": "revolve",
+                    "parameters": {"step_count": len(clean_segs), "max_od_mm": round(2 * max_outer_r, 2), "length_mm": round(axial_len, 2)},
+                    "status": "ok",
+                })
+
+    if part is None:
+        # Prismatic multi-view fallback (actual Front × Top × Side box extrude, NEVER 2D blob silhouette!)
+        L = max(1.0, float(spec.length))
+        W = max(1.0, float(spec.width))
+        H = max(1.0, float(spec.height))
+        part = bd.Box(L, W, H)
+        axial_len = W
+        max_outer_r = min(L, H) / 2.0
+        feature_log.append({
+            "id": "mv_base_prism",
+            "name": f"Multi-View Base Extrude ({L:.1f}×{W:.1f}×{H:.1f} mm)",
+            "type": "extrude",
+            "parameters": {"length": L, "width": W, "height": H},
+            "status": "ok",
+        })
+
+    # Optional mounting base / feet (extrude + boolean_union fused into body with overlap)
+    base_cfg = fg.get("base_plate")
+    if isinstance(base_cfg, dict) and base_cfg.get("enabled", True):
+        bw = max(10.0, float(base_cfg.get("width_x", spec.length)))
+        bd_len = max(10.0, float(base_cfg.get("depth_y", max(axial_len, spec.width))))
+        bt = max(4.0, float(base_cfg.get("thickness_z", max(8.0, float(spec.height) * 0.12))))
+        overlap = max(2.0, float(base_cfg.get("barrel_overlap", 4.0)))
+        # Base rests so overall part Z bottom hits -base_drop (computed from overall height when provided)
+        z_drop = float(base_cfg.get("center_to_bottom_z", max_outer_r + bt * 0.5))
+        base_top_z = -z_drop + bt
+        base_solid = bd.Box(bw, bd_len, bt, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(
+            bd.Location((0.0, 0.0, -z_drop))
+        )
+        # Saddle / pedestal connecting base top into barrel bottom so solid_count == 1 guaranteed!
+        ped_h = max(0.0, (-max_outer_r + overlap) - base_top_z)
+        if ped_h > 0.5:
+            ped_w = min(bw * 0.80, max(20.0, max_outer_r * 1.45))
+            ped_d = min(bd_len, max(12.0, axial_len * 0.90))
+            pedestal = bd.Box(ped_w, ped_d, ped_h + 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(
+                bd.Location((0.0, 0.0, base_top_z - 1.0))
+            )
+            base_solid = _as_single_solid(base_solid + pedestal)
+        # Base mounting holes (2 or 4 corners if specified)
+        b_holes = int(base_cfg.get("bolt_count", 0))
+        b_hd = float(base_cfg.get("bolt_diameter_mm", 10.0))
+        if b_holes >= 2 and b_hd >= 2.0:
+            mx = min(bw * 0.22, max(10.0, b_hd * 1.6))
+            my = min(bd_len * 0.22, max(10.0, b_hd * 1.6))
+            pts = (
+                [(-bw / 2.0 + mx, 0.0), (bw / 2.0 - mx, 0.0)]
+                if b_holes == 2
+                else [
+                    (-bw / 2.0 + mx, -bd_len / 2.0 + my),
+                    (bw / 2.0 - mx, -bd_len / 2.0 + my),
+                    (-bw / 2.0 + mx, bd_len / 2.0 - my),
+                    (bw / 2.0 - mx, bd_len / 2.0 - my),
+                ]
+            )
+            for hx, hy in pts:
+                hc = bd.Cylinder(radius=b_hd / 2.0, height=bt + 8.0).moved(bd.Location((hx, hy, -z_drop + bt / 2.0)))
+                base_solid = _as_single_solid(base_solid - hc)
+
+        part = _as_single_solid(part + base_solid)
+        feature_log.append({
+            "id": "mv_mounting_base",
+            "name": f"Mounting Base ({bw:.1f}×{bd_len:.1f}×{bt:.1f} mm, drop={z_drop:.1f} mm)",
+            "type": "extrude",
+            "parameters": {"width_x": round(bw, 2), "depth_y": round(bd_len, 2), "thickness_z": round(bt, 2)},
+            "status": "ok",
+        })
+
+        # Optional side gusset ribs linking base to barrel
+        rib_cfg = fg.get("ribs")
+        if isinstance(rib_cfg, dict) and rib_cfg.get("enabled", False):
+            rt = max(3.0, float(rib_cfg.get("thickness", 10.0)))
+            r_span = max(8.0, bw / 2.0 - max_outer_r * 0.45)
+            r_top_z = max(-z_drop + bt + 6.0, -max_outer_r * 0.30)
+            for side_s in (-1.0, 1.0):
+                with bd.BuildPart() as bp_r:
+                    with bd.BuildSketch(bd.Plane.XZ):
+                        with bd.BuildLine():
+                            bd.Polyline(
+                                (side_s * (bw / 2.0 - 4.0), base_top_z - 0.5),
+                                (side_s * max(6.0, max_outer_r * 0.55), base_top_z - 0.5),
+                                (side_s * max(6.0, max_outer_r * 0.55), r_top_z),
+                                (side_s * (bw / 2.0 - 4.0), base_top_z - 0.5),
+                            )
+                        bd.make_face()
+                    bd.extrude(amount=rt / 2.0, both=True)
+                part = _as_single_solid(part + bp_r.part)
+            feature_log.append({
+                "id": "mv_ribs",
+                "name": f"2× Side Support Gusset Ribs (t={rt:.1f} mm, span={r_span:.1f} mm)",
+                "type": "rib",
+                "parameters": {"thickness": rt},
+                "status": "ok",
+            })
+
+    # Optional forced internal bore cut (triggered by discrepancy repair if section lacked cavity)
+    forced_bore = float(fg.get("forced_bore_mm", 0.0) or 0.0)
+    if forced_bore >= 2.0 and forced_bore < max(4.0, 2.0 * max_outer_r - 3.0):
+        bb = part.bounding_box()
+        cut_len = float(bb.size.Y) + 8.0
+        bore_cyl = bd.Cylinder(radius=forced_bore / 2.0, height=cut_len).rotate(bd.Axis.X, 90.0).moved(
+            bd.Location((0.0, (float(bb.min.Y) + float(bb.max.Y)) / 2.0, 0.0))
+        )
+        part = _as_single_solid(part - bore_cyl)
+        feature_log.append({
+            "id": "mv_forced_bore",
+            "name": f"Through-Bore Cut (Ø{forced_bore:.1f} mm — repair pass)",
+            "type": "hole",
+            "parameters": {"diameter_mm": forced_bore},
+            "status": "ok",
+        })
+
+    # Optional circular bolt-hole patterns detected in front/circular view
+    for b_idx, bp in enumerate(fg.get("bolt_patterns") or []):
+        cnt = int(bp.get("count", 0))
+        pcd = float(bp.get("pcd_mm", 0.0))
+        hd = float(bp.get("hole_diameter_mm", 0.0))
+        if cnt < 3 or pcd <= 6.0 or hd < 1.5 or pcd >= max_outer_r * 2.2:
+            continue
+        r_pcd = pcd / 2.0
+        flange_depth = max(12.0, axial_len * 0.28)
+        bb = part.bounding_box()
+        y_face = float(bb.max.Y)
+        for i in range(cnt):
+            ang = 2.0 * math.pi * i / cnt
+            hx = r_pcd * math.cos(ang)
+            hz = r_pcd * math.sin(ang)
+            hc = bd.Cylinder(radius=hd / 2.0, height=flange_depth + 4.0).rotate(bd.Axis.X, 90.0).moved(
+                bd.Location((hx, y_face - flange_depth / 2.0 + 1.0, hz))
+            )
+            part = _as_single_solid(part - hc)
+        feature_log.append({
+            "id": f"mv_bolt_circle_{b_idx}",
+            "name": f"{cnt}× Ø{hd:.1f} mm Bolt Circle (PCD Ø{pcd:.1f} mm)",
+            "type": "pattern_hole",
+            "parameters": {"count": cnt, "pcd_mm": pcd, "hole_diameter_mm": hd},
+            "status": "ok",
+        })
+
+    return part
+
+
 def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any]]]:
     """Construct a genuine B-Rep solid using build123d / OpenCASCADE."""
     import build123d as bd
@@ -575,6 +806,9 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 "status": "warning",
             })
 
+    elif spec.part_type == "multiview_feature_graph":
+        part = _build_multiview_feature_graph(spec, feature_log)
+
     elif spec.part_type == "custom_script":
         from app.services.ai_cad_coder import execute_cad_script
         part, script_log, merged = execute_cad_script(
@@ -611,7 +845,7 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         part = bd.Box(L, W, H)
 
     # Apply fillet and chamfer only for generic templates (specialized/custom brackets apply geometry natively)
-    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script"):
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script", "multiview_feature_graph"):
         if spec.fillet_radius > 0:
             part = _safe_fillet(part, float(spec.fillet_radius), feature_log)
 
@@ -623,7 +857,7 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
     z_min, z_max = bb.min.Z, bb.max.Z
     part_total_h = max(0.5, z_max - z_min)
 
-    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script") and spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script", "multiview_feature_graph") and spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
         hd = float(spec.hole_pattern_diameter)
         cut_h = part_total_h + 4.0
         hole_pts: List[Tuple[float, float]] = []

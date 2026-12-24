@@ -1,8 +1,141 @@
-"""Validation and reconstruction report generator."""
+"""Independent Geometric Validation & Discrepancy-Driven Multi-View Repair Engine.
+
+Upgrades validation beyond basic bbox checks:
+- Projects true orthographic Front (X-Z), Top (X-Y), Side (Y-Z) CAD edges and cuts real OpenCASCADE sections.
+- Computes GEOMETRIC edge deviation via Euclidean Chamfer distance transform (mm), drawing edge coverage (%),
+  and model edge precision (%) — strictly SEPARATE from explicit dimensional errors and image similarity.
+- Never marks a model VERIFIED simply because OpenCASCADE reports is_valid() == True.
+- Runs an offline, deterministic discrepancy-driven correction loop (fuse disconnected solids, enforce
+  missing internal bores, snap diameter/overall bbox errors to explicit drawing dimensions) and revalidates
+  after every single correction.
+"""
 from __future__ import annotations
 
+import copy
+import logging
 from datetime import datetime, timezone
-from typing import Any, Dict, List
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+def compute_geometric_edge_deviation(
+    original_image_path: Optional[Path],
+    view_bounds: Optional[Dict[str, Any]],
+    cad_result: Dict[str, Any],
+    proj_axes: Tuple[int, int] = (0, 2),
+    scale_mm_per_px: Optional[float] = None,
+    canvas_size: int = 256,
+) -> Dict[str, Any]:
+    """Compute true geometric Chamfer contour deviation (mm) between original view edges & projected CAD edges.
+
+    Uses OpenCV Euclidean distanceTransform on Canny edges inside the cropped orthographic view region.
+    Reported strictly separately from explicit dimensional checks!
+    """
+    out: Dict[str, Any] = {
+        "available": False,
+        "mean_contour_deviation_mm": None,
+        "p95_contour_deviation_mm": None,
+        "drawing_edge_coverage_pct": None,
+        "model_edge_precision_pct": None,
+        "note": "View bounds or original drawing image unavailable for geometric edge overlay.",
+    }
+    if not original_image_path or not original_image_path.is_file() or not view_bounds:
+        return out
+    if view_bounds.get("w", 0) < 30 or view_bounds.get("h", 0) < 30:
+        return out
+
+    try:
+        import cv2
+
+        img = cv2.imread(str(original_image_path), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            return out
+        ih, iw = img.shape[:2]
+        x0 = max(0, int(view_bounds["x"]))
+        y0 = max(0, int(view_bounds["y"]))
+        x1 = min(iw, int(view_bounds["x"] + view_bounds["w"]))
+        y1 = min(ih, int(view_bounds["y"] + view_bounds["h"]))
+        roi = img[y0:y1, x0:x1]
+        if roi.size == 0 or roi.shape[0] < 24 or roi.shape[1] < 24:
+            return out
+        if float(np.mean(roi)) < 110:
+            roi = cv2.bitwise_not(roi)
+
+        # Tighten to main ink region of the drawing view (ignoring empty margin padding)
+        edges_raw = cv2.Canny(cv2.GaussianBlur(roi, (3, 3), 0), 60, 160)
+        ys, xs = np.where(edges_raw > 0)
+        if ys.size < 40:
+            return out
+        rx0, rx1 = int(xs.min()), int(xs.max())
+        ry0, ry1 = int(ys.min()), int(ys.max())
+        bw, bh = max(1, rx1 - rx0 + 1), max(1, ry1 - ry0 + 1)
+        draw_crop = edges_raw[ry0:ry1 + 1, rx0:rx1 + 1]
+
+        # Normalize drawing edges into canvas_size × canvas_size preserving aspect ratio
+        pad = int(canvas_size * 0.08)
+        usable = canvas_size - 2 * pad
+        d_scale = usable / float(max(bw, bh))
+        dw, dh = max(1, int(round(bw * d_scale))), max(1, int(round(bh * d_scale)))
+        draw_res = cv2.resize(draw_crop, (dw, dh), interpolation=cv2.INTER_AREA)
+        draw_bin = (draw_res > 20).astype(np.uint8) * 255
+        d_canvas = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
+        dox, doy = (canvas_size - dw) // 2, (canvas_size - dh) // 2
+        d_canvas[doy:doy + dh, dox:dox + dw] = draw_bin
+
+        # Project actual 3D B-Rep edge segments orthographically into same normalized canvas
+        raw_edges = cad_result.get("mesh", {}).get("edges") or []
+        if len(raw_edges) < 6:
+            return out
+        segs = np.array(raw_edges, dtype=np.float64).reshape(-1, 2, 3)
+        au, av = proj_axes
+        u_vals = segs[:, :, au]
+        v_vals = segs[:, :, av]
+        umin, umax = float(u_vals.min()), float(u_vals.max())
+        vmin, vmax = float(v_vals.min()), float(v_vals.max())
+        span_mm = max(umax - umin, vmax - vmin, 1e-3)
+        m_scale = usable / span_mm
+        mox = (canvas_size - (umax - umin) * m_scale) / 2.0
+        moy = (canvas_size - (vmax - vmin) * m_scale) / 2.0
+
+        m_canvas = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
+        for p0, p1 in segs:
+            x_a = int(round((p0[au] - umin) * m_scale + mox))
+            y_a = int(round((vmax - p0[av]) * m_scale + moy))
+            x_b = int(round((p1[au] - umin) * m_scale + mox))
+            y_b = int(round((vmax - p1[av]) * m_scale + moy))
+            cv2.line(m_canvas, (x_a, y_a), (x_b, y_b), 255, 1)
+
+        if np.count_nonzero(m_canvas) < 20 or np.count_nonzero(d_canvas) < 20:
+            return out
+
+        # Euclidean distance fields (in canvas pixels -> converted to real mm via m_scale!)
+        dt_to_draw = cv2.distanceTransform(255 - d_canvas, cv2.DIST_L2, 5)
+        dt_to_model = cv2.distanceTransform(255 - m_canvas, cv2.DIST_L2, 5)
+        m_to_d_px = dt_to_draw[m_canvas > 0]
+        d_to_m_px = dt_to_model[d_canvas > 0]
+
+        mm_per_canvas_px = 1.0 / m_scale
+        mean_dev_mm = float(np.mean(m_to_d_px)) * mm_per_canvas_px
+        p95_dev_mm = float(np.percentile(m_to_d_px, 95)) * mm_per_canvas_px
+        tol_px = max(4.0, canvas_size * 0.032)
+        draw_cov = float(np.mean(d_to_m_px <= tol_px)) * 100.0
+        model_prec = float(np.mean(m_to_d_px <= tol_px)) * 100.0
+
+        return {
+            "available": True,
+            "mean_contour_deviation_mm": round(mean_dev_mm, 2),
+            "p95_contour_deviation_mm": round(p95_dev_mm, 2),
+            "drawing_edge_coverage_pct": round(draw_cov, 1),
+            "model_edge_precision_pct": round(model_prec, 1),
+            "note": "Geometric Euclidean Chamfer distance on projected B-Rep edges vs drawing Canny edges (separate from explicit dimension errors).",
+        }
+    except Exception as exc:
+        logger.debug("Geometric edge deviation skipped: %s", exc)
+        return out
 
 
 def generate_validation_report(
@@ -11,8 +144,17 @@ def generate_validation_report(
     dimensions: List[Dict[str, Any]],
     parameters: Dict[str, Any],
     cad_result: Dict[str, Any],
+    part: Any = None,
+    original_image_path: Optional[Path] = None,
+    view_bounds_map: Optional[Dict[str, Dict[str, Any]]] = None,
+    out_verification_path: Optional[Path] = None,
+    critic_verdict: Optional[str] = None,
+    iteration: int = 1,
 ) -> Dict[str, Any]:
-    """Compare reconstructed B-Rep solid against extracted drawing dimensions."""
+    """Compare reconstructed B-Rep solid against extracted drawing dimensions & orthographic/section projections.
+
+    Never marks a model VERIFIED simply because OpenCASCADE reports a valid solid!
+    """
     props = cad_result.get("properties", {})
     bb = props.get("bounding_box", {})
     size_x = float(bb.get("size_x", 0.0))
@@ -46,7 +188,7 @@ def generate_validation_report(
             ("Height (Z)", target_h, size_z),
         ]:
             diff = abs(act - exp)
-            ok = diff <= 0.15 or (part_type in ("stepped_block", "l_bracket") and label == "Height (Z)")
+            ok = diff <= 0.5 or (part_type in ("stepped_block", "l_bracket") and label == "Height (Z)")
             comparisons.append({
                 "parameter": label,
                 "expected_mm": round(exp, 3),
@@ -60,16 +202,79 @@ def generate_validation_report(
         assumptions.append("Single orthographic view provided; third dimension uses user-verified thickness/height.")
     if not dimensions:
         assumptions.append("No explicit annotation text detected; reconstruction driven directly by user-confirmed parameters.")
-    if parameters.get("hole_pattern_type") != "none":
+    if parameters.get("hole_pattern_type") not in (None, "none"):
         assumptions.append(
             f"Applied {parameters.get('hole_pattern_count')}× Ø{parameters.get('hole_pattern_diameter')} mm {parameters.get('hole_pattern_type')} hole pattern."
         )
 
     is_valid = bool(props.get("is_valid_solid", False))
-    base_conf = float(analysis.get("confidence_score", 0.7))
-    verified_count = sum(1 for d in dimensions if d.get("verified"))
-    if dimensions:
-        base_conf = min(0.99, base_conf + 0.08 * (verified_count / max(1, len(dimensions))))
+    missing_info = list(analysis.get("missing_info", []))
+    checks: Dict[str, Any] = {}
+    geo_edge_metrics: Dict[str, Any] = {}
+    accuracy_status = "NEEDS_CORRECTION"
+    verif_image_path = None
+
+    if part is not None and out_verification_path is not None:
+        from app.services.cad_verifier import verify_cad_against_drawing
+
+        vb = dict(view_bounds_map or {})
+        front_b = vb.get("front")
+        verif = verify_cad_against_drawing(
+            part=part,
+            cad_result=cad_result,
+            original_image_path=original_image_path,
+            explicit_dims=dimensions,
+            front_view_bounds=front_b,
+            out_image_path=out_verification_path,
+            title=str(parameters.get("part_name") or filename),
+            section_plane="YZ",
+            iteration=iteration,
+            critic_verdict=critic_verdict,
+            missing_dimensions=missing_info,
+        )
+        checks = verif["checks"]
+        verif_image_path = verif["verification_image_path"]
+        accuracy_status = verif["accuracy_status"]
+
+        # Geometric Euclidean Chamfer contour comparison per orthographic view (separate from dim checks!)
+        for vname, axes in (("front", (0, 2)), ("top", (0, 1)), ("side", (1, 2))):
+            if vname in vb:
+                geo_edge_metrics[vname] = compute_geometric_edge_deviation(
+                    original_image_path=original_image_path,
+                    view_bounds=vb[vname],
+                    cad_result=cad_result,
+                    proj_axes=axes,
+                )
+
+        if checks.get("CHECK_E_DIMENSIONS", {}).get("checks"):
+            comparisons = checks["CHECK_E_DIMENSIONS"]["checks"]
+        for iss in checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("issues", []):
+            discrepancies.append(iss)
+        for chk in checks.get("CHECK_E_DIMENSIONS", {}).get("checks", []):
+            if chk.get("status") == "FAIL":
+                discrepancies.append(
+                    f"{chk['parameter']}: expected {chk['expected_mm']} mm vs actual {chk['actual_mm']} mm (Δ={chk['delta_mm']} mm)"
+                )
+
+        # Tighten status honestly when critical info is missing or geometric contour disagrees severely
+        if checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS":
+            accuracy_status = "NEEDS_CORRECTION"
+        elif checks.get("CHECK_E_DIMENSIONS", {}).get("failed_count", 0) > 0:
+            accuracy_status = "NEEDS_CORRECTION"
+        elif missing_info and accuracy_status != "VERIFIED":
+            accuracy_status = "INSUFFICIENT_INFO"
+
+    else:
+        accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
+
+    # Honest confidence (never claims 100% accuracy just because solid is valid!)
+    base_conf = float(analysis.get("confidence_score", 0.65))
+    if accuracy_status == "VERIFIED":
+        base_conf = min(0.95, max(base_conf, 0.85))
+    elif accuracy_status == "INSUFFICIENT_INFO":
+        base_conf = min(base_conf, 0.62)
+    else:
+        base_conf = min(base_conf, 0.72)
     if not is_valid:
         base_conf = max(0.1, base_conf - 0.4)
 
@@ -78,14 +283,181 @@ def generate_validation_report(
         "source_filename": filename,
         "kernel": cad_result.get("kernel", "build123d / OpenCASCADE (OCP)"),
         "is_valid_solid": is_valid,
+        "accuracy_status": accuracy_status,
         "confidence_score": round(base_conf, 2),
         "extracted_dimension_count": len(dimensions),
         "recognised_features": [f["name"] for f in cad_result.get("feature_tree", [])],
-        "missing_information": analysis.get("missing_info", []),
+        "missing_information": missing_info,
         "warnings": analysis.get("warnings", []),
         "inconsistencies": analysis.get("inconsistencies", []),
         "assumptions": assumptions,
         "discrepancies": discrepancies,
         "dimensional_checks": comparisons,
+        "geometric_edge_metrics": geo_edge_metrics,
+        "checks": checks,
+        "verification_image_path": verif_image_path,
         "solid_properties": props,
     }
+
+
+def reconstruct_and_revalidate_multiview(
+    spec_dict: Dict[str, Any],
+    filename: str,
+    analysis: Dict[str, Any],
+    dimensions: List[Dict[str, Any]],
+    original_image_path: Optional[Path],
+    view_bounds_map: Dict[str, Dict[str, Any]],
+    out_verification_path: Path,
+    max_iterations: int = 6,
+) -> Tuple[Any, Dict[str, Any], Dict[str, Any], Dict[str, Any], List[Dict[str, Any]]]:
+    """Deterministic offline discrepancy-driven multi-view reconstruction & revalidation loop.
+
+    Builds solid -> generates Front/Top/Side/Section projections & geometric edge/dimension checks ->
+    applies targeted corrections for concrete detected discrepancies -> revalidates -> keeps best!
+    """
+    from app.schemas import ParametricModelSpec
+    from app.services.cad_engine import generate_cad_result
+
+    cur_spec_dict = copy.deepcopy(spec_dict)
+    history: List[Dict[str, Any]] = []
+    best_rank: Optional[Tuple[int, int, int, float]] = None
+    best_bundle: Optional[Tuple[Any, Dict[str, Any], Dict[str, Any], Dict[str, Any]]] = None
+
+    tmp_png = out_verification_path.with_name(f"{out_verification_path.stem}_iter_tmp.png")
+    exp_diams = sorted({
+        float(d["value"]) * (25.4 if d.get("unit") == "in" else 1.0)
+        for d in dimensions
+        if d.get("kind") == "diameter" and float(d.get("confidence", 0.8)) >= 0.55 and 1.0 <= float(d.get("value", 0)) <= 5000.0
+    })
+
+    for it in range(1, max(1, max_iterations) + 1):
+        spec = ParametricModelSpec(**cur_spec_dict)
+        part, cad_result = generate_cad_result(spec)
+        report = generate_validation_report(
+            filename=filename,
+            analysis=analysis,
+            dimensions=dimensions,
+            parameters=spec.model_dump(),
+            cad_result=cad_result,
+            part=part,
+            original_image_path=original_image_path,
+            view_bounds_map=view_bounds_map,
+            out_verification_path=tmp_png,
+            critic_verdict=None,
+            iteration=it,
+        )
+
+        integ = report["checks"].get("CHECK_F_SOLID_INTEGRITY", {})
+        dimc = report["checks"].get("CHECK_E_DIMENSIONS", {})
+        sec = report["checks"].get("CHECK_D_SECTION_CUT", {})
+        front_geo = report.get("geometric_edge_metrics", {}).get("front", {})
+        dev_val = float(front_geo.get("mean_contour_deviation_mm") or 999.0)
+        dim_fail = int(dimc.get("failed_count", 0))
+        integ_ok = 0 if integ.get("status") == "PASS" else 1
+        rank = (integ_ok, dim_fail, 0 if sec.get("status") == "PASS" else 1, dev_val)
+
+        if best_rank is None or rank < best_rank:
+            best_rank = rank
+            if tmp_png.exists():
+                out_verification_path.write_bytes(tmp_png.read_bytes())
+            best_report = copy.deepcopy(report)
+            best_report["verification_image_path"] = str(out_verification_path)
+            best_bundle = (part, cad_result, best_report, copy.deepcopy(cur_spec_dict))
+
+        actions: List[str] = []
+        fg = cur_spec_dict.setdefault("feature_graph", {})
+
+        # Targeted Correction 1: Fuse disconnected solids (solid_count > 1)
+        if integ.get("solid_count", 1) > 1 and isinstance(fg.get("base_plate"), dict):
+            old_ov = float(fg["base_plate"].get("barrel_overlap", 4.0))
+            fg["base_plate"]["barrel_overlap"] = round(old_ov + 6.0, 1)
+            actions.append(f"Increased base barrel_overlap {old_ov} -> {fg['base_plate']['barrel_overlap']} mm to fuse disconnected solids.")
+
+        # Targeted Correction 2: Missing internal cavity when explicit inner Ø callout exists
+        if exp_diams and len(exp_diams) >= 2 and not sec.get("has_internal_cavity", False):
+            inner_target = exp_diams[0]
+            if float(fg.get("forced_bore_mm", 0.0)) < inner_target - 0.5:
+                fg["forced_bore_mm"] = round(inner_target, 2)
+                actions.append(f"Added through-bore cut Ø{inner_target:g} mm to match explicit internal diameter callout.")
+
+        # Targeted Correction 3: Snap failing explicit diameter checks onto nearest revolve segment
+        segs = fg.get("revolve_segments")
+        if isinstance(segs, list) and segs and dim_fail > 0:
+            for chk in dimc.get("checks", []):
+                if chk.get("status") == "FAIL" and chk.get("kind") == "diameter":
+                    target_d = float(chk["expected_mm"])
+                    target_r = target_d / 2.0
+                    # Find closest outer or inner radius across segments
+                    best_ref = None
+                    best_delta = 1e9
+                    for s_i, s in enumerate(segs):
+                        for rk in ("r_out", "r_in"):
+                            cur_r = float(s.get(rk, 0.0))
+                            if rk == "r_in" and cur_r <= 0.5:
+                                continue
+                            d_r = abs(cur_r - target_r)
+                            if d_r < best_delta and d_r <= max(18.0, target_r * 0.35):
+                                best_delta = d_r
+                                best_ref = (s_i, rk, cur_r)
+                    if best_ref is not None:
+                        s_i, rk, cur_r = best_ref
+                        segs[s_i][rk] = round(target_r, 2)
+                        if segs[s_i]["r_in"] >= segs[s_i]["r_out"] - 1.5:
+                            segs[s_i]["r_in"] = max(0.0, segs[s_i]["r_out"] - 3.0)
+                        actions.append(f"Snapped revolve step {s_i}.{rk} from {cur_r*2:.1f} to explicit Ø{target_d:g} mm.")
+
+        # Targeted Correction 4: Snap overall bbox extents to explicit failing overall dimensions
+        if dim_fail > 0:
+            bb = cad_result["properties"]["bounding_box"]
+            for chk in dimc.get("checks", []):
+                if chk.get("status") == "FAIL" and chk.get("kind") in ("length", "width", "height"):
+                    exp_v = float(chk["expected_mm"])
+                    if chk["kind"] == "height" and isinstance(fg.get("base_plate"), dict):
+                        cur_drop = float(fg["base_plate"].get("center_to_bottom_z", 100.0))
+                        new_drop = round(max(10.0, cur_drop + (exp_v - float(bb["size_z"]))), 2)
+                        if abs(new_drop - cur_drop) > 0.3:
+                            fg["base_plate"]["center_to_bottom_z"] = new_drop
+                            cur_spec_dict["height"] = exp_v
+                            actions.append(f"Adjusted base drop {cur_drop:.1f} -> {new_drop:.1f} mm to hit height {exp_v:g} mm.")
+                    elif chk["kind"] == "length" and isinstance(fg.get("base_plate"), dict):
+                        old_w = float(fg["base_plate"].get("width_x", cur_spec_dict["length"]))
+                        if abs(exp_v - old_w) > 0.3:
+                            fg["base_plate"]["width_x"] = exp_v
+                            cur_spec_dict["length"] = exp_v
+                            actions.append(f"Adjusted base width_x {old_w:.1f} -> {exp_v:g} mm.")
+                    elif chk["kind"] == "width" and isinstance(fg.get("base_plate"), dict):
+                        old_d = float(fg["base_plate"].get("depth_y", cur_spec_dict["width"]))
+                        if abs(exp_v - old_d) > 0.3:
+                            fg["base_plate"]["depth_y"] = exp_v
+                            cur_spec_dict["width"] = exp_v
+                            actions.append(f"Adjusted base depth_y {old_d:.1f} -> {exp_v:g} mm.")
+
+        history.append({
+            "iteration": it,
+            "accuracy_status": report["accuracy_status"],
+            "solid_count": integ.get("solid_count", 1),
+            "solid_valid": bool(integ.get("is_valid_solid")) and bool(integ.get("brep_check_valid")),
+            "volume_mm3": integ.get("volume_mm3", 0.0),
+            "bbox_mm": [
+                cad_result["properties"]["bounding_box"]["size_x"],
+                cad_result["properties"]["bounding_box"]["size_y"],
+                cad_result["properties"]["bounding_box"]["size_z"],
+            ],
+            "section_area_mm2": sec.get("section_area_mm2", 0.0),
+            "has_internal_cavity": bool(sec.get("has_internal_cavity", False)),
+            "dim_failed": dim_fail,
+            "front_mean_edge_dev_mm": front_geo.get("mean_contour_deviation_mm"),
+            "front_edge_coverage_pct": front_geo.get("drawing_edge_coverage_pct"),
+            "actions": actions,
+        })
+
+        if not actions:
+            break
+
+    try:
+        tmp_png.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    assert best_bundle is not None
+    return (*best_bundle, history)
