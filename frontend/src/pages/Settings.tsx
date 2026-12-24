@@ -9,6 +9,8 @@ export const Settings: React.FC = () => {
   const [projection, setProjection] = useState<Projection>('third_angle');
   const [geminiKey, setGeminiKey] = useState('');
   const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [geminiTest, setGeminiTest] = useState<{ ok: boolean; message: string } | null>(null);
+  const [testingKey, setTestingKey] = useState(false);
   const [saved, setSaved] = useState(false);
 
   useEffect(() => {
@@ -28,8 +30,31 @@ export const Settings: React.FC = () => {
     });
     setGeminiConfigured(Boolean(res.gemini_configured));
     setGeminiKey('');
+    setGeminiTest(null);
     setSaved(true);
     setTimeout(() => setSaved(false), 2000);
+  };
+
+  const handleTestKey = async () => {
+    setTestingKey(true);
+    setGeminiTest(null);
+    try {
+      if (geminiKey.trim()) {
+        const res = await api.updateSettings({
+          default_units: units,
+          default_projection: projection,
+          gemini_api_key: geminiKey.trim(),
+        });
+        setGeminiConfigured(Boolean(res.gemini_configured));
+        setGeminiKey('');
+      }
+      const testRes = await api.testGeminiKey();
+      setGeminiTest(testRes);
+    } catch (e) {
+      setGeminiTest({ ok: false, message: (e as Error).message });
+    } finally {
+      setTestingKey(false);
+    }
   };
 
   const StatusRow: React.FC<{ label: string; ok: boolean; detail: string }> = ({ label, ok, detail }) => (
@@ -103,7 +128,7 @@ export const Settings: React.FC = () => {
             />
           </label>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
             onClick={handleSave}
@@ -111,8 +136,35 @@ export const Settings: React.FC = () => {
           >
             Save Preferences
           </button>
+          <button
+            type="button"
+            disabled={testingKey || (!geminiConfigured && !geminiKey.trim())}
+            onClick={handleTestKey}
+            className="px-4 py-2 rounded border border-border bg-panel hover:bg-obsidian disabled:opacity-50 text-slate-200 text-xs font-semibold"
+          >
+            {testingKey ? 'Testing Key...' : 'Save & Test Gemini Key'}
+          </button>
+          <a
+            href="https://aistudio.google.com/apikey"
+            target="_blank"
+            rel="noreferrer"
+            className="text-xs text-electric hover:underline"
+          >
+            Get free Gemini API key →
+          </a>
           {saved && <span className="text-xs text-emerald-400">Saved.</span>}
         </div>
+        {geminiTest && (
+          <div
+            className={`p-2.5 rounded text-xs border ${
+              geminiTest.ok
+                ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200'
+                : 'bg-red-500/10 border-red-500/30 text-red-200'
+            }`}
+          >
+            {geminiTest.message}
+          </div>
+        )}
       </div>
 
       {/* Capabilities */}

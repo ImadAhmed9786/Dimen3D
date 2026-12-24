@@ -59,3 +59,25 @@ def update_settings(payload: SettingsUpdate, db: Session = Depends(get_db)):
             db.add(AppSetting(key=k, value=v))
     db.commit()
     return get_settings(db)
+
+
+@router.post("/test-gemini")
+def test_gemini_connection(db: Session = Depends(get_db)):
+    """Verify the saved Gemini API key against the Gemini API without storing or exposing it."""
+    import os
+    import httpx
+
+    rows = {r.key: r.value for r in db.query(AppSetting).all()}
+    api_key = (rows.get("gemini_api_key") or "").strip() or (os.environ.get("GEMINI_API_KEY") or "").strip()
+    if not api_key:
+        return {"ok": False, "message": "No Gemini API key saved yet. Paste your key and click Save Preferences first."}
+
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash?key={api_key}"
+    try:
+        with httpx.Client(timeout=15.0) as client:
+            resp = client.get(url)
+        if resp.status_code == 200:
+            return {"ok": True, "message": "Connected to Gemini API (gemini-2.5-flash ready)."}
+        return {"ok": False, "message": f"Gemini API returned HTTP {resp.status_code}. Check that your key is valid and enabled."}
+    except Exception as exc:
+        return {"ok": False, "message": f"Could not reach Gemini API: {exc}"}

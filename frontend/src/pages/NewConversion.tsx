@@ -80,7 +80,12 @@ export const NewConversion: React.FC = () => {
       setSpec(c.parameters || null);
       setSearchParams({ id: c.id });
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -96,7 +101,12 @@ export const NewConversion: React.FC = () => {
       setSpec(null);
       setSearchParams({ id: c.id });
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -113,7 +123,12 @@ export const NewConversion: React.FC = () => {
       setSpec(c.parameters || null);
       setPreviewNonce((n) => n + 1);
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -128,7 +143,12 @@ export const NewConversion: React.FC = () => {
       setConversion(c);
       setPreviewNonce((n) => n + 1);
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -145,7 +165,12 @@ export const NewConversion: React.FC = () => {
       setSpec(c.parameters || null);
       navigate(`/workspace/${c.id}`);
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -160,7 +185,12 @@ export const NewConversion: React.FC = () => {
       setConversion(c);
       navigate(`/workspace/${c.id}`);
     } catch (e) {
-      setError((e as Error).message);
+      const msg = (e as Error).message || '';
+      setError(
+        msg.includes('Failed to fetch')
+          ? 'DIMEN3D backend is not running or was closed. Close all DIMEN3D windows and reopen DIMEN3D.lnk.'
+          : msg,
+      );
     } finally {
       setBusy(null);
     }
@@ -253,6 +283,7 @@ export const NewConversion: React.FC = () => {
                 accept=".png,.jpg,.jpeg,.bmp,.tiff,.tif,.pdf,.dxf,.dwg,.svg"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
+                  e.target.value = '';
                   if (f) handleFile(f);
                 }}
               />

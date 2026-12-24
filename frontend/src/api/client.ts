@@ -40,6 +40,8 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
     }),
+  testGeminiKey: () =>
+    request<{ ok: boolean; message: string }>('/api/system/test-gemini', { method: 'POST' }),
 
   listProjects: () => request<Project[]>('/api/projects'),
   createProject: (payload: { name: string; description: string; units: Units; projection: Projection }) =>

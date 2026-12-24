@@ -176,8 +176,18 @@ def main() -> None:
                 "--disable-features=TranslateUI",
             ]
             logger.info("Opening native app window via %s", browser)
+            launch_t = time.monotonic()
             proc = subprocess.Popen(cmd)
             proc.wait()
+            elapsed = time.monotonic() - launch_t
+            if elapsed < 5.0 and server_thread is not None:
+                # Edge/Chrome handed the --app window off to an already-open browser process and exited immediately.
+                # NEVER kill the backend server out from under the open window!
+                logger.info(
+                    "Browser launcher returned in %.2fs (window delegated to existing browser); keeping server alive.",
+                    elapsed,
+                )
+                server_thread.join()
         else:
             import webbrowser
             webbrowser.open(url)
