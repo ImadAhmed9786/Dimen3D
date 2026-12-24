@@ -438,26 +438,17 @@ def interpret_drawing_with_gemini(
         f"Previously extracted OCR numbers (may be incomplete): {[d.get('raw_text') for d in existing_dims[:20]]}"
     )
 
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={api_key}"
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": mime, "data": b64}},
-                ]
-            }
+    from app.services.gemini_client import call_gemini_generate
+
+    text, _used_model = call_gemini_generate(
+        api_key=api_key,
+        parts=[
+            {"text": prompt},
+            {"inline_data": {"mime_type": mime, "data": b64}},
         ],
-        "generationConfig": {"temperature": 0.1},
-    }
-
-    with httpx.Client(timeout=45.0) as client:
-        resp = client.post(url, json=payload)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini Vision API returned HTTP {resp.status_code}: {resp.text[:250]}")
-        data = resp.json()
-
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        temperature=0.1,
+        timeout_sec=45.0,
+    )
     # Strip optional markdown code fences
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)

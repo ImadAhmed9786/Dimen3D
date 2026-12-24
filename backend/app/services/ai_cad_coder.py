@@ -269,32 +269,24 @@ Previous script:
     return base
 
 
-def _call_gemini_vision(image_path: Path, api_key: str, prompt: str, model: str = "gemini-2.5-flash") -> Dict[str, Any]:
+def _call_gemini_vision(image_path: Path, api_key: str, prompt: str, model: str = "gemini-3-flash-preview") -> Dict[str, Any]:
+    from app.services.gemini_client import call_gemini_generate
+
     img_bytes = image_path.read_bytes()
     b64 = base64.b64encode(img_bytes).decode("ascii")
     mime = "image/jpeg" if image_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-    payload = {
-        "contents": [
-            {
-                "parts": [
-                    {"text": prompt},
-                    {"inline_data": {"mime_type": mime, "data": b64}},
-                ]
-            }
+    text, used_model = call_gemini_generate(
+        api_key=api_key,
+        parts=[
+            {"text": prompt},
+            {"inline_data": {"mime_type": mime, "data": b64}},
         ],
-        "generationConfig": {"temperature": 0.15},
-    }
-    with httpx.Client(timeout=90.0) as client:
-        resp = client.post(url, json=payload)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Gemini Vision API returned HTTP {resp.status_code}: {resp.text[:300]}")
-        data = resp.json()
-
-    text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        temperature=0.15,
+        timeout_sec=90.0,
+    )
+    logger.info("AI CAD coder used Gemini model: %s", used_model)
     text = re.sub(r"^```(?:json)?\s*", "", text)
     text = re.sub(r"\s*```$", "", text)
-    # Extract outermost JSON object if the model added prose
     start = text.find("{")
     end = text.rfind("}")
     if start != -1 and end > start:
