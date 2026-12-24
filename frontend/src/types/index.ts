@@ -1,0 +1,334 @@
+export type Units = 'mm' | 'in';
+export type Projection = 'first_angle' | 'third_angle';
+export type ConversionStatus =
+  | 'uploaded'
+  | 'analyzing'
+  | 'awaiting_verification'
+  | 'reconstructing'
+  | 'completed'
+  | 'failed';
+
+export type PartType =
+  | 'plate_with_holes'
+  | 'block'
+  | 'cylinder_flange'
+  | 'l_bracket'
+  | 'revolved_shaft'
+  | 'enclosure_shell'
+  | 'stepped_block'
+  | 'slotted_rib_bracket'
+  | 'flanged_boss_bracket'
+  | 'revolved_housing'
+  | 'custom_profile';
+
+export interface MissingDimEntry {
+  key: string;
+  label: string;
+  value: number;
+  suggested_by_aspect_ratio: number | null;
+  formula: string | null;
+  status: 'explicit' | 'aspect_ratio_estimated' | 'missing';
+  confidence: number;
+  note: string;
+}
+
+export interface EstimateMissingResult {
+  part_type: PartType;
+  anchor_mm: number;
+  anchor_axis: string;
+  mm_per_px: number | null;
+  missing_count: number;
+  resolution: MissingDimEntry[];
+  updated_parameters: ParametricModelSpec;
+  ai_vision_used: boolean;
+  ai_reasoning: string | null;
+}
+
+export type DimensionKind =
+  | 'length'
+  | 'width'
+  | 'height'
+  | 'diameter'
+  | 'radius'
+  | 'hole_depth'
+  | 'hole_spacing'
+  | 'wall_thickness'
+  | 'angle'
+  | 'fillet_radius'
+  | 'chamfer'
+  | 'thread'
+  | 'slot_width'
+  | 'slot_length'
+  | 'unknown';
+
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  units: Units;
+  projection: Projection;
+  conversion_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExtractedDimension {
+  id: string;
+  label: string;
+  kind: DimensionKind;
+  value: number;
+  unit: 'mm' | 'in' | 'deg';
+  raw_text: string;
+  source: 'explicit_vector' | 'explicit_ocr' | 'geometry_measured' | 'user_defined';
+  confidence: number;
+  tolerance?: string | null;
+  view?: string | null;
+  verified: boolean;
+  notes?: string | null;
+}
+
+export interface HoleFeature {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  diameter: number;
+  depth?: number | null;
+  pattern?: string | null;
+  count: number;
+}
+
+export interface SlotFeature {
+  id: string;
+  label: string;
+  x: number;
+  y: number;
+  length: number;
+  width: number;
+  depth?: number | null;
+}
+
+export interface ParametricModelSpec {
+  part_type: PartType;
+  part_name: string;
+  classification_note?: string | null;
+  profile_polygon?: number[][];
+  profile_holes?: number[][][];
+  units: Units;
+  projection: Projection;
+  length: number;
+  width: number;
+  height: number;
+  outer_diameter: number;
+  inner_diameter: number;
+  boss_diameter: number;
+  boss_height: number;
+  wall_thickness: number;
+  step_height: number;
+  step_length: number;
+  slot_length?: number;
+  base_outer_radius?: number;
+  slot_inner_radius?: number;
+  boss_offset_y?: number;
+  boss_outer_radius?: number;
+  boss_hole_diameter?: number;
+  boss_depth?: number;
+  rib_depth?: number;
+  overall_height?: number;
+  body_length?: number;
+  foot_length?: number;
+  bore_rear_d?: number;
+  bore_mid_d?: number;
+  bore_front_d?: number;
+  rear_wall_len?: number;
+  cavity_len?: number;
+  groove_width?: number;
+  step_width?: number;
+  fillet_radius: number;
+  chamfer_size: number;
+  mirror_x: boolean;
+  mirror_y: boolean;
+  hole_pattern_type: 'none' | 'corners' | 'linear' | 'circular';
+  hole_pattern_count: number;
+  hole_pattern_diameter: number;
+  hole_pattern_pcd: number;
+  hole_margin: number;
+  holes: HoleFeature[];
+  slots: SlotFeature[];
+}
+
+export interface CadFeatureNode {
+  id: string;
+  name: string;
+  type: string;
+  parameters: Record<string, unknown>;
+  status: 'ok' | 'warning';
+  note?: string;
+}
+
+export interface CadMesh {
+  vertices: number[];
+  indices: number[];
+  edges: number[];
+  vertex_count: number;
+  triangle_count: number;
+  edge_segment_count: number;
+}
+
+export interface SolidProperties {
+  is_valid_solid: boolean;
+  volume_mm3: number;
+  surface_area_mm2: number;
+  bounding_box: {
+    min_x: number;
+    min_y: number;
+    min_z: number;
+    max_x: number;
+    max_y: number;
+    max_z: number;
+    size_x: number;
+    size_y: number;
+    size_z: number;
+  };
+  face_count: number;
+  edge_count: number;
+  vertex_count: number;
+}
+
+export interface CadResult {
+  kernel: string;
+  part_name: string;
+  part_type: PartType;
+  feature_tree: CadFeatureNode[];
+  mesh: CadMesh;
+  properties: SolidProperties;
+}
+
+export interface ExportRecord {
+  id: string;
+  conversion_id: string;
+  format: 'step' | 'iges' | 'stl' | 'sldprt';
+  filename: string;
+  file_size_bytes: number;
+  is_native: boolean;
+  validated: boolean;
+  created_at: string;
+  download_url: string;
+}
+
+export interface ValidationReport {
+  generated_at: string;
+  source_filename: string;
+  kernel: string;
+  is_valid_solid: boolean;
+  confidence_score: number;
+  extracted_dimension_count: number;
+  recognised_features: string[];
+  missing_information: string[];
+  warnings: string[];
+  inconsistencies: string[];
+  assumptions: string[];
+  discrepancies: string[];
+  dimensional_checks: Array<{
+    parameter: string;
+    expected_mm: number;
+    actual_mm: number;
+    delta_mm: number;
+    status: string;
+  }>;
+  solid_properties: SolidProperties;
+}
+
+export interface ConversionSummary {
+  id: string;
+  project_id: string | null;
+  original_filename: string;
+  file_extension: string;
+  file_size_bytes: number;
+  status: ConversionStatus;
+  units: Units;
+  projection: Projection;
+  confidence_score: number | null;
+  is_solid_valid: boolean;
+  has_preview: boolean;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ConversionDetail extends ConversionSummary {
+  preview_url: string | null;
+  analysis: {
+    source_type: string;
+    layers: string[];
+    bbox: { min_x: number; min_y: number; max_x: number; max_y: number; width: number; height: number } | null;
+    counts: Record<string, number>;
+    circle_count: number;
+    text_count: number;
+    raw_texts: string[];
+    multiview: {
+      projection: Projection;
+      projection_label: string;
+      detected_views: Array<{ view_type: string; detection_source: string; label?: string; confidence: number }>;
+      view_count: number;
+      warnings: string[];
+      inconsistencies: string[];
+      missing_info: string[];
+    };
+    extracted_profile?: { vertex_count: number; hole_count: number; aspect_h_over_w: number };
+    missing_dimension_report?: {
+      part_type: PartType;
+      anchor_mm: number;
+      anchor_axis: string;
+      mm_per_px: number | null;
+      missing_count: number;
+      resolution: MissingDimEntry[];
+    };
+  } | null;
+  dimensions: ExtractedDimension[];
+  parameters: ParametricModelSpec | null;
+  cad_result: CadResult | null;
+  report: ValidationReport | null;
+  exports: ExportRecord[];
+}
+
+export interface DashboardData {
+  stats: {
+    total_projects: number;
+    total_conversions: number;
+    completed_conversions: number;
+    valid_solids: number;
+    total_exports: number;
+    average_confidence: number | null;
+  };
+  recent_projects: Project[];
+  recent_conversions: Array<{
+    id: string;
+    project_id: string | null;
+    original_filename: string;
+    file_extension: string;
+    status: ConversionStatus;
+    confidence_score: number | null;
+    is_solid_valid: boolean;
+    has_preview: boolean;
+    preview_url: string | null;
+    created_at: string;
+  }>;
+  recent_exports: ExportRecord[];
+}
+
+export interface SystemCapabilities {
+  os: string;
+  python_version: string;
+  supported_input_formats: string[];
+  max_upload_mb: number;
+  cad_kernel: { available: boolean; engine: string | null; version?: string; error?: string };
+  opencv: { available: boolean; version?: string };
+  pymupdf: { available: boolean; version?: string };
+  ezdxf: { available: boolean; version?: string };
+  ocr: { tesseract_available: boolean; tesseract_path: string | null; vector_text_extraction: boolean; note: string };
+  dwg_converter: { available: boolean; oda_path: string | null; libredwg_path: string | null; note: string };
+  solidworks: { available: boolean; reason: string; path: string | null };
+  freecad: { available: boolean; path: string | null };
+  export_formats: { step: boolean; iges: boolean; stl: boolean; sldprt: boolean };
+}

@@ -1,0 +1,109 @@
+import type {
+  ConversionDetail,
+  ConversionSummary,
+  DashboardData,
+  EstimateMissingResult,
+  ExportRecord,
+  ExtractedDimension,
+  ParametricModelSpec,
+  Project,
+  Projection,
+  SystemCapabilities,
+  Units,
+} from '../types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getDashboard: () => request<DashboardData>('/api/dashboard'),
+  getCapabilities: () => request<SystemCapabilities>('/api/system/capabilities'),
+  getSettings: () =>
+    request<{ default_units: Units; default_projection: Projection; gemini_configured?: boolean }>('/api/system/settings'),
+  updateSettings: (payload: { default_units?: Units; default_projection?: Projection; gemini_api_key?: string }) =>
+    request<{ default_units: Units; default_projection: Projection; gemini_configured?: boolean }>('/api/system/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+
+  listProjects: () => request<Project[]>('/api/projects'),
+  createProject: (payload: { name: string; description: string; units: Units; projection: Projection }) =>
+    request<Project>('/api/projects', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteProject: (id: string) => request<{ deleted: boolean }>(`/api/projects/${id}`, { method: 'DELETE' }),
+
+  listConversions: (projectId?: string) =>
+    request<ConversionSummary[]>(projectId ? `/api/conversions?project_id=${projectId}` : '/api/conversions'),
+  getConversion: (id: string) => request<ConversionDetail>(`/api/conversions/${id}`),
+  uploadDrawing: (file: File, opts: { project_id?: string; units: Units; projection: Projection }) => {
+    const fd = new FormData();
+    fd.append('file', file);
+    if (opts.project_id) fd.append('project_id', opts.project_id);
+    fd.append('units', opts.units);
+    fd.append('projection', opts.projection);
+    return request<ConversionDetail>('/api/conversions/upload', { method: 'POST', body: fd });
+  },
+  createSample: (projectId?: string) =>
+    request<ConversionDetail>(
+      projectId ? `/api/conversions/sample?project_id=${projectId}` : '/api/conversions/sample',
+      { method: 'POST' },
+    ),
+  analyzeConversion: (id: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/analyze`, { method: 'POST' }),
+  verifyDimensions: (
+    id: string,
+    payload: { dimensions: ExtractedDimension[]; units?: Units; projection?: Projection; parameters?: ParametricModelSpec },
+  ) =>
+    request<ConversionDetail>(`/api/conversions/${id}/dimensions`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  reconstruct: (id: string, payload: { parameters: ParametricModelSpec; dimensions?: ExtractedDimension[] }) =>
+    request<ConversionDetail>(`/api/conversions/${id}/reconstruct`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  estimateMissing: (
+    id: string,
+    payload: {
+      parameters: ParametricModelSpec;
+      anchor_mm?: number;
+      anchor_axis?: 'front_w' | 'front_h' | 'top_w' | 'top_h' | 'side_w' | 'side_h';
+      apply_aspect_ratio?: boolean;
+      use_ai_vision?: boolean;
+    },
+  ) =>
+    request<EstimateMissingResult>(`/api/conversions/${id}/estimate-missing`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  deleteConversion: (id: string) =>
+    request<{ deleted: boolean }>(`/api/conversions/${id}`, { method: 'DELETE' }),
+
+  exportModel: (conversionId: string, format: 'step' | 'iges' | 'stl' | 'sldprt') =>
+    request<ExportRecord>(`/api/exports/${conversionId}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ format }),
+    }),
+  listExports: () => request<ExportRecord[]>('/api/exports'),
+};

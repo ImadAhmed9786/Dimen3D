@@ -1,0 +1,834 @@
+"""Genuine 3D CAD solid modeling kernel powered by build123d / OpenCASCADE (OCP)."""
+from __future__ import annotations
+
+import logging
+import math
+from pathlib import Path
+from typing import Any, Dict, List, Tuple
+
+from app.schemas import ParametricModelSpec
+
+logger = logging.getLogger(__name__)
+
+
+def _safe_fillet(shape: Any, radius: float, feature_log: List[Dict[str, Any]]) -> Any:
+    if radius <= 0:
+        return shape
+    try:
+        from build123d import fillet, Axis
+        edges = shape.edges().filter_by(Axis.Z)
+        if not edges:
+            edges = shape.edges()
+        res = fillet(edges, radius)
+        feature_log.append({
+            "id": "fillet_1",
+            "name": f"Fillet (R{radius:g} mm)",
+            "type": "fillet",
+            "parameters": {"radius": radius},
+            "status": "ok",
+        })
+        return res
+    except Exception as exc:
+        logger.warning("Fillet R%s skipped: %s", radius, exc)
+        feature_log.append({
+            "id": "fillet_1",
+            "name": f"Fillet (R{radius:g} mm) — skipped",
+            "type": "fillet",
+            "parameters": {"radius": radius},
+            "status": "warning",
+            "note": str(exc),
+        })
+        return shape
+
+
+def _safe_chamfer(shape: Any, size: float, feature_log: List[Dict[str, Any]]) -> Any:
+    if size <= 0:
+        return shape
+    try:
+        from build123d import chamfer
+        top_z = shape.bounding_box().max.Z
+        top_edges = [e for e in shape.edges() if abs(e.bounding_box().center().Z - top_z) < 0.05]
+        if not top_edges:
+            top_edges = list(shape.edges())[:4]
+        res = chamfer(top_edges, size)
+        feature_log.append({
+            "id": "chamfer_1",
+            "name": f"Chamfer (C{size:g} mm)",
+            "type": "chamfer",
+            "parameters": {"size": size},
+            "status": "ok",
+        })
+        return res
+    except Exception as exc:
+        logger.warning("Chamfer C%s skipped: %s", size, exc)
+        feature_log.append({
+            "id": "chamfer_1",
+            "name": f"Chamfer (C{size:g} mm) — skipped",
+            "type": "chamfer",
+            "parameters": {"size": size},
+            "status": "warning",
+            "note": str(exc),
+        })
+        return shape
+
+
+def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any]]]:
+    """Construct a genuine B-Rep solid using build123d / OpenCASCADE."""
+    import build123d as bd
+
+    feature_log: List[Dict[str, Any]] = []
+    L = float(spec.length)
+    W = float(spec.width)
+    H = float(spec.height)
+
+    if spec.part_type == "block":
+        part = bd.Box(L, W, H)
+        feature_log.append({
+            "id": "base_extrude",
+            "name": f"Base Extrude ({L:g}×{W:g}×{H:g} mm)",
+            "type": "extrude",
+            "parameters": {"length": L, "width": W, "height": H},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "plate_with_holes":
+        part = bd.Box(L, W, H)
+        feature_log.append({
+            "id": "base_plate",
+            "name": f"Base Plate ({L:g}×{W:g}×{H:g} mm)",
+            "type": "extrude",
+            "parameters": {"length": L, "width": W, "height": H},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "cylinder_flange":
+        od = float(spec.outer_diameter)
+        id_ = float(spec.inner_diameter)
+        bd_d = float(spec.boss_diameter)
+        bh = float(spec.boss_height)
+        flange = bd.Cylinder(radius=od / 2.0, height=H, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        part = flange
+        feature_log.append({
+            "id": "flange_base",
+            "name": f"Flange Disk (Ø{od:g} × {H:g} mm)",
+            "type": "extrude",
+            "parameters": {"outer_diameter": od, "thickness": H},
+            "status": "ok",
+        })
+        if bd_d > id_ and bh > 0:
+            boss = bd.Cylinder(
+                radius=bd_d / 2.0, height=bh, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+            ).moved(bd.Location((0, 0, H)))
+            part = part + boss
+            feature_log.append({
+                "id": "flange_boss",
+                "name": f"Center Boss (Ø{bd_d:g} × {bh:g} mm)",
+                "type": "boolean_union",
+                "parameters": {"boss_diameter": bd_d, "boss_height": bh},
+                "status": "ok",
+            })
+        if id_ > 0.2 and id_ < od:
+            bore = bd.Cylinder(
+                radius=id_ / 2.0, height=H + bh + 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)
+            ).moved(bd.Location((0, 0, -2.0)))
+            part = part - bore
+            feature_log.append({
+                "id": "center_bore",
+                "name": f"Center Bore (Ø{id_:g} mm THRU)",
+                "type": "hole",
+                "parameters": {"inner_diameter": id_},
+                "status": "ok",
+            })
+
+    elif spec.part_type == "l_bracket":
+        t = min(float(spec.wall_thickness), min(L, W, H) * 0.45)
+        base = bd.Box(L, W, t, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        upright = bd.Box(t, W, H, align=(bd.Align.MIN, bd.Align.CENTER, bd.Align.MIN)).moved(
+            bd.Location((-L / 2.0, 0, 0))
+        )
+        part = base + upright
+        feature_log.append({
+            "id": "bracket_base",
+            "name": f"Horizontal Leg ({L:g}×{W:g}×{t:g} mm)",
+            "type": "extrude",
+            "parameters": {"length": L, "width": W, "wall_thickness": t},
+            "status": "ok",
+        })
+        feature_log.append({
+            "id": "bracket_upright",
+            "name": f"Vertical Leg ({H:g}×{W:g}×{t:g} mm)",
+            "type": "boolean_union",
+            "parameters": {"height": H, "wall_thickness": t},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "revolved_shaft":
+        # Genuine revolution of a stepped shaft profile around the Z axis
+        od = float(spec.outer_diameter)
+        step_d = float(spec.boss_diameter) if spec.boss_diameter > 0 else od * 0.65
+        total_len = L
+        shoulder_len = max(5.0, min(spec.step_length if spec.step_length > 0 else L * 0.4, L * 0.85))
+        with bd.BuildPart() as bp:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.BuildLine():
+                    pts = [
+                        (0, 0),
+                        (od / 2.0, 0),
+                        (od / 2.0, shoulder_len),
+                        (step_d / 2.0, shoulder_len),
+                        (step_d / 2.0, total_len),
+                        (0, total_len),
+                        (0, 0),
+                    ]
+                    bd.Polyline(*pts)
+                bd.make_face()
+            bd.revolve(axis=bd.Axis.Z)
+        part = bp.part
+        feature_log.append({
+            "id": "revolve_shaft",
+            "name": f"Revolve Profile (Ø{od:g} / Ø{step_d:g} × {total_len:g} mm)",
+            "type": "revolve",
+            "parameters": {"outer_diameter": od, "step_diameter": step_d, "length": total_len},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "enclosure_shell":
+        t = min(float(spec.wall_thickness), min(L, W, H) * 0.35)
+        outer = bd.Box(L, W, H, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        inner = bd.Box(
+            max(1.0, L - 2 * t), max(1.0, W - 2 * t), max(1.0, H - t + 1.0),
+            align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN),
+        ).moved(bd.Location((0, 0, t)))
+        part = outer - inner
+        feature_log.append({
+            "id": "enclosure_base",
+            "name": f"Enclosure Shell ({L:g}×{W:g}×{H:g}, t={t:g} mm)",
+            "type": "shell",
+            "parameters": {"length": L, "width": W, "height": H, "wall_thickness": t},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "slotted_rib_bracket":
+        # Exact parametric B-Rep solid: slotted obround base + rear-flush vertical boss + tangent rib
+        # Profile lies in the X-Z plane (front view) and extrudes along +Y (depth from rear face Y=0).
+        c2c = float(spec.slot_length)               # e.g., 108 mm
+        r_out = float(spec.base_outer_radius)       # e.g., 34 mm
+        r_in = float(spec.slot_inner_radius)        # e.g., 15 mm
+        base_depth = float(spec.height)             # e.g., 52 mm
+        boss_y = float(spec.boss_offset_y)          # e.g., 76 mm (vertical height above slot axis)
+        r_boss = float(spec.boss_outer_radius)      # e.g., 25 mm
+        hole_d = float(spec.boss_hole_diameter)     # e.g., 18 mm
+        boss_depth = float(spec.boss_depth)         # e.g., 34 mm (flush with rear face)
+        rib_depth = float(spec.rib_depth)           # e.g., 22 mm (flush with rear face)
+        trans_fillet = float(spec.fillet_radius) if spec.fillet_radius > 0 else 15.0
+
+        # Front view orientation: X = horizontal, Z = vertical, Y = depth (0 = rear flat face, +Y = forward)
+        x_left = -c2c / 2.0
+        x_right = c2c / 2.0
+
+        # 1. Slotted obround base (flush from Y=0 rear face to Y=-base_depth stepped front face)
+        with bd.BuildPart() as bp_base:
+            with bd.BuildSketch(bd.Plane.XZ):
+                bd.SlotCenterToCenter(c2c, 2.0 * r_out)
+                bd.SlotCenterToCenter(c2c, 2.0 * r_in, mode=bd.Mode.SUBTRACT)
+            bd.extrude(amount=base_depth)  # Plane.XZ normal is -Y -> faces Three.js front/iso camera!
+        base_solid = bp_base.part
+        feature_log.append({
+            "id": "slotted_base",
+            "name": f"Slotted Base (c2c={c2c:g}, R{r_out:g}/R{r_in:g}, depth={base_depth:g} mm)",
+            "type": "extrude",
+            "parameters": {"slot_length": c2c, "outer_radius": r_out, "inner_radius": r_in, "depth": base_depth},
+            "status": "ok",
+        })
+
+        # 2. Rear-flush vertical boss lug centered at (x_right, boss_y)
+        with bd.BuildPart() as bp_boss:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.BuildLine():
+                    p1 = (x_right - r_boss, 0.0)
+                    p2 = (x_right - r_boss, boss_y)
+                    p3 = (x_right + r_boss, boss_y)
+                    p4 = (x_right + r_boss, 0.0)
+                    bd.Line(p1, p2)
+                    bd.ThreePointArc(p2, (x_right, boss_y + r_boss), p3)
+                    bd.Line(p3, p4)
+                    bd.Line(p4, p1)
+                bd.make_face()
+            bd.extrude(amount=boss_depth)
+        boss_solid = bp_boss.part
+
+        # Inner corner fillet (R15) where left vertical edge of boss meets top horizontal edge of base (Z = r_out)
+        boss_with_fillet = boss_solid
+        if trans_fillet > 0.1:
+            try:
+                with bd.BuildPart() as bp_fil:
+                    with bd.BuildSketch(bd.Plane.XZ):
+                        fx = x_right - r_boss
+                        fz = r_out
+                        r_f = min(trans_fillet, c2c - r_boss - 2.0, boss_y - r_out - 2.0)
+                        if r_f > 0.5:
+                            arc_center = (fx - r_f, fz + r_f)
+                            with bd.BuildLine():
+                                bd.Line((fx - r_f, fz), (fx, fz))
+                                bd.Line((fx, fz), (fx, fz + r_f))
+                                mid = (
+                                    arc_center[0] + r_f * math.cos(-math.pi / 4.0),
+                                    arc_center[1] + r_f * math.sin(-math.pi / 4.0),
+                                )
+                                bd.ThreePointArc((fx, fz + r_f), mid, (fx - r_f, fz))
+                            bd.make_face()
+                    bd.extrude(amount=boss_depth)
+                boss_with_fillet = boss_solid + bp_fil.part
+                feature_log.append({
+                    "id": "boss_base_fillet",
+                    "name": f"Corner Fillet (R{trans_fillet:g} mm)",
+                    "type": "fillet",
+                    "parameters": {"radius": trans_fillet},
+                    "status": "ok",
+                })
+            except Exception as exc:
+                logger.warning("Bracket transition fillet skipped: %s", exc)
+
+        # Cut Ø18 through-hole in boss
+        with bd.BuildPart() as bp_hole:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.Locations((x_right, boss_y)):
+                    bd.Circle(radius=hole_d / 2.0)
+            bd.extrude(amount=(boss_depth + 4.0))
+        boss_hole = bp_hole.part.moved(bd.Location((0, 2.0, 0)))
+
+        # Cut through-slot clearance out of boss bottom overlap so the slot stays 100% open
+        with bd.BuildPart() as bp_slot_clear:
+            with bd.BuildSketch(bd.Plane.XZ):
+                bd.SlotCenterToCenter(c2c, 2.0 * r_in)
+            bd.extrude(amount=(base_depth + 4.0))
+        slot_clear = bp_slot_clear.part.moved(bd.Location((0, 2.0, 0)))
+
+        part = (base_solid + boss_with_fillet) - boss_hole - slot_clear
+        feature_log.append({
+            "id": "vertical_boss",
+            "name": f"Vertical Boss (R{r_boss:g}, H={boss_y:g}, Ø{hole_d:g}, depth={boss_depth:g} mm)",
+            "type": "boolean_union",
+            "parameters": {"boss_outer_radius": r_boss, "boss_offset_y": boss_y, "hole_diameter": hole_d, "depth": boss_depth},
+            "status": "ok",
+        })
+
+        # 3. Exact mathematical external upper-left tangent rib (flush from Y=0 rear face to Y=-rib_depth)
+        dx = x_right - x_left
+        dz = boss_y - 0.0
+        dist = math.hypot(dx, dz)
+        if dist > abs(r_out - r_boss) + 1.0 and rib_depth > 0.2:
+            base_ang = math.atan2(dz, dx)
+            cos_alpha = max(-1.0, min(1.0, (r_out - r_boss) / dist))
+            alpha = math.acos(cos_alpha)
+            normal_ang = base_ang + alpha
+
+            t1 = (x_left + r_out * math.cos(normal_ang), r_out * math.sin(normal_ang))
+            t2 = (x_right + r_boss * math.cos(normal_ang), boss_y + r_boss * math.sin(normal_ang))
+
+            with bd.BuildPart() as bp_rib:
+                with bd.BuildSketch(bd.Plane.XZ):
+                    with bd.BuildLine():
+                        bd.Polyline(
+                            t1,
+                            t2,
+                            (x_right, boss_y),
+                            (x_right, r_out * 0.5),
+                            (x_left, r_out * 0.5),
+                            t1,
+                        )
+                    bd.make_face()
+                bd.extrude(amount=rib_depth)
+            rib_solid = bp_rib.part
+            part = (part + rib_solid) - boss_hole - slot_clear
+            feature_log.append({
+                "id": "tangent_rib",
+                "name": f"Tangent Rib / Gusset (depth={rib_depth:g} mm, rear-flush)",
+                "type": "extrude",
+                "parameters": {"rib_depth": rib_depth, "tangent_start": [round(t1[0], 2), round(t1[1], 2)], "tangent_end": [round(t2[0], 2), round(t2[1], 2)]},
+                "status": "ok",
+            })
+
+    elif spec.part_type == "flanged_boss_bracket":
+        # Genuine OpenCASCADE B-Rep solid: Flanged Upright Bracket with Boss, 2x Base Holes, Rear Lip & 60° Rib
+        base_w = float(spec.length)                  # 72 mm
+        base_d = float(spec.width)                   # 35 mm
+        base_t = float(spec.height)                  # 10 mm
+        boss_h = float(spec.boss_offset_y)           # 60 mm (hole center height from bottom)
+        boss_od = float(spec.outer_diameter)         # 30 mm (R15 top)
+        boss_id = float(spec.inner_diameter)         # 12 mm (through-hole)
+        boss_d = float(spec.boss_depth)              # 13 mm (rear-flush boss thickness)
+        hole_spacing = float(spec.hole_pattern_pcd)  # 48 mm (c-t-c)
+        base_hd = float(spec.hole_pattern_diameter)  # 12 mm
+        rib_t = float(spec.rib_depth)                # 10 mm centered rib
+        web_t = max(4.0, boss_d - 5.0)               # 8 mm upright column (5 mm rear recess)
+        fillet_r = float(spec.fillet_radius) if spec.fillet_radius > 0 else 15.0
+        rear_lip_h = 6.0
+        rear_recess = max(0.0, boss_d - web_t)       # 5 mm
+        front_corner_r = max(4.0, (base_w - hole_spacing) / 2.0)  # 12 mm rounded front corners
+        hole_y_from_rear = min(base_d - base_hd * 0.6, max(boss_d + 4.0, 23.0))
+
+        # Coordinate frame: X = width (-base_w/2 .. +base_w/2), Z = vertical (0 = bottom),
+        # Y = depth (0 = flat rear face, -base_d = front edge facing Three.js camera).
+
+        # 1. Base plate with rounded front corners (-Y front, 0 rear)
+        with bd.BuildPart() as bp_base:
+            with bd.BuildSketch(bd.Plane.XY):
+                with bd.BuildLine():
+                    hw = base_w / 2.0
+                    rc = min(front_corner_r, hw - 1.0, base_d - 2.0)
+                    p1 = (-hw, 0.0)
+                    p2 = (hw, 0.0)
+                    p3 = (hw, -(base_d - rc))
+                    p4 = (hw - rc, -base_d)
+                    p5 = (-hw + rc, -base_d)
+                    p6 = (-hw, -(base_d - rc))
+                    bd.Line(p1, p2)
+                    bd.Line(p2, p3)
+                    bd.ThreePointArc(p3, (hw - rc * (1 - 0.7071), -(base_d - rc * (1 - 0.7071))), p4)
+                    bd.Line(p4, p5)
+                    bd.ThreePointArc(p5, (-hw + rc * (1 - 0.7071), -(base_d - rc * (1 - 0.7071))), p6)
+                    bd.Line(p6, p1)
+                bd.make_face()
+            bd.extrude(amount=base_t)
+        base_solid = bp_base.part
+        feature_log.append({
+            "id": "flanged_base",
+            "name": f"Base Plate ({base_w:g}×{base_d:g}×{base_t:g} mm, rounded front R{front_corner_r:g})",
+            "type": "extrude",
+            "parameters": {"length": base_w, "width": base_d, "height": base_t},
+            "status": "ok",
+        })
+
+        # 2. Upright column with 2× R15 base transition fillets and semicircular top
+        r_col = boss_od / 2.0
+        col_y_back = -rear_recess
+        with bd.BuildPart() as bp_col:
+            with bd.BuildSketch(bd.Plane.XZ):
+                rf = min(fillet_r, (base_w - boss_od) / 2.0 - 0.5, boss_h - base_t - 4.0)
+                with bd.BuildLine():
+                    p_bl = (-r_col - rf, base_t)
+                    p_br = (r_col + rf, base_t)
+                    p_rr = (r_col, base_t + rf)
+                    p_tr = (r_col, boss_h)
+                    p_tl = (-r_col, boss_h)
+                    p_ll = (-r_col, base_t + rf)
+                    bd.Line(p_bl, p_br)
+                    if rf > 0.5:
+                        mid_r = (r_col + rf - rf * 0.7071, base_t + rf - rf * 0.7071)
+                        mid_l = (-r_col - rf + rf * 0.7071, base_t + rf - rf * 0.7071)
+                        bd.ThreePointArc(p_br, mid_r, p_rr)
+                    bd.Line(p_rr, p_tr)
+                    bd.ThreePointArc(p_tr, (0.0, boss_h + r_col), p_tl)
+                    bd.Line(p_tl, p_ll)
+                    if rf > 0.5:
+                        bd.ThreePointArc(p_ll, mid_l, p_bl)
+                bd.make_face()
+            bd.extrude(amount=web_t)
+        col_solid = bp_col.part.moved(bd.Location((0, col_y_back, 0)))
+
+        # Rear bottom lip flush from Y=0 to Y=-rear_recess up to rear_lip_h
+        if rear_recess > 0.2:
+            lip_solid = bd.Box(
+                boss_od, rear_recess, min(rear_lip_h, base_t),
+                align=(bd.Align.CENTER, bd.Align.MAX, bd.Align.MIN),
+            )
+            base_solid = base_solid + lip_solid
+
+        # 3. Rear-flush cylindrical boss (Ø30, depth 13 mm from Y=0)
+        with bd.BuildPart() as bp_boss:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.Locations((0.0, boss_h)):
+                    bd.Circle(radius=r_col)
+            bd.extrude(amount=boss_d)
+        boss_solid = bp_boss.part
+
+        part = base_solid + col_solid + boss_solid
+        feature_log.append({
+            "id": "upright_boss",
+            "name": f"Upright & Cylindrical Boss (Ø{boss_od:g}, H={boss_h:g}, depth={boss_d:g} mm, 2×R{fillet_r:g})",
+            "type": "boolean_union",
+            "parameters": {"outer_diameter": boss_od, "boss_height": boss_h, "boss_depth": boss_d},
+            "status": "ok",
+        })
+
+        # 4. Centered front triangular gusset rib (thickness rib_t, 60° slope from base top to column)
+        rib_run = max(4.0, base_d - boss_d)
+        rib_rise = min(boss_h - r_col - base_t - 1.0, rib_run * math.tan(math.radians(60.0)))
+        if rib_t > 0.2 and rib_rise > 2.0:
+            y_col_front = -(rear_recess + web_t)
+            y_rib_tip = max(-base_d + 1.5, y_col_front - rib_run)
+            with bd.BuildPart() as bp_rib2:
+                with bd.BuildSketch(bd.Plane.YZ):
+                    with bd.BuildLine():
+                        bd.Polyline(
+                            (y_col_front + 0.5, base_t - 0.5),
+                            (y_rib_tip, base_t),
+                            (y_col_front + 0.5, base_t + rib_rise),
+                            (y_col_front + 0.5, base_t - 0.5),
+                        )
+                    bd.make_face()
+                bd.extrude(amount=rib_t / 2.0, both=True)
+            part = part + bp_rib2.part
+            feature_log.append({
+                "id": "center_rib",
+                "name": f"Center Gusset Rib ({rib_t:g} mm, 60° slope)",
+                "type": "extrude",
+                "parameters": {"rib_thickness": rib_t, "angle_deg": 60},
+                "status": "ok",
+            })
+
+        # 5. Cut Ø12 boss through-hole
+        with bd.BuildPart() as bp_bh:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.Locations((0.0, boss_h)):
+                    bd.Circle(radius=boss_id / 2.0)
+            bd.extrude(amount=boss_d + 6.0)
+        part = part - bp_bh.part.moved(bd.Location((0, 3.0, 0)))
+
+        # 6. Cut 2× Ø12 base mounting holes at ±hole_spacing/2
+        for sx in (-hole_spacing / 2.0, hole_spacing / 2.0):
+            hcyl = bd.Cylinder(radius=base_hd / 2.0, height=base_t + 6.0).moved(
+                bd.Location((sx, -hole_y_from_rear, base_t / 2.0))
+            )
+            part = part - hcyl
+        feature_log.append({
+            "id": "base_holes",
+            "name": f"2× Ø{base_hd:g} Base Holes (spacing={hole_spacing:g} mm) + Ø{boss_id:g} Boss Bore",
+            "type": "hole",
+            "parameters": {"base_hole_d": base_hd, "spacing": hole_spacing, "boss_hole_d": boss_id},
+            "status": "ok",
+        })
+
+    elif spec.part_type == "revolved_housing":
+        from app.services.revolved_housing_engine import build_revolved_housing
+        part, _conf_map = build_revolved_housing(spec, feature_log)
+
+    elif spec.part_type == "custom_profile":
+        # Genuine OpenCASCADE B-Rep extrusion of the actual extracted 2D drawing silhouette & inner holes!
+        poly_pts = spec.profile_polygon
+        depth = float(spec.height) if spec.height > 0.5 else 25.0
+        target_w = float(spec.length) if spec.length > 0.5 else 100.0
+        if poly_pts and len(poly_pts) >= 3:
+            xs = [float(p[0]) for p in poly_pts]
+            ys = [float(p[1]) for p in poly_pts]
+            cur_w = max(max(xs) - min(xs), 1e-3)
+            # Re-scale dynamically whenever user edits Length (X) in Parametric Editor!
+            scale = target_w / cur_w
+            cx = (max(xs) + min(xs)) / 2.0
+            cy = (max(ys) + min(ys)) / 2.0
+            outer_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in poly_pts]
+            with bd.BuildPart() as bp_prof:
+                with bd.BuildSketch(bd.Plane.XZ):
+                    bd.Polygon(*outer_scaled, align=None)
+                bd.extrude(amount=depth)
+            part = bp_prof.part
+            feature_log.append({
+                "id": "profile_extrude",
+                "name": f"Drawing Silhouette Extrude ({len(outer_scaled)} pts, W={target_w:g}, D={depth:g} mm)",
+                "type": "extrude",
+                "parameters": {"width": target_w, "depth": depth, "vertices": len(outer_scaled)},
+                "status": "ok",
+            })
+            # Cut detected inner holes/slots
+            holes_cut = 0
+            for idx_h, h_pts in enumerate(spec.profile_holes):
+                if len(h_pts) < 3:
+                    continue
+                h_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in h_pts]
+                try:
+                    with bd.BuildPart() as bp_h:
+                        with bd.BuildSketch(bd.Plane.XZ):
+                            bd.Polygon(*h_scaled, align=None)
+                        bd.extrude(amount=depth + 4.0)
+                    part = part - bp_h.part.moved(bd.Location((0, 2.0, 0)))
+                    holes_cut += 1
+                except Exception as exc:
+                    logger.warning("Profile hole %d skipped: %s", idx_h, exc)
+            if holes_cut:
+                feature_log.append({
+                    "id": "profile_holes",
+                    "name": f"{holes_cut}× Inner Cavity / Hole Cuts (from drawing)",
+                    "type": "hole",
+                    "parameters": {"count": holes_cut},
+                    "status": "ok",
+                })
+        else:
+            # Fallback if no polygon was stored yet
+            part = bd.Box(L, W, H)
+            feature_log.append({
+                "id": "profile_fallback",
+                "name": f"Base Block ({L:g}×{W:g}×{H:g} mm — no contour extracted)",
+                "type": "extrude",
+                "parameters": {"length": L, "width": W, "height": H},
+                "status": "warning",
+            })
+
+    elif spec.part_type == "stepped_block":
+        base = bd.Box(L, W, H, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+        sh = float(spec.step_height) if spec.step_height > 0 else H * 0.8
+        sl = max(2.0, min(float(spec.step_length) if spec.step_length > 0 else L * 0.45, L - 1.0))
+        step = bd.Box(sl, W, sh, align=(bd.Align.MIN, bd.Align.CENTER, bd.Align.MIN)).moved(
+            bd.Location((-L / 2.0, 0, H))
+        )
+        part = base + step
+        feature_log.append({
+            "id": "step_base",
+            "name": f"Base Block ({L:g}×{W:g}×{H:g} mm)",
+            "type": "extrude",
+            "parameters": {"length": L, "width": W, "height": H},
+            "status": "ok",
+        })
+        feature_log.append({
+            "id": "step_upper",
+            "name": f"Upper Step ({sl:g}×{W:g}×{sh:g} mm)",
+            "type": "boolean_union",
+            "parameters": {"step_length": sl, "step_height": sh},
+            "status": "ok",
+        })
+    else:
+        part = bd.Box(L, W, H)
+
+    # Apply fillet and chamfer only for generic templates (specialized/custom brackets apply geometry natively)
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "custom_profile"):
+        if spec.fillet_radius > 0:
+            part = _safe_fillet(part, float(spec.fillet_radius), feature_log)
+
+        if spec.chamfer_size > 0:
+            part = _safe_chamfer(part, float(spec.chamfer_size), feature_log)
+
+    # Apply pattern holes
+    bb = part.bounding_box()
+    z_min, z_max = bb.min.Z, bb.max.Z
+    part_total_h = max(0.5, z_max - z_min)
+
+    if spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
+        hd = float(spec.hole_pattern_diameter)
+        cut_h = part_total_h + 4.0
+        hole_pts: List[Tuple[float, float]] = []
+
+        if spec.hole_pattern_type == "corners":
+            mx = min(float(spec.hole_margin), L * 0.35)
+            my = min(float(spec.hole_margin), W * 0.35)
+            hole_pts = [
+                (-L / 2.0 + mx, -W / 2.0 + my),
+                (L / 2.0 - mx, -W / 2.0 + my),
+                (L / 2.0 - mx, W / 2.0 - my),
+                (-L / 2.0 + mx, W / 2.0 - my),
+            ]
+        elif spec.hole_pattern_type == "linear":
+            n = max(1, int(spec.hole_pattern_count))
+            span = max(0.0, L - 2 * float(spec.hole_margin))
+            if n == 1:
+                hole_pts = [(0.0, 0.0)]
+            else:
+                for i in range(n):
+                    hole_pts.append((-span / 2.0 + span * i / (n - 1), 0.0))
+        elif spec.hole_pattern_type == "circular":
+            n = max(1, int(spec.hole_pattern_count))
+            r_pcd = float(spec.hole_pattern_pcd) / 2.0
+            for i in range(n):
+                ang = 2.0 * math.pi * i / n
+                hole_pts.append((r_pcd * math.cos(ang), r_pcd * math.sin(ang)))
+
+        cut_ok = 0
+        for hx, hy in hole_pts:
+            cyl = bd.Cylinder(radius=hd / 2.0, height=cut_h).moved(
+                bd.Location((hx, hy, (z_min + z_max) / 2.0))
+            )
+            try:
+                part = part - cyl
+                cut_ok += 1
+            except Exception as exc:
+                logger.warning("Pattern hole cut failed at (%s, %s): %s", hx, hy, exc)
+
+        if cut_ok:
+            feature_log.append({
+                "id": "hole_pattern",
+                "name": f"{cut_ok}× Ø{hd:g} mm ({spec.hole_pattern_type} pattern)",
+                "type": "pattern_hole",
+                "parameters": {
+                    "count": cut_ok,
+                    "diameter": hd,
+                    "pattern_type": spec.hole_pattern_type,
+                },
+                "status": "ok",
+            })
+
+    # Apply explicit holes
+    for idx, hole in enumerate(spec.holes):
+        hd = float(hole.diameter)
+        depth = float(hole.depth) if hole.depth else part_total_h + 4.0
+        z_center = (z_max - depth / 2.0 + 0.5) if hole.depth else (z_min + z_max) / 2.0
+        cyl = bd.Cylinder(radius=hd / 2.0, height=depth).moved(bd.Location((float(hole.x), float(hole.y), z_center)))
+        try:
+            part = part - cyl
+            feature_log.append({
+                "id": hole.id or f"hole_{idx}",
+                "name": f"{hole.label} (Ø{hd:g} mm)",
+                "type": "hole",
+                "parameters": {"x": hole.x, "y": hole.y, "diameter": hd, "depth": hole.depth},
+                "status": "ok",
+            })
+        except Exception as exc:
+            logger.warning("Explicit hole %s failed: %s", hole.id, exc)
+
+    # Apply explicit slots
+    for idx, slot in enumerate(spec.slots):
+        sl = max(float(slot.length), float(slot.width) + 0.2)
+        sw = float(slot.width)
+        depth = float(slot.depth) if slot.depth else part_total_h + 4.0
+        z_center = (z_max - depth / 2.0 + 0.5) if slot.depth else (z_min + z_max) / 2.0
+        try:
+            with bd.BuildPart() as sp:
+                with bd.BuildSketch(bd.Plane.XY):
+                    bd.SlotOverall(sl, sw)
+                bd.extrude(amount=depth, both=True)
+            cutter = sp.part.moved(bd.Location((float(slot.x), float(slot.y), z_center)))
+            part = part - cutter
+            feature_log.append({
+                "id": slot.id or f"slot_{idx}",
+                "name": f"{slot.label} ({sl:g}×{sw:g} mm)",
+                "type": "slot",
+                "parameters": {"x": slot.x, "y": slot.y, "length": sl, "width": sw},
+                "status": "ok",
+            })
+        except Exception as exc:
+            logger.warning("Slot cut %s failed: %s", slot.id, exc)
+
+    # Optional mirror
+    if spec.mirror_x:
+        try:
+            mirrored = bd.mirror(part, about=bd.Plane.YZ)
+            part = part + mirrored
+            feature_log.append({
+                "id": "mirror_x",
+                "name": "Mirror across YZ Plane",
+                "type": "mirror",
+                "parameters": {"plane": "YZ"},
+                "status": "ok",
+            })
+        except Exception as exc:
+            logger.warning("Mirror X failed: %s", exc)
+
+    if spec.mirror_y:
+        try:
+            mirrored = bd.mirror(part, about=bd.Plane.XZ)
+            part = part + mirrored
+            feature_log.append({
+                "id": "mirror_y",
+                "name": "Mirror across XZ Plane",
+                "type": "mirror",
+                "parameters": {"plane": "XZ"},
+                "status": "ok",
+            })
+        except Exception as exc:
+            logger.warning("Mirror Y failed: %s", exc)
+
+    return part, feature_log
+
+
+def tessellate_solid(shape: Any, linear_deflection: float = 0.25) -> Dict[str, Any]:
+    """Tessellate an OpenCASCADE B-Rep solid into triangles and crisp edge polylines for Three.js."""
+    vertices, triangles = shape.tessellate(tolerance=linear_deflection, angular_tolerance=0.2)
+
+    flat_verts: List[float] = []
+    for v in vertices:
+        flat_verts.extend([round(float(v.X), 4), round(float(v.Y), 4), round(float(v.Z), 4)])
+
+    flat_indices: List[int] = []
+    for tri in triangles:
+        flat_indices.extend([int(tri[0]), int(tri[1]), int(tri[2])])
+
+    # Extract sampled B-Rep edge segments for CAD edge inspection
+    edge_segments: List[float] = []
+    try:
+        for edge in shape.edges():
+            n_pts = 2 if edge.geom_type.name == "LINE" else 20
+            try:
+                pts = [edge.position_at(i / n_pts) for i in range(n_pts + 1)]
+                for i in range(len(pts) - 1):
+                    p0, p1 = pts[i], pts[i + 1]
+                    edge_segments.extend([
+                        round(float(p0.X), 3), round(float(p0.Y), 3), round(float(p0.Z), 3),
+                        round(float(p1.X), 3), round(float(p1.Y), 3), round(float(p1.Z), 3),
+                    ])
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+    bb = shape.bounding_box()
+    volume = float(getattr(shape, "volume", 0.0) or 0.0)
+    area = float(getattr(shape, "area", 0.0) or 0.0)
+    is_valid = bool(shape.is_valid()) if callable(getattr(shape, "is_valid", None)) else bool(getattr(shape, "is_valid", True))
+
+    return {
+        "mesh": {
+            "vertices": flat_verts,
+            "indices": flat_indices,
+            "edges": edge_segments,
+            "vertex_count": len(vertices),
+            "triangle_count": len(triangles),
+            "edge_segment_count": len(edge_segments) // 6,
+        },
+        "properties": {
+            "is_valid_solid": is_valid,
+            "volume_mm3": round(volume, 2),
+            "surface_area_mm2": round(area, 2),
+            "bounding_box": {
+                "min_x": round(float(bb.min.X), 3),
+                "min_y": round(float(bb.min.Y), 3),
+                "min_z": round(float(bb.min.Z), 3),
+                "max_x": round(float(bb.max.X), 3),
+                "max_y": round(float(bb.max.Y), 3),
+                "max_z": round(float(bb.max.Z), 3),
+                "size_x": round(float(bb.size.X), 3),
+                "size_y": round(float(bb.size.Y), 3),
+                "size_z": round(float(bb.size.Z), 3),
+            },
+            "face_count": len(shape.faces()),
+            "edge_count": len(shape.edges()),
+            "vertex_count": len(shape.vertices()),
+        },
+    }
+
+
+def generate_cad_result(spec: ParametricModelSpec) -> Tuple[Any, Dict[str, Any]]:
+    """Build genuine solid, validate it, tessellate it, and return full CAD metadata."""
+    part, feature_log = build_solid_part(spec)
+    tess = tessellate_solid(part)
+    result = {
+        "kernel": "build123d / OpenCASCADE (OCP)",
+        "part_name": spec.part_name,
+        "part_type": spec.part_type,
+        "feature_tree": feature_log,
+        "mesh": tess["mesh"],
+        "properties": tess["properties"],
+    }
+    return part, result
+
+
+def export_solid_file(part: Any, fmt: str, out_path: Path) -> None:
+    """Export an OpenCASCADE solid to STEP, IGES, or STL."""
+    import build123d as bd
+
+    fmt = fmt.lower()
+    if fmt in ("step", "stp"):
+        bd.export_step(part, str(out_path))
+    elif fmt in ("iges", "igs"):
+        from OCP.IGESControl import IGESControl_Controller, IGESControl_Writer
+        from OCP.Interface import Interface_Static
+
+        IGESControl_Controller.Init_s()
+        Interface_Static.SetCVal_s("xstep.cascade.unit", "MM")
+        writer = IGESControl_Writer("MM", 0)
+        writer.AddShape(part.wrapped)
+        writer.ComputeModel()
+        ok = writer.Write(str(out_path))
+        if not ok:
+            raise RuntimeError("OpenCASCADE IGESControl_Writer failed to write IGES file.")
+    elif fmt == "stl":
+        bd.export_stl(part, str(out_path), tolerance=0.1, angular_tolerance=0.2)
+    else:
+        raise ValueError(f"Unsupported CAD export format: {fmt}")
