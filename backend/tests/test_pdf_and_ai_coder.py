@@ -225,3 +225,53 @@ def test_rotate_drum_not_misclassified_as_housing():
     ]
     cls = classify_part_family_heuristic(analysis, dims)
     assert cls["part_type"] == "revolved_vessel"
+
+
+def test_drum_sleeve_and_guide_shaft_not_misclassified():
+    """Regression tests for P05 (Drum Sleeve) & P06 (Guide Shaft) from real PDF breakdown."""
+    p05_analysis = {
+        "counts": {"section_lines": 8, "hidden_lines": 60, "lines": 220},
+        "raw_texts": ["THIRD ANGLE", "PROJECTION", "SECTION A-A", "Rotate drum", "30", "23", "70-0.1"],
+        "multiview": {"view_count": 4, "detected_views": [{"view_type": "front"}, {"view_type": "section"}]},
+    }
+    p05_dims = [{"value": 70.0, "kind": "unknown", "unit": "mm", "confidence": 0.85}, {"value": 30.0, "kind": "unknown", "unit": "mm", "confidence": 0.85}]
+    assert classify_part_family_heuristic(p05_analysis, p05_dims)["part_type"] != "revolved_vessel"
+
+    p06_analysis = {
+        "counts": {"section_lines": 0, "hidden_lines": 328, "lines": 540},
+        "raw_texts": ["THIRD ANGLE", "PROJECTION", "110", "40", "80"],
+        "multiview": {"view_count": 4, "detected_views": [{"view_type": "front"}, {"view_type": "top"}, {"view_type": "side"}]},
+    }
+    p06_dims = [{"value": 110.0, "kind": "unknown", "unit": "mm", "confidence": 0.9}, {"value": 22.0, "kind": "unknown", "unit": "mm", "confidence": 0.8}]
+    assert classify_part_family_heuristic(p06_analysis, p06_dims)["part_type"] != "slotted_rib_bracket"
+
+
+def test_pdf_breakdown_single_page_endpoint(tmp_path: Path):
+    pdf_bytes = _make_multipage_pdf(tmp_path / "stream_pack.pdf")
+    with TestClient(app) as client:
+        up = client.post(
+            "/api/conversions/upload",
+            files={"file": ("stream_pack.pdf", pdf_bytes, "application/pdf")},
+            data={"units": "mm", "projection": "third_angle"},
+        )
+        cid = up.json()["id"]
+        r1 = client.post(
+            f"/api/conversions/{cid}/pdf-breakdown-page",
+            json={"page_index": 1, "project_name": "Stream Test", "auto_analyze": True, "auto_build": True},
+        )
+        assert r1.status_code == 200, r1.text
+        d1 = r1.json()
+        assert d1["part"]["page_number"] == 2
+        assert d1["part"]["is_solid_valid"] is True
+
+        r2 = client.post(
+            f"/api/conversions/{cid}/pdf-breakdown-page",
+            json={"page_index": 2, "project_id": d1["project_id"], "auto_analyze": True, "auto_build": True},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["project_id"] == d1["project_id"]
+        assert r2.json()["part"]["is_solid_valid"] is True
+
+        client.delete(f"/api/projects/{d1['project_id']}")
+        client.delete(f"/api/conversions/{cid}")
+

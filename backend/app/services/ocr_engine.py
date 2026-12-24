@@ -109,8 +109,12 @@ def _rotate_image_bound(img: np.ndarray, angle_deg: float) -> np.ndarray:
     return cv2.warpAffine(img, M, (nw, nh), borderValue=(255, 255, 255))
 
 
-def _ocr_with_rapidocr(image_path: Path) -> List[Dict[str, Any]]:
-    """Run offline RapidOCR across 0°, 90°, +45°, and -45° orientations to capture all engineering callouts."""
+def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[str, Any]]:
+    """Run offline RapidOCR across orientations.
+
+    fast_mode=True (used for multi-page PDF batch breakdown): downscales to max 1400 px and runs
+    0° + 90° passes only (skips heavy ±38° diagonal warps) for ~4x–6x faster throughput on CPU.
+    """
     engine = _get_rapid_ocr()
     if engine is None:
         return []
@@ -123,7 +127,12 @@ def _ocr_with_rapidocr(image_path: Path) -> List[Dict[str, Any]]:
 
     results: List[Dict[str, Any]] = []
     seen_tokens: set[str] = set()
-    h, w = img.shape[:2]
+    orig_h, orig_w = img.shape[:2]
+    max_ocr_dim = 1400.0 if fast_mode else 1800.0
+    scale = min(1.0, max_ocr_dim / float(max(orig_h, orig_w)))
+    work = cv2.resize(img, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA) if scale < 1.0 else img
+    inv_scale = 1.0 / scale
+    h, w = work.shape[:2]
 
     def _add(txt: str, x: float, y: float, score: float, layer: str, check_bounds: bool = True) -> None:
         norm = txt.replace(" ", "").upper()
@@ -137,15 +146,15 @@ def _ocr_with_rapidocr(image_path: Path) -> List[Dict[str, Any]]:
         seen_tokens.add(key)
         results.append({
             "text": txt,
-            "x": int(round(x)),
-            "y": int(round(y)),
+            "x": int(round(x * inv_scale)),
+            "y": int(round(y * inv_scale)),
             "confidence": round(score, 2),
             "layer": layer,
         })
 
     # Pass 1: 0° upright
     try:
-        res0, _ = engine(img)
+        res0, _ = engine(work)
         if res0:
             for item in res0:
                 box, txt, score = item[0], str(item[1]).strip(), float(item[2])
@@ -158,7 +167,7 @@ def _ocr_with_rapidocr(image_path: Path) -> List[Dict[str, Any]]:
 
     # Pass 2: 90° clockwise (catches vertical dims like 52, 22, 34, 76, 60, 38, 40, 23, 35, 45)
     try:
-        rot = cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+        rot = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
         res90, _ = engine(rot)
         if res90:
             for item in res90:
@@ -170,30 +179,34 @@ def _ocr_with_rapidocr(image_path: Path) -> List[Dict[str, Any]]:
     except Exception as exc:
         logger.warning("RapidOCR pass 90 failed: %s", exc)
 
-    # Passes 3 & 4: ±40° (catches angled leader text like Ø18, R25, R34, R15, Ø50, Ø38, R12, R6)
+    if fast_mode:
+        return results
+
+    # Passes 3 & 4: ±38° downscaled (catches angled leader text like Ø18, R25, R34, R15)
+    ang_scale = min(1.0, 1400.0 / float(max(h, w)))
+    ang_src = cv2.resize(work, (int(w * ang_scale), int(h * ang_scale)), interpolation=cv2.INTER_AREA) if ang_scale < 1.0 else work
     dim_callout_re = re.compile(r"^(?:\d+\s*[-x×X]\s*)?(?:[Ø∅øΦφ0RrCc]\s*\d+(?:\.\d+)?)$", re.IGNORECASE)
     for ang in (38.0, -38.0):
         try:
-            rot = _rotate_image_bound(img, ang)
+            rot = _rotate_image_bound(ang_src, ang)
             res_a, _ = engine(rot)
             if res_a:
                 for item in res_a:
                     box, txt, score = item[0], str(item[1]).strip(), float(item[2])
                     t_clean = txt.replace(" ", "")
                     if txt and score >= 0.60 and dim_callout_re.match(t_clean):
-                        # Only accept explicit R/Ø/Φ or 2-R/2-Ø style callouts from angled passes
                         if re.search(r"[Ø∅øΦφRr]", t_clean) or re.match(r"^0\d{2}$", t_clean):
                             cx = sum(p[0] for p in box) / 4.0
                             cy = sum(p[1] for p in box) / 4.0
-                            _add(txt, cx, cy, score, f"rapidocr_{int(ang)}", check_bounds=False)
+                            _add(txt, cx / ang_scale, cy / ang_scale, score, f"rapidocr_{int(ang)}", check_bounds=False)
         except Exception as exc:
             logger.warning("RapidOCR pass %s failed: %s", ang, exc)
 
     return results
 
 
-def run_ocr_on_image(image_path: Path) -> List[Dict[str, Any]]:
-    """Run Tesseract if installed, or offline multi-angle RapidOCR automatically."""
+def run_ocr_on_image(image_path: Path, fast_mode: bool = False) -> List[Dict[str, Any]]:
+    """Run Tesseract if installed, or offline RapidOCR automatically."""
     tess_path = _find_tesseract()
     if tess_path:
         try:
@@ -223,7 +236,7 @@ def run_ocr_on_image(image_path: Path) -> List[Dict[str, Any]]:
         except Exception as exc:
             logger.warning("Tesseract OCR failed, falling back to RapidOCR: %s", exc)
 
-    return _ocr_with_rapidocr(image_path)
+    return _ocr_with_rapidocr(image_path, fast_mode=fast_mode)
 
 
 def extract_dimensions_from_texts(

@@ -20,6 +20,7 @@ from app.schemas import (
     EstimateMissingRequest,
     ExportRecordResponse,
     ParametricModelSpec,
+    PdfBreakdownPageRequest,
     PdfBreakdownRequest,
     ReconstructRequest,
     RotateRequest,
@@ -116,7 +117,7 @@ def _get_gemini_key(db: Session) -> Optional[str]:
     return (key_row.value.strip() if key_row and key_row.value else None) or os.environ.get("GEMINI_API_KEY")
 
 
-def _run_analysis(c: Conversion, db: Session, page_index: int = 0) -> None:
+def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: bool = False) -> None:
     """Internal helper to run vector/CV parsing, OCR, multiview, and silhouette extraction."""
     stored_path = UPLOAD_DIR / c.stored_filename
     if not stored_path.exists():
@@ -153,7 +154,7 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0) -> None:
         geometry = analyze_raster_drawing(preview_path)
         geometry["source_type"] = source_type
         texts = list(prep.get("texts", []))
-        ocr_texts = run_ocr_on_image(preview_path)
+        ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
         all_texts = texts + ocr_texts
         geometry["texts"] = all_texts
         src = "explicit_vector" if texts else "explicit_ocr"
@@ -559,6 +560,147 @@ def rotate_drawing_preview(
     return _to_detail(c)
 
 
+def _process_single_pdf_page(
+    parent: Conversion,
+    parent_pdf: Path,
+    project: Project,
+    page_idx: int,
+    auto_analyze: bool,
+    auto_build: bool,
+    use_ai_coder: bool,
+    db: Session,
+) -> dict:
+    part_conv_id = str(uuid.uuid4())
+    part_stored = f"{part_conv_id}.pdf"
+    part_pdf_path = UPLOAD_DIR / part_stored
+    part_filename = f"{Path(parent.original_filename).stem}_P{page_idx + 1:02d}.pdf"
+    part_conv = Conversion(
+        id=part_conv_id,
+        project_id=project.id,
+        original_filename=part_filename[:250],
+        stored_filename=part_stored,
+        file_extension=".pdf",
+        file_size_bytes=0,
+        mime_type="application/pdf",
+        units=parent.units,
+        projection=parent.projection,
+        status="uploaded",
+    )
+    try:
+        extract_pdf_page_to_file(parent_pdf, page_idx, part_pdf_path)
+        part_conv.file_size_bytes = part_pdf_path.stat().st_size
+        db.add(part_conv)
+        db.commit()
+        db.refresh(part_conv)
+
+        if auto_analyze or auto_build:
+            # _run_analysis renders the preview once (no double prepare_drawing!) and uses fast_ocr for batch speed
+            _run_analysis(part_conv, db, page_index=0, fast_ocr=True)
+        else:
+            prep = prepare_drawing(part_pdf_path, ".pdf", part_conv_id, page_index=0)
+            part_conv.preview_filename = prep.get("preview_filename")
+            part_conv.drawing_width_px = prep.get("preview_width_px")
+            part_conv.drawing_height_px = prep.get("preview_height_px")
+            db.commit()
+
+        if auto_build:
+            if use_ai_coder:
+                _run_ai_auto_build(part_conv, db)
+            elif part_conv.parameters_json:
+                spec = ParametricModelSpec(**json.loads(part_conv.parameters_json))
+                _run_reconstruct(part_conv, spec, db)
+
+        bbox_out = None
+        if part_conv.cad_result_json:
+            cad_obj = json.loads(part_conv.cad_result_json)
+            bbox_out = cad_obj.get("properties", {}).get("bounding_box")
+        return {
+            "page_index": page_idx,
+            "page_number": page_idx + 1,
+            "conversion_id": part_conv.id,
+            "filename": part_conv.original_filename,
+            "status": part_conv.status,
+            "is_solid_valid": bool(part_conv.is_solid_valid),
+            "part_type": (json.loads(part_conv.parameters_json).get("part_type") if part_conv.parameters_json else None),
+            "bbox": bbox_out,
+            "error": part_conv.error_message,
+        }
+    except Exception as exc:
+        logger.exception("PDF breakdown failed on page %d of %s", page_idx + 1, parent.id)
+        if part_pdf_path.exists():
+            try:
+                part_conv.status = "failed"
+                part_conv.error_message = str(exc)
+                db.merge(part_conv)
+                db.commit()
+            except Exception:
+                db.rollback()
+        return {
+            "page_index": page_idx,
+            "page_number": page_idx + 1,
+            "conversion_id": part_conv.id if part_pdf_path.exists() else None,
+            "filename": part_filename,
+            "status": "failed",
+            "is_solid_valid": False,
+            "part_type": None,
+            "bbox": None,
+            "error": str(exc),
+        }
+
+
+@router.post("/{conversion_id}/pdf-breakdown-page")
+def breakdown_single_pdf_page(
+    conversion_id: str,
+    payload: PdfBreakdownPageRequest,
+    db: Session = Depends(get_db),
+):
+    """Process one PDF page into its own conversion & 3D solid (supports live per-page progress in UI)."""
+    parent = _get_or_404(conversion_id, db)
+    if parent.file_extension.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="PDF breakdown only supports .pdf files.")
+    parent_pdf = UPLOAD_DIR / parent.stored_filename
+    if not parent_pdf.exists():
+        raise HTTPException(status_code=404, detail="Original PDF not found on disk.")
+    if payload.use_ai_coder and not _get_gemini_key(db):
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini Vision API key not configured. Add it in Settings or uncheck AI Auto-Build.",
+        )
+
+    project = None
+    if payload.project_id:
+        project = db.query(Project).filter(Project.id == payload.project_id).first()
+    if project is None:
+        proj_name = (payload.project_name or "").strip() or f"{Path(parent.original_filename).stem} (PDF Pack)"
+        project = Project(
+            id=str(uuid.uuid4()),
+            name=proj_name[:180],
+            description=f"Auto-extracted from multi-page PDF '{parent.original_filename}'.",
+            units=parent.units,
+            projection=parent.projection,
+        )
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+
+    part = _process_single_pdf_page(
+        parent=parent,
+        parent_pdf=parent_pdf,
+        project=project,
+        page_idx=int(payload.page_index),
+        auto_analyze=payload.auto_analyze,
+        auto_build=payload.auto_build,
+        use_ai_coder=payload.use_ai_coder,
+        db=db,
+    )
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "zip_download_url": f"/api/projects/{project.id}/export-zip",
+        "part": part,
+    }
+
+
 @router.post("/{conversion_id}/pdf-breakdown")
 def breakdown_pdf_into_parts(
     conversion_id: str,
@@ -579,7 +721,6 @@ def breakdown_pdf_into_parts(
             detail="Gemini Vision API key not configured. Add it in Settings to use AI Auto-Build, or uncheck AI Auto-Build for offline breakdown.",
         )
 
-    # Create or reuse a project grouping all parts extracted from this PDF
     proj_name = (payload.project_name or "").strip() or f"{Path(parent.original_filename).stem} (PDF Pack)"
     project = Project(
         id=str(uuid.uuid4()),
@@ -598,83 +739,21 @@ def breakdown_pdf_into_parts(
     seen_indices = sorted({int(i) for i in payload.page_indices if int(i) >= 0})
 
     for page_idx in seen_indices:
-        part_conv_id = str(uuid.uuid4())
-        part_stored = f"{part_conv_id}.pdf"
-        part_pdf_path = UPLOAD_DIR / part_stored
-        part_filename = f"{Path(parent.original_filename).stem}_P{page_idx + 1:02d}.pdf"
-        part_conv = Conversion(
-            id=part_conv_id,
-            project_id=project.id,
-            original_filename=part_filename[:250],
-            stored_filename=part_stored,
-            file_extension=".pdf",
-            file_size_bytes=0,
-            mime_type="application/pdf",
-            units=parent.units,
-            projection=parent.projection,
-            status="uploaded",
+        part = _process_single_pdf_page(
+            parent=parent,
+            parent_pdf=parent_pdf,
+            project=project,
+            page_idx=page_idx,
+            auto_analyze=payload.auto_analyze,
+            auto_build=payload.auto_build,
+            use_ai_coder=payload.use_ai_coder,
+            db=db,
         )
-        try:
-            extract_pdf_page_to_file(parent_pdf, page_idx, part_pdf_path)
-            part_conv.file_size_bytes = part_pdf_path.stat().st_size
-            db.add(part_conv)
-            db.commit()
-            db.refresh(part_conv)
-
-            prep = prepare_drawing(part_pdf_path, ".pdf", part_conv_id, page_index=0)
-            part_conv.preview_filename = prep.get("preview_filename")
-            part_conv.drawing_width_px = prep.get("preview_width_px")
-            part_conv.drawing_height_px = prep.get("preview_height_px")
-            db.commit()
-
-            if payload.auto_analyze or payload.auto_build:
-                _run_analysis(part_conv, db, page_index=0)
-
-            if payload.auto_build:
-                if payload.use_ai_coder:
-                    _run_ai_auto_build(part_conv, db)
-                elif part_conv.parameters_json:
-                    spec = ParametricModelSpec(**json.loads(part_conv.parameters_json))
-                    _run_reconstruct(part_conv, spec, db)
-
-            succeeded += 1
-            bbox_out = None
-            if part_conv.cad_result_json:
-                cad_obj = json.loads(part_conv.cad_result_json)
-                bbox_out = cad_obj.get("properties", {}).get("bounding_box")
-            results.append({
-                "page_index": page_idx,
-                "page_number": page_idx + 1,
-                "conversion_id": part_conv.id,
-                "filename": part_conv.original_filename,
-                "status": part_conv.status,
-                "is_solid_valid": bool(part_conv.is_solid_valid),
-                "part_type": (json.loads(part_conv.parameters_json).get("part_type") if part_conv.parameters_json else None),
-                "bbox": bbox_out,
-                "error": part_conv.error_message,
-            })
-        except Exception as exc:
-            logger.exception("PDF breakdown failed on page %d of %s", page_idx + 1, conversion_id)
+        results.append(part)
+        if part["status"] == "failed":
             failed += 1
-            if part_pdf_path.exists():
-                try:
-                    part_conv.status = "failed"
-                    part_conv.error_message = str(exc)
-                    db.merge(part_conv)
-                    db.commit()
-                except Exception:
-                    db.rollback()
-            results.append({
-                "page_index": page_idx,
-                "page_number": page_idx + 1,
-                "conversion_id": part_conv.id if part_pdf_path.exists() else None,
-                "filename": part_filename,
-                "status": "failed",
-                "is_solid_valid": False,
-                "part_type": None,
-                "bbox": None,
-                "error": str(exc),
-            })
+        else:
+            succeeded += 1
 
     return {
         "project_id": project.id,

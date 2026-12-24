@@ -34,7 +34,9 @@ export const PdfBreakdownPanel: React.FC<Props> = ({
   const [useAiCoder, setUseAiCoder] = useState(false);
   const [projectName, setProjectName] = useState(filename.replace(/\.pdf$/i, '') + ' (Parts)');
   const [result, setResult] = useState<PdfBreakdownResponse | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number; currentPage: number; startedAt: number } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const stopRef = React.useRef(false);
 
   const loadPages = async (scanTitles = false) => {
     if (scanTitles) setScanning(true);
@@ -77,19 +79,52 @@ export const PdfBreakdownPanel: React.FC<Props> = ({
 
   const handleBreakdown = async () => {
     if (selected.size === 0) return;
+    const indices = Array.from(selected).sort((a, b) => a - b);
+    stopRef.current = false;
     setBreaking(true);
     setError(null);
+    setProgress({ done: 0, total: indices.length, currentPage: indices[0] + 1, startedAt: Date.now() });
+
+    let projId: string | undefined;
+    let projName = projectName.trim() || `${filename.replace(/\.pdf$/i, '')} (Parts)`;
+    let zipUrl = '';
+    const collected: PdfBreakdownResponse['parts'] = [];
+    let okCount = 0;
+    let failCount = 0;
+
     try {
-      const res = await api.breakdownPdf(conversionId, {
-        page_indices: Array.from(selected).sort((a, b) => a - b),
-        project_name: projectName.trim() || undefined,
-        auto_analyze: true,
-        auto_build: true,
-        use_ai_coder: useAiCoder && geminiConfigured,
-      });
-      setResult(res);
+      for (let i = 0; i < indices.length; i++) {
+        if (stopRef.current) break;
+        const pageIdx = indices[i];
+        setProgress({ done: i, total: indices.length, currentPage: pageIdx + 1, startedAt: Date.now() });
+        const resp = await api.breakdownPdfPage(conversionId, {
+          page_index: pageIdx,
+          project_id: projId,
+          project_name: projName,
+          auto_analyze: true,
+          auto_build: true,
+          use_ai_coder: useAiCoder && geminiConfigured,
+        });
+        projId = resp.project_id;
+        projName = resp.project_name;
+        zipUrl = resp.zip_download_url;
+        collected.push(resp.part);
+        if (resp.part.status === 'failed') failCount++;
+        else okCount++;
+        setResult({
+          project_id: projId,
+          project_name: projName,
+          total_requested: indices.length,
+          succeeded: okCount,
+          failed: failCount,
+          parts: [...collected],
+          zip_download_url: zipUrl,
+        });
+      }
+      setProgress(null);
     } catch (e) {
       setError((e as Error).message);
+      setProgress(null);
     } finally {
       setBreaking(false);
     }
@@ -183,18 +218,46 @@ export const PdfBreakdownPanel: React.FC<Props> = ({
           </label>
         </div>
 
-        <button
-          type="button"
-          disabled={selected.size === 0 || breaking || loading}
-          onClick={handleBreakdown}
-          className="px-4 py-2 rounded-md bg-electric hover:bg-electric-hover disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 shrink-0"
-        >
-          <Box className="w-3.5 h-3.5" />
-          {breaking
-            ? `Breaking Down ${selected.size} Sheets...`
-            : `Break Down & Build ${selected.size} Selected Part${selected.size === 1 ? '' : 's'}`}
-        </button>
+        <div className="flex items-center gap-2 shrink-0">
+          {breaking && (
+            <button
+              type="button"
+              onClick={() => {
+                stopRef.current = true;
+              }}
+              className="px-3 py-2 rounded-md border border-red-500/40 bg-red-500/15 hover:bg-red-500/25 text-red-200 text-xs font-semibold"
+            >
+              Stop
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={selected.size === 0 || breaking || loading}
+            onClick={handleBreakdown}
+            className="px-4 py-2 rounded-md bg-electric hover:bg-electric-hover disabled:opacity-50 text-white text-xs font-semibold flex items-center justify-center gap-2 shrink-0"
+          >
+            <Box className="w-3.5 h-3.5" />
+            {breaking && progress
+              ? `Sheet ${progress.done + 1}/${progress.total} (P${String(progress.currentPage).padStart(2, '0')})...`
+              : `Break Down & Build ${selected.size} Selected Part${selected.size === 1 ? '' : 's'}`}
+          </button>
+        </div>
       </div>
+
+      {progress && (
+        <div className="px-4 py-2.5 bg-electric/10 border-b border-electric/30 space-y-1.5">
+          <div className="flex items-center justify-between text-[11px] text-blue-200 font-mono">
+            <span>Processing sheet P{String(progress.currentPage).padStart(2, '0')} ({progress.done}/{progress.total} finished)</span>
+            <span>{Math.round((progress.done / Math.max(1, progress.total)) * 100)}%</span>
+          </div>
+          <div className="h-1.5 rounded-full bg-obsidian overflow-hidden">
+            <div
+              className="h-full bg-electric transition-all duration-300"
+              style={{ width: `${Math.max(4, Math.round((progress.done / Math.max(1, progress.total)) * 100))}%` }}
+            />
+          </div>
+        </div>
+      )}
 
       {error && (
         <div className="m-4 p-3 rounded bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex gap-2">

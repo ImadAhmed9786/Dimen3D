@@ -227,3 +227,12 @@ class PdfBreakdownRequest(BaseModel):
     auto_analyze: bool = True
     auto_build: bool = True
     use_ai_coder: bool = False
+
+
+class PdfBreakdownPageRequest(BaseModel):
+    page_index: int = Field(..., ge=0, le=500)
+    project_id: Optional[str] = None
+    project_name: Optional[str] = None
+    auto_analyze: bool = True
+    auto_build: bool = True
+    use_ai_coder: bool = False

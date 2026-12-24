@@ -76,6 +76,27 @@ export const api = {
     }),
   listPdfPages: (id: string, scanTitles = false) =>
     request<PdfPagesResponse>(`/api/conversions/${id}/pdf-pages?scan_titles=${scanTitles ? 'true' : 'false'}`),
+  breakdownPdfPage: (
+    id: string,
+    payload: {
+      page_index: number;
+      project_id?: string;
+      project_name?: string;
+      auto_analyze?: boolean;
+      auto_build?: boolean;
+      use_ai_coder?: boolean;
+    },
+  ) =>
+    request<{
+      project_id: string;
+      project_name: string;
+      zip_download_url: string;
+      part: PdfBreakdownResponse['parts'][number];
+    }>(`/api/conversions/${id}/pdf-breakdown-page`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   breakdownPdf: (
     id: string,
     payload: {

@@ -185,16 +185,17 @@ def classify_part_family_heuristic(
     dim_set = set(dim_vals)
 
     # Strong match for Revolved Cylindrical Drum / Vessel / Separator (e.g., Liquid Separator 4339-1-1)
+    # Use distinct feature keywords so "rotate drum" never double-counts, AND require >= 1 matching dim cue!
     vessel_kw_hits = sum(
         1
         for kw in (
-            "drum", "separator", "vessel", "shell plate", "flange plate",
-            "cone plate", "baffle", "nozzle", "stiffener", "rotate drum",
+            "shell plate", "flange plate", "cone plate",
+            "baffle", "nozzle", "stiffener", "separator", "vessel",
         )
         if kw in raw_texts
     )
     vessel_dim_hits = len(dim_set & {618.0, 540.0, 274.0, 234.0, 230.0, 84.0, 80.0, 76.0})
-    if vessel_kw_hits >= 2 or (vessel_kw_hits >= 1 and vessel_dim_hits >= 2) or vessel_dim_hits >= 4:
+    if (vessel_kw_hits >= 2 and vessel_dim_hits >= 1) or (vessel_kw_hits >= 1 and vessel_dim_hits >= 2) or vessel_dim_hits >= 4:
         return {
             "part_type": "revolved_vessel",
             "confidence": 0.90 if (vessel_kw_hits >= 2 and vessel_dim_hits >= 3) else 0.80,
@@ -233,7 +234,7 @@ def classify_part_family_heuristic(
         views_count >= 4
         and hidden_count >= 30
         and not has_section_hatch
-        and (len(radii) >= 2 or max(dim_vals or [0]) >= 95)
+        and len(radii) >= 2
     ):
         return {
             "part_type": "slotted_rib_bracket",
