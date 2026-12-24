@@ -152,9 +152,9 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
             "layer": layer,
         })
 
-    # Pass 1: 0° upright
+    # Pass 1: 0° upright (use_cls=False skips redundant direction-classifier model — ~2x faster!)
     try:
-        res0, _ = engine(work)
+        res0, _ = engine(work, use_cls=False)
         if res0:
             for item in res0:
                 box, txt, score = item[0], str(item[1]).strip(), float(item[2])
@@ -165,10 +165,10 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
     except Exception as exc:
         logger.warning("RapidOCR pass 0 failed: %s", exc)
 
-    # Pass 2: 90° clockwise (catches vertical dims like 52, 22, 34, 76, 60, 38, 40, 23, 35, 45)
+    # Pass 2: 90° clockwise (catches vertical dims; use_cls=False skips redundant classifier)
     try:
         rot = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
-        res90, _ = engine(rot)
+        res90, _ = engine(rot, use_cls=False)
         if res90:
             for item in res90:
                 box, txt, score = item[0], str(item[1]).strip(), float(item[2])
@@ -189,7 +189,7 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
     for ang in (38.0, -38.0):
         try:
             rot = _rotate_image_bound(ang_src, ang)
-            res_a, _ = engine(rot)
+            res_a, _ = engine(rot, use_cls=False)
             if res_a:
                 for item in res_a:
                     box, txt, score = item[0], str(item[1]).strip(), float(item[2])

@@ -85,42 +85,86 @@ export const PdfBreakdownPanel: React.FC<Props> = ({
     setError(null);
     setProgress({ done: 0, total: indices.length, currentPage: indices[0] + 1, startedAt: Date.now() });
 
-    let projId: string | undefined;
-    let projName = projectName.trim() || `${filename.replace(/\.pdf$/i, '')} (Parts)`;
-    let zipUrl = '';
+    const desiredName = projectName.trim() || `${filename.replace(/\.pdf$/i, '')} (Parts)`;
     const collected: PdfBreakdownResponse['parts'] = [];
     let okCount = 0;
     let failCount = 0;
+    let doneCount = 0;
 
     try {
-      for (let i = 0; i < indices.length; i++) {
-        if (stopRef.current) break;
-        const pageIdx = indices[i];
-        setProgress({ done: i, total: indices.length, currentPage: pageIdx + 1, startedAt: Date.now() });
-        const resp = await api.breakdownPdfPage(conversionId, {
-          page_index: pageIdx,
-          project_id: projId,
-          project_name: projName,
-          auto_analyze: true,
-          auto_build: true,
-          use_ai_coder: useAiCoder && geminiConfigured,
-        });
-        projId = resp.project_id;
-        projName = resp.project_name;
-        zipUrl = resp.zip_download_url;
-        collected.push(resp.part);
-        if (resp.part.status === 'failed') failCount++;
-        else okCount++;
-        setResult({
-          project_id: projId,
-          project_name: projName,
-          total_requested: indices.length,
-          succeeded: okCount,
-          failed: failCount,
-          parts: [...collected],
-          zip_download_url: zipUrl,
-        });
-      }
+      // Create project ONCE upfront so parallel workers all belong to the same STEP pack
+      const proj = await api.createProject({
+        name: desiredName,
+        description: `Auto-extracted from multi-page PDF '${filename}'.`,
+        units: 'mm',
+        projection: 'third_angle',
+      });
+      const projId = proj.id;
+      const projName = proj.name;
+      const zipUrl = `/api/projects/${projId}/export-zip`;
+
+      // Process up to 3 sheets concurrently (safe with SQLite WAL + multi-core CPU!)
+      const concurrency = Math.min(3, indices.length);
+      let cursor = 0;
+
+      const worker = async () => {
+        while (!stopRef.current) {
+          const pos = cursor++;
+          if (pos >= indices.length) break;
+          const pageIdx = indices[pos];
+          setProgress((prev) => ({
+            done: doneCount,
+            total: indices.length,
+            currentPage: pageIdx + 1,
+            startedAt: prev?.startedAt ?? Date.now(),
+          }));
+          try {
+            const resp = await api.breakdownPdfPage(conversionId, {
+              page_index: pageIdx,
+              project_id: projId,
+              project_name: projName,
+              auto_analyze: true,
+              auto_build: true,
+              use_ai_coder: useAiCoder && geminiConfigured,
+            });
+            collected.push(resp.part);
+            if (resp.part.status === 'failed') failCount++;
+            else okCount++;
+          } catch (pageErr) {
+            failCount++;
+            collected.push({
+              page_index: pageIdx,
+              page_number: pageIdx + 1,
+              conversion_id: null,
+              filename: `${filename}_P${String(pageIdx + 1).padStart(2, '0')}.pdf`,
+              status: 'failed',
+              is_solid_valid: false,
+              part_type: null,
+              bbox: null,
+              error: (pageErr as Error).message,
+            });
+          }
+          doneCount++;
+          collected.sort((a, b) => a.page_index - b.page_index);
+          setProgress((prev) => ({
+            done: doneCount,
+            total: indices.length,
+            currentPage: pageIdx + 1,
+            startedAt: prev?.startedAt ?? Date.now(),
+          }));
+          setResult({
+            project_id: projId,
+            project_name: projName,
+            total_requested: indices.length,
+            succeeded: okCount,
+            failed: failCount,
+            parts: [...collected],
+            zip_download_url: zipUrl,
+          });
+        }
+      };
+
+      await Promise.all(Array.from({ length: concurrency }, () => worker()));
       setProgress(null);
     } catch (e) {
       setError((e as Error).message);
