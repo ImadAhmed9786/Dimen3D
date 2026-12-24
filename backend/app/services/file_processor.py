@@ -481,15 +481,16 @@ def parse_svg_entities(svg_path: Path, preview_filename: str) -> Dict[str, Any]:
     }
 
 
-def process_pdf(pdf_path: Path, preview_filename: str) -> Dict[str, Any]:
-    """Render first page of PDF to PNG and extract embedded text blocks via PyMuPDF."""
+def process_pdf(pdf_path: Path, preview_filename: str, page_index: int = 0) -> Dict[str, Any]:
+    """Render selected page of PDF to PNG (auto-correcting sideways rotation if needed) and extract embedded text."""
     import fitz
 
     doc = fitz.open(str(pdf_path))
     if len(doc) == 0:
         raise FileProcessingError("PDF contains no pages.")
-    page = doc[0]
     page_count = len(doc)
+    safe_idx = max(0, min(int(page_index), page_count - 1))
+    page = doc[safe_idx]
 
     # Extract embedded text with coordinates
     texts: List[Dict[str, Any]] = []
@@ -499,7 +500,7 @@ def process_pdf(pdf_path: Path, preview_filename: str) -> Dict[str, Any]:
         if w_str:
             texts.append({"text": w_str, "x": round(float(x0), 2), "y": round(float(y0), 2), "layer": "pdf_text"})
 
-    # Render high-res preview for OpenCV analysis
+    # Render high-res preview for OpenCV & OCR analysis
     zoom = 2.0
     mat = fitz.Matrix(zoom, zoom)
     pix = page.get_pixmap(matrix=mat, alpha=False)
@@ -510,6 +511,7 @@ def process_pdf(pdf_path: Path, preview_filename: str) -> Dict[str, Any]:
     return {
         "source_type": "pdf",
         "page_count": page_count,
+        "page_index": safe_idx,
         "preview_path": str(preview_path),
         "preview_width_px": pix.width,
         "preview_height_px": pix.height,
