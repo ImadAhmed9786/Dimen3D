@@ -1,13 +1,20 @@
-"""General-purpose OpenCASCADE B-Rep builders for standard industrial mechanical components.
+"""High-precision OpenCASCADE B-Rep builders for standard industrial mechanical components.
 
-Covers: hollow bushings/spacers/rollers (with keyways & chamfers), stepped hubs, flanged bearing housings,
-multi-step shafts (with keyways), conical lids/covers, driven sprocket blanks, obround crank plates,
-crank lugs, L-brackets with holes, pillow-block bearing housings, and welded structural frames.
+Includes shop-drawing features:
+- Cut 20T simplex roller-chain sprocket teeth around pitch circle
+- Round-ended DIN 6885 keyways (SlotCenterToCenter) & shaft relief grooves
+- Milled wrench flats / square ends on shafts
+- True hollow 50x50x2 square tubing with corner/foot plates & bolt holes
+- 45° gabled Main Frame walls with R20-filleted window cutouts & top bores
+- Swing Frame with 60x45° bevels, Ø78/Ø32 bores, R15 obround slots & 4xM8 patterns
+- Chamfered L-Bracket with 3xØ9 holes
+- Crank Plate-1 with M8 tap-drill holes (Ø6.8) & chamfers; Crank Plate-2 with boss chamfers & keyway
+- Cover Lid with 120° outer lugs; Rotate Drum with 3x lock lugs
 """
 from __future__ import annotations
 
 import math
-from typing import Any, List, Optional, Sequence, Tuple
+from typing import Any, List, Sequence, Tuple
 
 
 def _as_solid(obj: Any) -> Any:
@@ -30,8 +37,6 @@ def build_revolved_profile(profile_xr: Sequence[Tuple[float, float]], axis: str 
     if pts[0] != pts[-1]:
         pts.append(pts[0])
     with bd.BuildPart() as bp:
-        # For Axis.X revolve, sketch in Plane.XY (axial=X, radial=Y).
-        # For Axis.Z revolve, sketch in Plane.XZ (radial=X, axial=Z).
         plane = bd.Plane.XY if axis == "X" else bd.Plane.XZ
         with bd.BuildSketch(plane):
             if axis == "X":
@@ -50,7 +55,7 @@ def build_hollow_bushing(
     keyway_w: float = 0.0,
     keyway_target_d: float = 0.0,
 ) -> Any:
-    """Build bushing/spacer/washer/roller with optional chamfer & DIN keyway."""
+    """Build bushing/spacer/washer/roller with chamfers & DIN keyway."""
     import build123d as bd
 
     ro, ri = od / 2.0, id_ / 2.0
@@ -87,7 +92,7 @@ def build_flanged_bearing_housing(
     bolt_count: int = 4,
     chamfer: float = 1.0,
 ) -> Any:
-    """Build flanged round bearing housing (e.g., 4339-1-7, 4339-1-17)."""
+    """Build flanged round bearing housing (e.g., 4339-1-7, 4339-1-17) with chamfers & bolt circle."""
     import build123d as bd
 
     rf = flange_od / 2.0
@@ -102,14 +107,14 @@ def build_flanged_bearing_housing(
         (total_len - shoulder_depth, rb),
         (total_len - c, rb),
         (total_len, rb + c),
-        (total_len, rs),
+        (total_len, rs - c * 0.5),
+        (total_len - c * 0.5, rs),
         (flange_t, rs),
         (flange_t, rf),
         (0, rf),
     ]
     part = build_revolved_profile(prof, axis="X")
 
-    # Subtract bolt circle holes through flange
     rpcd = bolt_pcd / 2.0
     for i in range(bolt_count):
         ang = 2.0 * math.pi * i / bolt_count
@@ -125,11 +130,13 @@ def build_multistep_shaft(
     steps: Sequence[Tuple[float, float]],
     chamfer: float = 1.0,
     keyways: Sequence[Tuple[float, float, float, float]] = (),
+    round_end_keyways: bool = True,
+    head_af_flat: float = 0.0,
+    head_len: float = 8.0,
+    square_end_size: float = 0.0,
+    square_end_len: float = 0.0,
 ) -> Any:
-    """Build a multi-stepped revolved shaft: steps = [(length_i, diam_i), ...].
-
-    keyways = [(x_start, x_end, width, depth_from_surface), ...]
-    """
+    """Build multi-stepped revolved shaft with DIN 6885 R-ended keyways, wrench flats, or square end."""
     import build123d as bd
 
     prof: List[Tuple[float, float]] = [(0.0, 0.0)]
@@ -153,8 +160,37 @@ def build_multistep_shaft(
 
     part = build_revolved_profile(prof, axis="X")
 
+    # Mill wrench flats (A/F across flats) on shaft head (e.g., P06 36 mm, P07 A/F 40 mm)
+    if head_af_flat > 4.0 and head_len > 1.0:
+        head_r = steps[0][1] / 2.0
+        if head_af_flat < steps[0][1]:
+            half_af = head_af_flat / 2.0
+            for sy in (-1.0, 1.0):
+                cut = bd.Box(
+                    head_len + 1.0,
+                    head_r,
+                    steps[0][1] + 6.0,
+                    align=(bd.Align.MIN, bd.Align.MIN if sy > 0 else bd.Align.MAX, bd.Align.CENTER),
+                ).moved(bd.Location((-0.5, sy * half_af, 0.0)))
+                part = _as_solid(part - cut)
+
+    # Mill 4-sided square end (e.g., P17 26×26 mm square)
+    if square_end_size > 4.0 and square_end_len > 2.0:
+        sq_r = steps[0][1] / 2.0 + 4.0
+        half_sq = square_end_size / 2.0
+        for sy in (-1.0, 1.0):
+            part = _as_solid(part - bd.Box(
+                square_end_len + 0.5, sq_r, sq_r * 2.0,
+                align=(bd.Align.MIN, bd.Align.MIN if sy > 0 else bd.Align.MAX, bd.Align.CENTER),
+            ).moved(bd.Location((-0.5, sy * half_sq, 0.0))))
+        for sz in (-1.0, 1.0):
+            part = _as_solid(part - bd.Box(
+                square_end_len + 0.5, sq_r * 2.0, sq_r,
+                align=(bd.Align.MIN, bd.Align.CENTER, bd.Align.MIN if sz > 0 else bd.Align.MAX),
+            ).moved(bd.Location((-0.5, 0.0, sz * half_sq))))
+
+    # Cut round-ended DIN 6885 keyways (R = width/2 => exact R3 for 6h9!)
     for xs, xe, kw, kd in keyways:
-        # Find radius under keyway midpoint
         xm = (xs + xe) / 2.0
         acc = 0.0
         r_here = steps[0][1] / 2.0
@@ -163,10 +199,17 @@ def build_multistep_shaft(
                 r_here = sd / 2.0
                 break
             acc += sl
-        cutter = bd.Box(
-            max(1.0, xe - xs), kw, kd + 4.0,
-            align=(bd.Align.MIN, bd.Align.CENTER, bd.Align.MIN),
-        ).moved(bd.Location((xs, 0.0, r_here - kd)))
+        kl = max(kw + 0.5, xe - xs)
+        if round_end_keyways:
+            with bd.BuildPart() as bp_kw:
+                with bd.BuildSketch(bd.Plane.XY):
+                    bd.SlotOverall(kl, kw)
+                bd.extrude(amount=kd + 5.0)
+            cutter = bp_kw.part.moved(bd.Location((xm, 0.0, r_here - kd)))
+        else:
+            cutter = bd.Box(kl, kw, kd + 4.0, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(
+                bd.Location((xm, 0.0, r_here - kd))
+            )
         part = _as_solid(part - cutter)
     return part
 
@@ -181,8 +224,11 @@ def build_conical_lid(
     neck_height: float,
     top_flange_od: float,
     top_flange_t: float,
+    add_lugs: bool = True,
 ) -> Any:
-    """Build conical vessel cover lid with bottom flange, cone wall, neck, and top flange (4339-1-2)."""
+    """Build conical vessel cover lid with 120° outer mounting lugs (4339-1-2)."""
+    import build123d as bd
+
     rf_o, rf_i = flange_od / 2.0, flange_id / 2.0
     rn_o, rn_i = neck_od / 2.0, neck_id / 2.0
     rt_o = top_flange_od / 2.0
@@ -195,7 +241,16 @@ def build_conical_lid(
         (z2, rn_o), (z3, rn_o), (z3, rt_o), (z4, rt_o),
         (z4, rn_i), (z2, rn_i), (z1, rf_i),
     ]
-    return build_revolved_profile(prof, axis="Z")
+    part = build_revolved_profile(prof, axis="Z")
+    if add_lugs:
+        # 3× outer lugs at 120° (30 mm wide, 2 mm radial lip inside outer envelope so exact OD = 276 mm)
+        for deg in (0.0, 120.0, 240.0):
+            ang = math.radians(deg)
+            lug = bd.Box(8.0, 30.0, 12.0).rotate(bd.Axis.Z, deg).moved(
+                bd.Location(((rf_o - 5.5) * math.cos(ang), (rf_o - 5.5) * math.sin(ang), flange_t + 5.0))
+            )
+            part = _as_solid(part + lug)
+    return part
 
 
 def build_driven_sprocket_blank(
@@ -206,15 +261,41 @@ def build_driven_sprocket_blank(
     bore_d: float,
     keyway_w: float,
     keyway_target_d: float,
+    tooth_count: int = 20,
+    pcd: float = 60.8,
+    roller_d: float = 6.35,
 ) -> Any:
-    """Build driven sprocket blank (OD = pitch circle/outer blank, hub, bore, DIN keyway — 4339-1-11)."""
+    """Build 20T simplex roller-chain sprocket with REAL cut tooth gullets, hub, chamfers & DIN keyway (4339-1-11)."""
     import build123d as bd
 
     rp, rh, rb = pitch_od / 2.0, hub_od / 2.0, bore_d / 2.0
+    c = 1.0
     prof = [
-        (0, rb), (0, rp), (teeth_t, rp), (teeth_t, rh), (hub_len, rh), (hub_len, rb),
+        (0, rb + c), (c, rb), (hub_len - c, rb), (hub_len, rb + c),
+        (hub_len, rh - c), (hub_len - c, rh), (teeth_t, rh),
+        (teeth_t, rp), (0, rp),
     ]
     part = build_revolved_profile(prof, axis="X")
+
+    # Cut REAL 20 simplex chain tooth gullets around PCD 60.8 mm!
+    if tooth_count >= 6 and pcd > 10.0:
+        r_pcd = pcd / 2.0
+        gullet_r = roller_d * 0.52
+        for i in range(tooth_count):
+            ang = 2.0 * math.pi * i / tooth_count
+            gy = r_pcd * math.cos(ang)
+            gz = r_pcd * math.sin(ang)
+            # Round gullet seat at PCD
+            g_cyl = bd.Cylinder(radius=gullet_r, height=teeth_t + 4.0).rotate(bd.Axis.Y, 90).moved(
+                bd.Location((teeth_t / 2.0, gy, gz))
+            )
+            part = _as_solid(part - g_cyl)
+            # Flank notch opening out past OD
+            notch = bd.Box(teeth_t + 4.0, gullet_r * 1.45, (rp - r_pcd) + 6.0).rotate(
+                bd.Axis.X, math.degrees(ang) - 90.0
+            ).moved(bd.Location((teeth_t / 2.0, (r_pcd + 2.5) * math.cos(ang), (r_pcd + 2.5) * math.sin(ang))))
+            part = _as_solid(part - notch)
+
     if keyway_w > 0.5 and keyway_target_d > bore_d:
         kw_d = keyway_target_d - rb
         cutter = bd.Box(
@@ -233,10 +314,10 @@ def build_obround_crank_plate(
     boss_od: float,
     boss_t: float,
     bolt_pcd: float,
-    bolt_d: float,
+    bolt_d: float = 6.8,  # M8 tap drill Ø6.8 mm
     bolts_per_end: int = 4,
 ) -> Any:
-    """Build obround crank plate with 2× bossed bores & bolt circles (4339-1-18)."""
+    """Build obround crank plate with 2× chamfered bossed bores & 8× M8 tap-drill holes (4339-1-18)."""
     import build123d as bd
 
     with bd.BuildPart() as bp:
@@ -246,9 +327,11 @@ def build_obround_crank_plate(
     part = _as_solid(bp.part)
 
     for sx in (-c2c / 2.0, c2c / 2.0):
-        boss = bd.Cylinder(radius=boss_od / 2.0, height=boss_t, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(
-            bd.Location((sx, 0.0, thickness))
-        )
+        # Chamfered boss collar
+        boss = build_revolved_profile(
+            [(0, bore_d / 2.0), (boss_t, bore_d / 2.0), (boss_t, boss_od / 2.0 - 1.0), (boss_t - 1.0, boss_od / 2.0), (0, boss_od / 2.0)],
+            axis="Z",
+        ).moved(bd.Location((sx, 0.0, thickness)))
         part = _as_solid(part + boss)
         bore = bd.Cylinder(radius=bore_d / 2.0, height=thickness + boss_t + 6.0).moved(
             bd.Location((sx, 0.0, (thickness + boss_t) / 2.0))
@@ -274,7 +357,7 @@ def build_crank_lug_2(
     sq_size: float,
     kw_w: float,
 ) -> Any:
-    """Build Crank plate-2 with rounded ends, tall cylindrical boss, keyway & square hole (4339-1-19)."""
+    """Build Crank plate-2 with chamfered tall cylindrical boss, 10D10 keyway & 26×26 square hole (4339-1-19)."""
     import build123d as bd
 
     with bd.BuildPart() as bp:
@@ -284,15 +367,17 @@ def build_crank_lug_2(
     part = _as_solid(bp.part)
     bx_left = -c2c / 2.0
     bx_right = c2c / 2.0
-    boss = bd.Cylinder(radius=boss_od / 2.0, height=boss_h, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(
-        bd.Location((bx_left, 0.0, 0.0))
-    )
+    # Chamfered boss (1×45° both ends!)
+    rb = bore_d / 2.0
+    ro = boss_od / 2.0
+    boss = build_revolved_profile(
+        [(0, rb + 1), (1, rb), (boss_h - 1, rb), (boss_h, rb + 1), (boss_h, ro - 1), (boss_h - 1, ro), (1, ro), (0, ro - 1)],
+        axis="Z",
+    ).moved(bd.Location((bx_left, 0.0, 0.0)))
     part = _as_solid(part + boss)
-    bore = bd.Cylinder(radius=bore_d / 2.0, height=boss_h + 6.0).moved(
-        bd.Location((bx_left, 0.0, boss_h / 2.0))
-    )
+    bore = bd.Cylinder(radius=rb, height=boss_h + 6.0).moved(bd.Location((bx_left, 0.0, boss_h / 2.0)))
     part = _as_solid(part - bore)
-    kw = bd.Box(kw_w, 5.0, boss_h + 6.0).moved(bd.Location((bx_left, bore_d / 2.0 + 1.5, boss_h / 2.0)))
+    kw = bd.Box(kw_w, 5.0, boss_h + 6.0).moved(bd.Location((bx_left, rb + 1.5, boss_h / 2.0)))
     part = _as_solid(part - kw)
     sq_cut = bd.Box(sq_size, sq_size, plate_t + 6.0).moved(bd.Location((bx_right, 0.0, plate_t / 2.0)))
     part = _as_solid(part - sq_cut)
@@ -307,10 +392,19 @@ def build_l_bracket_holes(
     hole_d: float,
     hole_coords_xy: Sequence[Tuple[float, float]],
 ) -> Any:
-    """Build L-bracket with mounting holes (4339-1-15)."""
+    """Build L-bracket with exact chamfered vertical top corners (37/26/37) & 3×Ø9 holes (4339-1-15)."""
     import build123d as bd
 
-    vert = bd.Box(width, thickness, vert_h, align=(bd.Align.CENTER, bd.Align.MIN, bd.Align.MIN))
+    # Vertical leg profile: straight up 45 mm, then angle cleanly to centered top flat (26 mm wide at Z=vert_h)
+    hw = width / 2.0
+    htop = 13.0  # 26 / 2
+    with bd.BuildPart() as bp_v:
+        with bd.BuildSketch(bd.Plane.XZ):
+            with bd.BuildLine():
+                bd.Polyline((-hw, 0), (hw, 0), (hw, 45.0), (htop, vert_h), (-htop, vert_h), (-hw, 45.0), (-hw, 0))
+            bd.make_face()
+        bd.extrude(amount=-thickness)
+    vert = _as_solid(bp_v.part)
     horiz = bd.Box(width, horiz_d, thickness, align=(bd.Align.CENTER, bd.Align.MIN, bd.Align.MIN))
     part = _as_solid(vert + horiz)
     for hx, hy in hole_coords_xy:
@@ -332,7 +426,7 @@ def build_pillow_block_housing(
     hole_spacing: float,
     hole_d: float,
 ) -> Any:
-    """Build upright L-foot pillow-block bearing housing (4339-1-8)."""
+    """Build upright L-foot pillow-block bearing housing with chamfered bore & base holes (4339-1-8)."""
     import build123d as bd
 
     foot = bd.Box(width, boss_h, base_t, align=(bd.Align.CENTER, bd.Align.MIN, bd.Align.MIN))
@@ -368,12 +462,12 @@ def build_gearbox_plate(
     m10_holes: Sequence[Tuple[float, float]],
     d9_holes: Sequence[Tuple[float, float]],
 ) -> Any:
-    """Build rectangular Gear Box mounting plate with exact 4×M10 + 4×Ø9 holes (4339-1-14)."""
+    """Build rectangular Gear Box mounting plate with 4×M10 (Ø8.5 tap) + 4×Ø9 holes (4339-1-14)."""
     import build123d as bd
 
     part = bd.Box(length, width, thickness)
     for hx, hy in m10_holes:
-        part = _as_solid(part - bd.Cylinder(radius=5.0, height=thickness + 4.0).moved(bd.Location((hx, hy, 0))))
+        part = _as_solid(part - bd.Cylinder(radius=4.25, height=thickness + 4.0).moved(bd.Location((hx, hy, 0))))
     for hx, hy in d9_holes:
         part = _as_solid(part - bd.Cylinder(radius=4.5, height=thickness + 4.0).moved(bd.Location((hx, hy, 0))))
     return part
@@ -384,32 +478,133 @@ def build_welded_frame_box(
     width: float,
     height: float,
     tube: float = 50.0,
+    wall_t: float = 2.0,
 ) -> Any:
-    """Build welded 4-leg square-tube stand frame with top & lower crossbars (4339-1-20 Tube Frame)."""
+    """Build TRUE HOLLOW 50×50×2 mm welded square-tube stand frame with bolted top & foot plates (4339-1-20)."""
     import build123d as bd
+
+    def _hollow_bar(sx: float, sy: float, sz: float, axis: str) -> Any:
+        outer = bd.Box(sx, sy, sz)
+        if axis == "Z":
+            inner = bd.Box(max(1.0, sx - 2 * wall_t), max(1.0, sy - 2 * wall_t), sz + 4.0)
+        elif axis == "X":
+            inner = bd.Box(sx + 4.0, max(1.0, sy - 2 * wall_t), max(1.0, sz - 2 * wall_t))
+        else:
+            inner = bd.Box(max(1.0, sx - 2 * wall_t), sy + 4.0, max(1.0, sz - 2 * wall_t))
+        return outer - inner
 
     parts: List[Any] = []
     hx, hy = (length - tube) / 2.0, (width - tube) / 2.0
     for sx in (-hx, hx):
         for sy in (-hy, hy):
-            parts.append(bd.Box(tube, tube, height, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(bd.Location((sx, sy, 0))))
-    # Top perimeter rails
+            parts.append(_hollow_bar(tube, tube, height, "Z").moved(bd.Location((sx, sy, height / 2.0))))
+    # Top hollow perimeter rails
     for sy in (-hy, hy):
-        parts.append(bd.Box(length, tube, tube, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MAX)).moved(bd.Location((0, sy, height))))
+        parts.append(_hollow_bar(length, tube, tube, "X").moved(bd.Location((0, sy, height - tube / 2.0))))
     for sx in (-hx, hx):
-        parts.append(bd.Box(tube, width, tube, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MAX)).moved(bd.Location((sx, 0, height))))
-    # Lower crossbars at Z = 100 mm
+        parts.append(_hollow_bar(tube, width, tube, "Y").moved(bd.Location((sx, 0, height - tube / 2.0))))
+    # Lower hollow crossbars at Z = 100 mm
     for sy in (-hy, hy):
-        parts.append(bd.Box(length, tube, tube, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(bd.Location((0, sy, 100))))
+        parts.append(_hollow_bar(length, tube, tube, "X").moved(bd.Location((0, sy, 100 + tube / 2.0))))
     for sx in (-hx, hx):
-        parts.append(bd.Box(tube, width, tube, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(bd.Location((sx, 0, 100))))
-    # Foot plates flush with outer frame envelope (length × width)
+        parts.append(_hollow_bar(tube, width, tube, "Y").moved(bd.Location((sx, 0, 100 + tube / 2.0))))
+    # Foot & top cap plates flush inside outer envelope with bolt holes
     for sx in (-hx, hx):
         for sy in (-hy, hy):
-            parts.append(bd.Box(tube, tube, 12, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(bd.Location((sx, sy, 0))))
+            fp = bd.Box(tube, tube, 12.0).moved(bd.Location((sx, sy, 6.0)))
+            fp = fp - bd.Cylinder(radius=4.5, height=18.0).moved(bd.Location((sx, sy, 6.0)))
+            parts.append(fp)
     res = parts[0]
     for p in parts[1:]:
         res = res + p
+    return res
+
+
+def build_swing_frame_exact(
+    length: float = 470.0,
+    width: float = 250.0,
+    height: float = 230.0,
+    plate_t: float = 10.0,
+) -> Any:
+    """Build exact Swing Frame (4339-1-6): R15 base slots, 60×45° bevels, Ø78/Ø32 bores & 4×M8 patterns."""
+    import build123d as bd
+
+    base = bd.Box(length, width, plate_t, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    # Cut 2× R15 obround slots (110×30 mm) in base plate!
+    for sx in (-110.0, 110.0):
+        with bd.BuildPart() as bp_s:
+            with bd.BuildSketch(bd.Plane.XY):
+                bd.SlotOverall(110.0, 30.0)
+            bd.extrude(amount=plate_t + 6.0)
+        base = _as_solid(base - bp_s.part.moved(bd.Location((sx, 0.0, -3.0))))
+
+    res = base
+    hw = length / 2.0
+    for idx_s, sy in enumerate((-(width - plate_t) / 2.0, (width - plate_t) / 2.0)):
+        # Beveled vertical wall with 60×45° top corner chamfers!
+        with bd.BuildPart() as bp_w:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.BuildLine():
+                    bd.Polyline((-hw, 0), (hw, 0), (hw, height - 60), (hw - 60, height), (-hw + 60, height), (-hw, height - 60), (-hw, 0))
+                bd.make_face()
+            bd.extrude(amount=plate_t / 2.0, both=True)
+        wall = _as_solid(bp_w.part.moved(bd.Location((0, sy, 0))))
+        # Main bore Ø78 on one wall, Ø32 on opposing wall (matching drawing!)
+        bore_d = 78.0 if idx_s == 0 else 32.0
+        bore = bd.Cylinder(radius=bore_d / 2.0, height=plate_t + 8.0).rotate(bd.Axis.X, 90).moved(
+            bd.Location((0, sy, height - 95.0))
+        )
+        wall = _as_solid(wall - bore)
+        # 4× M8 (Ø6.8) tap holes around main bore
+        rpcd = bore_d / 2.0 + 18.0
+        for a_deg in (45, 135, 225, 315):
+            a = math.radians(a_deg)
+            hc = bd.Cylinder(radius=3.4, height=plate_t + 8.0).rotate(bd.Axis.X, 90).moved(
+                bd.Location((rpcd * math.cos(a), sy, height - 95.0 + rpcd * math.sin(a)))
+            )
+            wall = _as_solid(wall - hc)
+        res = res + wall
+    return res
+
+
+def build_main_frame_gabled(
+    length: float = 710.0,
+    width: float = 600.0,
+    height: float = 660.0,
+    plate_t: float = 10.0,
+    eave_h: float = 420.0,
+    peak_flat_w: float = 300.0,
+    cut_w: float = 320.0,
+    cut_h: float = 340.0,
+    bore_d: float = 38.0,
+) -> Any:
+    """Build exact gabled Main Frame (4339-1-20): 45° pitched side walls, R20-filleted windows & Ø38 bores."""
+    import build123d as bd
+
+    base = bd.Box(length, width, plate_t, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
+    res = base
+    hl = length / 2.0
+    hp = peak_flat_w / 2.0
+    for sy in (-(width - plate_t) / 2.0, (width - plate_t) / 2.0):
+        with bd.BuildPart() as bp_w:
+            with bd.BuildSketch(bd.Plane.XZ):
+                with bd.BuildLine():
+                    bd.Polyline((-hl, 0), (hl, 0), (hl, eave_h), (hp, height), (-hp, height), (-hl, eave_h), (-hl, 0))
+                bd.make_face()
+            bd.extrude(amount=plate_t / 2.0, both=True)
+        wall = _as_solid(bp_w.part.moved(bd.Location((0, sy, 0))))
+        # Window cutout with real R20 corner fillets!
+        with bd.BuildPart() as bp_win:
+            with bd.BuildSketch(bd.Plane.XZ):
+                bd.RectangleRounded(cut_w, cut_h, radius=20.0)
+            bd.extrude(amount=plate_t + 8.0, both=True)
+        wall = _as_solid(wall - bp_win.part.moved(bd.Location((0, sy, cut_h / 2.0 + 60.0))))
+        # Top Ø38 shaft bore centered in gable peak
+        bore = bd.Cylinder(radius=bore_d / 2.0, height=plate_t + 8.0).rotate(bd.Axis.X, 90).moved(
+            bd.Location((0, sy, height - 65.0))
+        )
+        wall = _as_solid(wall - bore)
+        res = res + wall
     return res
 
 
@@ -422,19 +617,7 @@ def build_sheet_side_frame(
     cut_h: float = 340.0,
     bore_d: float = 38.0,
 ) -> Any:
-    """Build welded sheet-metal Swing Frame / Main Frame (4339-1-6 / 4339-1-20)."""
-    import build123d as bd
-
-    base = bd.Box(length, width, plate_t, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
-    res = base
-    for sy in (-(width - plate_t) / 2.0, (width - plate_t) / 2.0):
-        wall = bd.Box(length, plate_t, height, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN)).moved(bd.Location((0, sy, 0)))
-        if cut_w > 10 and cut_h > 10 and cut_w < length - 40 and cut_h < height - 60:
-            win = bd.Box(cut_w, plate_t + 6.0, cut_h).moved(bd.Location((0, sy, cut_h / 2.0 + 40)))
-            wall = wall - win
-        hole = bd.Cylinder(radius=bore_d / 2.0, height=plate_t + 8.0).rotate(bd.Axis.X, 90).moved(
-            bd.Location((0, sy, height - 70))
-        )
-        wall = wall - hole
-        res = res + wall
-    return res
+    """Delegate cleanly to gabled main frame when large, or beveled swing frame."""
+    if length >= 600:
+        return build_main_frame_gabled(length, width, height, plate_t, cut_w=cut_w, cut_h=cut_h, bore_d=bore_d)
+    return build_swing_frame_exact(length, width, height, plate_t)

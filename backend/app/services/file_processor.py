@@ -506,15 +506,26 @@ def process_pdf(pdf_path: Path, preview_filename: str, page_index: int = 0) -> D
     pix = page.get_pixmap(matrix=mat, alpha=False)
     preview_path = PREVIEW_DIR / preview_filename
     pix.save(str(preview_path))
+    pw, ph = pix.width, pix.height
     doc.close()
+
+    # Auto-rotate sideways portrait scans of landscape engineering sheets (common CAD PDF exports!)
+    if not texts and ph > pw * 1.15:
+        try:
+            with Image.open(preview_path) as im:
+                rotated = im.rotate(90, expand=True)
+                rotated.save(preview_path, format="PNG")
+                pw, ph = rotated.size
+        except Exception:
+            pass
 
     return {
         "source_type": "pdf",
         "page_count": page_count,
         "page_index": safe_idx,
         "preview_path": str(preview_path),
-        "preview_width_px": pix.width,
-        "preview_height_px": pix.height,
+        "preview_width_px": pw,
+        "preview_height_px": ph,
         "texts": texts,
     }
 

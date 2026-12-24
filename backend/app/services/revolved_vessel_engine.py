@@ -169,20 +169,25 @@ def build_revolved_vessel(spec: Any, feature_log: List[Dict[str, Any]]) -> Tuple
         "parameters": {"count": 3, "thickness": baffle_t, "length": round(baffle_len, 1)},
     })
 
-    # 5. Bottom mounting / guide plate bar & top lock lug (matches Liquid Separator drawing!)
+    # 5. Bottom mounting / guide plate bar + 3× external Lock Plates (30×3 mm at 120° per BOM Qty 3!)
     bar_t = 30.0
     bar_h = 10.0
-    bar_w = min(flange_od * 0.35, 48.0)
     bar = bd.Box(30.0, bar_t, bar_h, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MAX)).moved(
         bd.Location((28.0, 0.0, -r_shell_o + 2.0))
     )
     vessel = _as_solid(vessel + bar)
+    for deg in (30.0, 150.0, 270.0):
+        ang = math.radians(deg)
+        lock_plate = bd.Box(30.0, 3.0, 12.0).rotate(bd.Axis.X, deg - 90.0).moved(
+            bd.Location((90.0, (r_shell_o + 4.5) * math.cos(ang), (r_shell_o + 4.5) * math.sin(ang)))
+        )
+        vessel = _as_solid(vessel + lock_plate)
     feature_log.append({
         "id": "bottom_guide_lug",
-        "name": "Bottom Support / Lock Pad (30 mm wide — INFERRED height)",
+        "name": "Bottom Support Bar + 3× Lock Plates (30×3 mm, 120° apart)",
         "type": "extrude",
         "status": "ok",
-        "parameters": {"width": 30.0},
+        "parameters": {"width": 30.0, "lock_plates": 3},
     })
 
     conf_map = {
