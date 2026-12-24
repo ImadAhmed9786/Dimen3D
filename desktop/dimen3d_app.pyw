@@ -5,6 +5,7 @@ and opens DIMEN3D in a dedicated native app window (no address bar, no browser t
 """
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import shutil
@@ -13,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from pathlib import Path
 
@@ -21,6 +23,14 @@ BACKEND_DIR = ROOT_DIR / "backend"
 LOG_DIR = BACKEND_DIR / "data"
 LOG_DIR.mkdir(parents=True, exist_ok=True)
 LOG_FILE = LOG_DIR / "desktop.log"
+SERVER_LOG_FILE = LOG_DIR / "desktop_server.log"
+
+# CRITICAL: under pythonw.exe (no console window), sys.stdout and sys.stderr are None!
+# Redirect them immediately so uvicorn/logging/libraries never crash calling .isatty() or .write().
+if sys.stdout is None:
+    sys.stdout = open(SERVER_LOG_FILE, "a", encoding="utf-8", buffering=1)
+if sys.stderr is None:
+    sys.stderr = open(SERVER_LOG_FILE, "a", encoding="utf-8", buffering=1)
 
 logging.basicConfig(
     filename=str(LOG_FILE),
@@ -32,6 +42,13 @@ logger = logging.getLogger("dimen3d_desktop")
 # Ensure backend package is importable
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
+
+
+def _show_error(title: str, msg: str) -> None:
+    try:
+        ctypes.windll.user32.MessageBoxW(0, msg, title, 0x10)  # MB_ICONERROR
+    except Exception:
+        pass
 
 
 def _is_dimen3d_running(port: int) -> bool:
@@ -72,7 +89,7 @@ def _find_app_browser() -> str | None:
     return None
 
 
-def _wait_for_server(port: int, timeout: float = 20.0) -> bool:
+def _wait_for_server(port: int, timeout: float = 25.0) -> bool:
     start = time.time()
     while time.time() - start < timeout:
         if _is_dimen3d_running(port):
@@ -85,33 +102,52 @@ def main() -> None:
     logger.info("Launching DIMEN3D desktop app...")
     os.chdir(str(BACKEND_DIR))
 
-    # Reuse already-running DIMEN3D server if present; otherwise spin up our own.
     server = None
     server_thread = None
+    server_error: list[str] = []
     port = 8001
+
     if not _is_dimen3d_running(port):
         port = _find_free_port(8001)
-        import uvicorn
-        from app.main import app
+        try:
+            import uvicorn
+            from app.main import app
 
-        config = uvicorn.Config(
-            app=app,
-            host="127.0.0.1",
-            port=port,
-            log_level="warning",
-            access_log=False,
-        )
-        server = uvicorn.Server(config)
-        server_thread = threading.Thread(target=server.run, daemon=True)
-        server_thread.start()
+            config = uvicorn.Config(
+                app=app,
+                host="127.0.0.1",
+                port=port,
+                log_config=None,  # NEVER use uvicorn's TTY formatter under pythonw.exe!
+                log_level="warning",
+                access_log=False,
+            )
+            server = uvicorn.Server(config)
+
+            def _run_server() -> None:
+                try:
+                    server.run()
+                except Exception:
+                    err = traceback.format_exc()
+                    server_error.append(err)
+                    logger.error("Server thread crashed:\n%s", err)
+
+            server_thread = threading.Thread(target=_run_server, daemon=True)
+            server_thread.start()
+        except Exception:
+            err = traceback.format_exc()
+            logger.error("Failed to initialize backend:\n%s", err)
+            _show_error("DIMEN3D Startup Error", f"Failed to start DIMEN3D backend.\n\nSee log:\n{LOG_FILE}")
+            return
+
         if not _wait_for_server(port, timeout=25.0):
-            logger.error("Backend failed to start on port %d", port)
+            detail = server_error[0][:400] if server_error else f"Timed out waiting for port {port}."
+            logger.error("Backend failed to start on port %d: %s", port, detail)
+            _show_error("DIMEN3D Startup Error", f"DIMEN3D backend did not respond on port {port}.\n\nSee log:\n{LOG_FILE}")
             return
 
     url = f"http://127.0.0.1:{port}"
     logger.info("DIMEN3D ready at %s", url)
 
-    # Prefer pywebview if installed (true native WebView2 window)
     try:
         import webview  # type: ignore
 
@@ -128,7 +164,6 @@ def main() -> None:
     except ImportError:
         browser = _find_app_browser()
         if browser:
-            # Isolated app profile so closing the app window returns immediately & cleanly shuts down server
             profile_dir = LOG_DIR / "app_window_profile"
             profile_dir.mkdir(parents=True, exist_ok=True)
             cmd = [
@@ -146,7 +181,6 @@ def main() -> None:
         else:
             import webbrowser
             webbrowser.open(url)
-            # Keep server alive until killed if falling back to default browser
             if server_thread:
                 server_thread.join()
 
@@ -158,4 +192,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception:
+        tb = traceback.format_exc()
+        logger.error("Unhandled launcher exception:\n%s", tb)
+        _show_error("DIMEN3D Launcher Error", f"Unexpected error.\n\nSee log:\n{LOG_FILE}")
