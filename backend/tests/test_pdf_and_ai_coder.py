@@ -200,9 +200,20 @@ def test_ai_cad_coder_self_repair_loop(tmp_path: Path):
             "cad_script": "import build123d as bd\nPARAMS={'length':80.0,'width':40.0,'height':10.0}\ndef build_part(params):\n    return bd.Box(params['length'], params['width'], params['height']).rotate(bd.Axis.Z, 0)\n",
         }
 
-    with patch("app.services.ai_cad_coder._call_gemini_vision", side_effect=fake_gemini):
+    def fake_critic(orig_p, verif_p, api_key, prompt):
+        return {
+            "verdict": "VERIFIED",
+            "discrepancies": [],
+            "missing_dimensions": [],
+            "assumptions": ["Fillet inferred as R2"],
+            "fix_plan": "",
+        }
+
+    with patch("app.services.ai_cad_coder._call_gemini_vision", side_effect=fake_gemini), \
+         patch("app.services.ai_cad_coder._call_gemini_critic_and_repair", side_effect=fake_critic):
         out = generate_and_verify_cad_script(img, "fake-key", [], [], max_attempts=3)
-    assert out["attempts"] == 2
+    assert out["attempts"] == 1
+    assert out["accuracy_status"] == "VERIFIED"
     assert out["part_name"] == "Stepped Flanged Hub"
     assert out["script_params"]["length"] == 80.0
 

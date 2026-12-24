@@ -281,10 +281,12 @@ def _infer_parameters(
     unknowns = []
 
     for d in dims:
-        # Never seed primary dimensions from flagged low-confidence OCR outliers (like glued "1025")
+        # Never seed primary dimensions from flagged low-confidence OCR outliers (like glued "1025" or "21702.5")
         if float(d.get("confidence", 0.8)) < 0.45:
             continue
         v = _to_mm(float(d["value"]), d.get("unit", default_unit))
+        if v <= 0.1 or v > 9000.0:
+            continue
         k = d.get("kind", "unknown")
         if k == "length":
             lengths.append(v)

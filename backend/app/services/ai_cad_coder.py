@@ -135,6 +135,7 @@ def _execute_in_namespace(code: str, param_overrides: Optional[Dict[str, Any]]) 
 
     ns: Dict[str, Any] = {
         "__builtins__": _safe_builtins(),
+        "__name__": "<cad_script>",
         "bd": bd,
         "math": math,
     }
@@ -241,11 +242,12 @@ CRITICAL `build123d` v0.9.1 API RULES (follow strictly so the code executes on t
 2. Define a top-level dict `PARAMS = {{...}}` containing the key numeric dimensions in mm (e.g. `"length": 120.0`, `"bore_d": 30.0`, etc.).
 3. Define `def build_part(params):` that reads from `params.get(...)` and returns a single valid `bd.Part` / `bd.Solid`.
 4. NEVER call `.rotated(...)` — the method in build123d 0.9.1 is `.rotate(bd.Axis.X, angle_deg)`!
-5. `bd.Polyline(...)` and `bd.Line(...)` and `bd.ThreePointArc(...)` MUST be called inside `with bd.BuildLine():` followed by `bd.make_face()`.
+5. `bd.Polyline(...)`, `bd.Line(...)`, and `bd.ThreePointArc(...)` go inside `with bd.BuildLine():`, then call `bd.make_face()` on the next line inside `with bd.BuildSketch():` (AFTER exiting `BuildLine`). NEVER call `bd.make_face()` after `bd.Polygon`, `bd.Circle`, `bd.Rectangle`, or `bd.SlotOverall` — those already create faces!
 6. When revolving around `bd.Axis.Z`, sketch on `bd.Plane.XZ` (NEVER `Plane.XY`) with `(radius, z)` points! When revolving around `bd.Axis.X`, sketch on `bd.Plane.XY` with `(x, radius)` points!
 7. Avoid risky global `fillet()`/`chamfer()` calls that can throw OpenCASCADE topology errors unless strictly scoped; prefer explicit profile chamfers/arcs/RectangleRounded/SlotOverall!
-8. Boolean operations (`+`, `-`) can occasionally return a ShapeList — unwrap with `part = part.solids()[0]` only if needed, and ensure every sketch is closed and positive volume.
-9. Be 100% honest: list any unannotated/unclear dimensions you had to infer in `assumptions` and `missing_dimensions`.
+8. Boolean operations (`+`, `-`) can occasionally return a ShapeList — unwrap with `part = part.solids()[0]` only if needed, and ensure every sketch is closed and positive volume. NEVER pass a Solid/Compound/Face into `bd.BuildSketch(...)` — always pass a `bd.Plane` (`bd.Plane.XY`, `bd.Plane.XZ`, `bd.Plane.YZ`, or `bd.Plane.XY.offset(z)`).
+9. Prefer simple reliable algebra primitives (`bd.Box`, `bd.Cylinder`, `bd.revolve` of a closed `bd.Polygon` on `bd.Plane.XZ`/`bd.Plane.XY`, `bd.extrude`) over fragile loft/sweep/multi-face operations that throw `StdFail_NotDone`. Do NOT add `if __name__ == "__main__":`.
+10. Be 100% honest: list any unannotated/unclear dimensions you had to infer in `assumptions` and `missing_dimensions`.
 
 Return ONLY valid JSON (no markdown fences) with this exact schema:
 {{
@@ -253,6 +255,7 @@ Return ONLY valid JSON (no markdown fences) with this exact schema:
   "reasoning": "clear summary of views and features reconstructed",
   "assumptions": ["list of any inferred/assumed minor dimensions"],
   "missing_dimensions": ["list of dimensions not readable on drawing"],
+  "section_plane": "YZ" | "XZ" | "XY",
   "params": {{ "length": 100.0, ... }},
   "cad_script": "import math\\nimport build123d as bd\\n\\nPARAMS = {{...}}\\n\\ndef build_part(params):\\n    ...\\n    return part"
 }}"""
@@ -269,29 +272,140 @@ Previous script:
     return base
 
 
+def _extract_json(text: str) -> Dict[str, Any]:
+    cleaned = re.sub(r"^```(?:json)?\s*", "", text.strip())
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start != -1 and end > start:
+        cleaned = cleaned[start:end + 1]
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        # Strict=False tolerates raw control chars/newlines inside generated Python code strings
+        return json.loads(cleaned, strict=False)
+
+
+def _encode_image_part(image_path: Path, max_dim: int = 1280) -> Dict[str, Any]:
+    """Encode image compactly (JPEG q=88) for fast, reliable Gemini Vision uploads without losing legible dims."""
+    from io import BytesIO
+    from PIL import Image
+
+    with Image.open(image_path) as im:
+        rgb = im.convert("RGB")
+        if max(rgb.width, rgb.height) > max_dim:
+            rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+        buf = BytesIO()
+        rgb.save(buf, format="JPEG", quality=88, optimize=True)
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return {"inline_data": {"mime_type": "image/jpeg", "data": b64}}
+
+
 def _call_gemini_vision(image_path: Path, api_key: str, prompt: str, model: str = "gemini-3-flash-preview") -> Dict[str, Any]:
     from app.services.gemini_client import call_gemini_generate
 
-    img_bytes = image_path.read_bytes()
-    b64 = base64.b64encode(img_bytes).decode("ascii")
-    mime = "image/jpeg" if image_path.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+    text, used_model = call_gemini_generate(
+        api_key=api_key,
+        parts=[{"text": prompt}, _encode_image_part(image_path)],
+        temperature=0.15,
+        timeout_sec=55.0,
+        json_mode=True,
+    )
+    logger.info("AI CAD coder used Gemini model: %s", used_model)
+    return _extract_json(text)
+
+
+def _build_critic_prompt(
+    iteration: int,
+    max_iterations: int,
+    current_code: str,
+    verification: Dict[str, Any],
+    units: str,
+    projection: str,
+) -> str:
+    chk = verification.get("checks", {})
+    integ = chk.get("CHECK_F_SOLID_INTEGRITY", {})
+    sec = chk.get("CHECK_D_SECTION_CUT", {})
+    dimc = chk.get("CHECK_E_DIMENSIONS", {})
+    front = chk.get("CHECK_A_FRONT_PROJECTION", {})
+    contour = front.get("contour_metrics", {})
+
+    return f"""You are an INDEPENDENT principal mechanical CAD verification & repair engineer.
+Compare Image 1 (ORIGINAL 2D engineering drawing) against Image 2 (our generated 6-panel CAD verification sheet: Original | FRONT X-Z | TOP X-Y | SIDE Y-Z | SECTION Cut | 3D Isometric).
+
+Iteration: {iteration} / {max_iterations} | Units: {units} | Projection: {projection}
+
+MEASURED OPENCASCADE B-REP FACTS (trust these exact numbers, NOT visual guesses):
+- Valid solid: {integ.get('is_valid_solid')} | BRepCheck: {integ.get('brep_check_valid')} | Solid count: {integ.get('solid_count')} (MUST be 1 connected body!)
+- Integrity issues: {integ.get('issues')}
+- Bounding box (X, Y, Z mm): Front={front.get('model_extents_mm')}, Side(Y,Z)={chk.get('CHECK_B_SIDE_PROJECTION', {}).get('model_extents_mm')}, Top(X,Y)={chk.get('CHECK_C_TOP_PROJECTION', {}).get('model_extents_mm')}
+- Volume: {integ.get('volume_mm3')} mm³ | Cylinders detected in B-Rep (Ø mm): {integ.get('detected_cyl_diameters_mm')}
+- Section cut ({sec.get('plane')} @ {sec.get('offset_mm')} mm): status={sec.get('status')}, area={sec.get('section_area_mm2')} mm², loops={sec.get('loop_count')}, internal_cavity={sec.get('has_internal_cavity')}
+- Explicit dimension checks: {dimc.get('checks')}
+- Separate contour/aspect metric: model_H/W={contour.get('model_front_aspect_h_over_w')}, drawing_H/W={contour.get('drawing_front_aspect_h_over_w')}, IoU={contour.get('silhouette_iou')}
+
+CURRENT `build123d` SCRIPT:
+```python
+{current_code[:7000]}
+```
+
+AUDIT EVERY SINGLE VIEW CAREFULLY:
+1. FRONT vs original front: outer contour, circular profiles/flanges, holes, bolt circles, mounting feet, ribs, lugs, overall proportions.
+2. TOP vs original top: width, depth, symmetry, hole positions, mounting foot span, ribs.
+3. SIDE vs original side: depth/length, flange thickness, steps, rear housing/extension.
+4. SECTION vs original section A-A: hollow bores, stepped internal diameters, internal shoulders, recesses, wall thickness, axial lengths.
+5. ISO vs original isometric reference(s).
+6. EXPLICIT DIMENSIONS vs measured bbox & cylinder diameters.
+
+BE STRICT AND HONEST:
+- Mark `"VERIFIED"` ONLY if all major visible features, mounting structures, internal stepped bores/cavities, hole patterns, orientations, and explicit dimensions genuinely match the original drawing with NO major discrepancy and solid_count == 1!
+- Mark `"INSUFFICIENT_INFO"` ONLY if critical dimensions cannot be read from the drawing AND the visible geometry already matches everything verifiable.
+- Otherwise mark `"NEEDS_CORRECTION"`, list EVERY specific discrepancy with root-cause category, and provide a CORRECTED parametric `build123d` v0.9.1 script fixing those exact discrepancies!
+- Follow build123d v0.9.1 rules: only `math` and `import build123d as bd`, NO `.rotated()` (use `.rotate(axis, deg)`), `Polyline`/`Line`/`ThreePointArc` inside `with bd.BuildLine():`, `Plane.XZ` for `Axis.Z` revolve `(r, z)`, `Plane.XY` for `Axis.X` revolve `(x, r)`, fuse feet/ribs/bosses so `solid_count == 1`!
+
+Return ONLY valid JSON (no markdown fences):
+{{
+  "verdict": "VERIFIED" | "NEEDS_CORRECTION" | "INSUFFICIENT_INFO",
+  "discrepancies": [
+    {{
+      "view": "front|top|side|section|iso|dims",
+      "category": "dimension_extraction|feature_recognition|coordinate_alignment|modelling_operation|missing_geometry|feature_positioning",
+      "severity": "major|minor",
+      "description": "specific measurable discrepancy"
+    }}
+  ],
+  "missing_dimensions": ["unreadable or missing dims"],
+  "assumptions": ["any minor unannotated features inferred"],
+  "fix_plan": "exact geometric changes made to resolve discrepancies (empty if VERIFIED)",
+  "section_plane": "YZ" | "XZ" | "XY",
+  "params": {{ "length": 100.0, ... }},
+  "cad_script": "corrected full Python script (omit or repeat current if VERIFIED)"
+}}"""
+
+
+def _call_gemini_critic_and_repair(
+    original_image_path: Path,
+    verification_image_path: Path,
+    api_key: str,
+    prompt: str,
+) -> Dict[str, Any]:
+    from app.services.gemini_client import call_gemini_generate
+
     text, used_model = call_gemini_generate(
         api_key=api_key,
         parts=[
             {"text": prompt},
-            {"inline_data": {"mime_type": mime, "data": b64}},
+            {"text": "IMAGE 1 — ORIGINAL 2D ENGINEERING DRAWING:"},
+            _encode_image_part(original_image_path, max_dim=1280),
+            {"text": "IMAGE 2 — GENERATED 6-PANEL CAD VERIFICATION SHEET:"},
+            _encode_image_part(verification_image_path, max_dim=1280),
         ],
         temperature=0.15,
-        timeout_sec=90.0,
+        timeout_sec=65.0,
+        json_mode=True,
     )
-    logger.info("AI CAD coder used Gemini model: %s", used_model)
-    text = re.sub(r"^```(?:json)?\s*", "", text)
-    text = re.sub(r"\s*```$", "", text)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start != -1 and end > start:
-        text = text[start:end + 1]
-    return json.loads(text)
+    logger.info("AI CAD critic/repair used Gemini model: %s", used_model)
+    return _extract_json(text)
 
 
 def generate_and_verify_cad_script(
@@ -301,13 +415,36 @@ def generate_and_verify_cad_script(
     raw_texts: List[str],
     units: str = "mm",
     projection: str = "third_angle",
-    max_attempts: int = 3,
+    max_attempts: int = 10,
+    verification_image_path: Optional[Path] = None,
+    front_view_bounds: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Generate a parametric build123d script via Gemini Vision and self-repair until OpenCASCADE passes."""
+    """Generate parametric build123d code, render Front/Top/Side/Section/Iso projections,
+    independently audit against the original drawing, and iteratively self-repair up to max_attempts!
+    """
+    from app.services.cad_engine import tessellate_solid
+    from app.services.cad_verifier import verify_cad_against_drawing
+
+    out_png = verification_image_path or image_path.with_name(f"{image_path.stem}_verification.png")
+    tmp_png = out_png.with_name(f"{out_png.stem}_iter_tmp.png")
+
     last_error: Optional[str] = None
     last_code: Optional[str] = None
+    section_plane = "YZ"
+    part_name = "AI Reconstructed Part"
+    reasoning = ""
+    assumptions: List[str] = []
+    missing_dims: List[str] = []
 
-    for attempt in range(1, max_attempts + 1):
+    iteration_history: List[Dict[str, Any]] = []
+    best_rank: Optional[Tuple[int, int, int, int, int]] = None
+    best_bundle: Optional[Dict[str, Any]] = None
+    current_code = ""
+    current_params: Dict[str, float] = {}
+    current_dims = list(extracted_dims)
+
+    # Step 1: Obtain initial valid OpenCASCADE solid (up to 5 syntax/runtime retries before visual loop)
+    for boot in range(1, 6):
         prompt = _build_gemini_prompt(
             extracted_dims=extracted_dims,
             raw_texts=raw_texts,
@@ -316,27 +453,203 @@ def generate_and_verify_cad_script(
             feedback_error=last_error,
             previous_code=last_code,
         )
-        ai_data = _call_gemini_vision(image_path, api_key, prompt)
+        try:
+            ai_data = _call_gemini_vision(image_path, api_key, prompt)
+        except Exception as exc:
+            logger.warning("Initial CAD bootstrap %d/3 JSON/API error: %s", boot, exc)
+            last_error = f"Previous response was invalid JSON or API failed: {exc}"
+            continue
         cad_script = str(ai_data.get("cad_script") or "").strip()
         ai_params = ai_data.get("params") if isinstance(ai_data.get("params"), dict) else None
         last_code = cad_script
+        part_name = str(ai_data.get("part_name") or part_name)[:80]
+        reasoning = str(ai_data.get("reasoning") or reasoning)
+        assumptions = list(ai_data.get("assumptions") or [])
+        missing_dims = list(ai_data.get("missing_dimensions") or [])
+        if str(ai_data.get("section_plane", "")).upper() in ("YZ", "XZ", "XY"):
+            section_plane = str(ai_data["section_plane"]).upper()
 
         try:
-            _, feature_log, merged_params = execute_cad_script(cad_script, ai_params)
-            return {
-                "part_name": str(ai_data.get("part_name") or "AI Reconstructed Part")[:80],
-                "reasoning": str(ai_data.get("reasoning") or ""),
-                "assumptions": list(ai_data.get("assumptions") or []),
-                "missing_dimensions": list(ai_data.get("missing_dimensions") or []),
-                "cad_script": cad_script,
-                "script_params": merged_params,
-                "feature_log": feature_log,
-                "attempts": attempt,
-            }
+            solid, feature_log, merged_params = execute_cad_script(cad_script, ai_params)
+            current_code = cad_script
+            current_params = merged_params
+            break
         except CadScriptError as exc:
-            logger.warning("AI CAD script attempt %d/%d failed: %s", attempt, max_attempts, exc)
+            logger.warning("Initial CAD bootstrap %d/3 failed: %s", boot, exc)
             last_error = str(exc)
+    else:
+        raise CadScriptError(
+            f"AI CAD coder failed to produce an executable OpenCASCADE solid after 5 bootstrap attempts. Last error: {last_error}"
+        )
 
-    raise CadScriptError(
-        f"AI CAD coder failed to produce a valid OpenCASCADE solid after {max_attempts} attempts. Last error: {last_error}"
-    )
+    # Step 2: Mandatory visual + geometric CHECK A–F verification & iterative self-repair loop!
+    max_iters = max(1, min(10, int(max_attempts)))
+    for it in range(1, max_iters + 1):
+        tess = tessellate_solid(solid)
+        cad_result = {
+            "kernel": "build123d / OpenCASCADE (OCP)",
+            "part_name": part_name,
+            "part_type": "custom_script",
+            "feature_tree": feature_log,
+            "mesh": tess["mesh"],
+            "properties": tess["properties"],
+        }
+
+        # Pre-critic verification (generates the 6-panel Front/Top/Side/Section/Iso PNG!)
+        verification = verify_cad_against_drawing(
+            part=solid,
+            cad_result=cad_result,
+            original_image_path=image_path,
+            explicit_dims=current_dims,
+            front_view_bounds=front_view_bounds,
+            out_image_path=tmp_png,
+            title=part_name,
+            section_plane=section_plane,
+            iteration=it,
+            critic_verdict=None,
+            missing_dimensions=missing_dims,
+        )
+
+        # Call independent multimodal critic + repair engineer comparing Original vs 6-Panel PNG
+        critic_prompt = _build_critic_prompt(
+            iteration=it,
+            max_iterations=max_iters,
+            current_code=current_code,
+            verification=verification,
+            units=units,
+            projection=projection,
+        )
+        try:
+            crit = _call_gemini_critic_and_repair(image_path, tmp_png, api_key, critic_prompt)
+        except Exception as exc:
+            logger.warning("Critic call failed on iter %d: %s", it, exc)
+            crit = {
+                "verdict": "NEEDS_CORRECTION",
+                "discrepancies": [{"view": "all", "category": "modelling_operation", "severity": "major", "description": f"Critic error: {exc}"}],
+                "missing_dimensions": missing_dims,
+                "assumptions": assumptions,
+                "fix_plan": "",
+            }
+
+        verdict = str(crit.get("verdict") or "NEEDS_CORRECTION").upper()
+        if verdict not in ("VERIFIED", "NEEDS_CORRECTION", "INSUFFICIENT_INFO"):
+            verdict = "NEEDS_CORRECTION"
+        discrepancies = list(crit.get("discrepancies") or [])
+        missing_dims = list(crit.get("missing_dimensions") or missing_dims)
+        assumptions = list(crit.get("assumptions") or assumptions)
+        fix_plan = str(crit.get("fix_plan") or "")
+        if str(crit.get("section_plane", "")).upper() in ("YZ", "XZ", "XY"):
+            section_plane = str(crit["section_plane"]).upper()
+
+        # Re-render status badge honestly with critic verdict
+        verification = verify_cad_against_drawing(
+            part=solid,
+            cad_result=cad_result,
+            original_image_path=image_path,
+            explicit_dims=current_dims,
+            front_view_bounds=front_view_bounds,
+            out_image_path=tmp_png,
+            title=part_name,
+            section_plane=section_plane,
+            iteration=it,
+            critic_verdict=verdict,
+            missing_dimensions=missing_dims,
+        )
+
+        final_status = verification["accuracy_status"]
+        integ = verification["checks"]["CHECK_F_SOLID_INTEGRITY"]
+        dim_failed = int(verification["checks"]["CHECK_E_DIMENSIONS"]["failed_count"])
+        major_cnt = sum(1 for d in discrepancies if str(d.get("severity", "major")).lower() == "major")
+        minor_cnt = len(discrepancies) - major_cnt
+
+        iteration_history.append({
+            "iteration": it,
+            "critic_verdict": verdict,
+            "accuracy_status": final_status,
+            "solid_valid": integ["is_valid_solid"] and integ["brep_check_valid"],
+            "solid_count": integ["solid_count"],
+            "volume_mm3": integ["volume_mm3"],
+            "bbox_mm": [
+                cad_result["properties"]["bounding_box"]["size_x"],
+                cad_result["properties"]["bounding_box"]["size_y"],
+                cad_result["properties"]["bounding_box"]["size_z"],
+            ],
+            "section_area_mm2": verification["checks"]["CHECK_D_SECTION_CUT"]["section_area_mm2"],
+            "dim_failed": dim_failed,
+            "major_discrepancies": major_cnt,
+            "minor_discrepancies": minor_cnt,
+            "discrepancies": discrepancies,
+            "fix_plan": fix_plan,
+        })
+
+        # Keep BEST validated iteration (never blindly overwrite with a worse regression!)
+        rank = (
+            0 if final_status == "VERIFIED" else (1 if final_status == "INSUFFICIENT_INFO" else 2),
+            0 if integ["status"] == "PASS" else 1,
+            dim_failed,
+            major_cnt,
+            minor_cnt,
+        )
+        if best_rank is None or rank <= best_rank:
+            best_rank = rank
+            if tmp_png.exists():
+                out_png.write_bytes(tmp_png.read_bytes())
+            best_bundle = {
+                "part_name": part_name,
+                "reasoning": reasoning,
+                "assumptions": assumptions,
+                "missing_dimensions": missing_dims,
+                "discrepancies": discrepancies,
+                "cad_script": current_code,
+                "script_params": dict(current_params),
+                "feature_log": feature_log,
+                "attempts": it,
+                "accuracy_status": final_status,
+                "verification": {**verification, "verification_image_path": str(out_png)},
+                "section_plane": section_plane,
+            }
+
+        # Stop early ONLY if genuinely verified OR blocked by missing unrecoverable drawing dimensions!
+        if final_status == "VERIFIED" or verdict == "INSUFFICIENT_INFO":
+            break
+
+        if it >= max_iters:
+            break
+
+        # Apply the critic's corrected script for the next iteration (skip if empty/unchanged)
+        next_code = str(crit.get("cad_script") or "").strip()
+        next_params = crit.get("params") if isinstance(crit.get("params"), dict) else current_params
+        if not next_code:
+            break
+        try:
+            next_solid, next_log, next_merged = execute_cad_script(next_code, next_params)
+            solid, feature_log, current_code, current_params = next_solid, next_log, next_code, next_merged
+        except CadScriptError as exc:
+            logger.warning("Repair iter %d script failed execution: %s — asking Gemini to fix syntax.", it, exc)
+            # Quick runtime repair without wasting remaining visual iterations
+            try:
+                fix_prompt = _build_gemini_prompt(
+                    extracted_dims=current_dims,
+                    raw_texts=raw_texts,
+                    units=units,
+                    projection=projection,
+                    feedback_error=str(exc),
+                    previous_code=next_code,
+                )
+                repaired = _call_gemini_vision(image_path, api_key, fix_prompt)
+                r_code = str(repaired.get("cad_script") or "").strip()
+                r_params = repaired.get("params") if isinstance(repaired.get("params"), dict) else next_params
+                next_solid, next_log, next_merged = execute_cad_script(r_code, r_params)
+                solid, feature_log, current_code, current_params = next_solid, next_log, r_code, next_merged
+            except Exception as exc2:
+                logger.warning("Runtime repair also failed on iter %d: %s — stopping with best solid.", it, exc2)
+                break
+
+    try:
+        tmp_png.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+    assert best_bundle is not None
+    best_bundle["iteration_history"] = iteration_history
+    return best_bundle

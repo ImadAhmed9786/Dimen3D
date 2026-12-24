@@ -243,20 +243,58 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
     db.refresh(c)
 
 
-def _run_reconstruct(c: Conversion, spec: ParametricModelSpec, db: Session, extra_assumptions: Optional[list[str]] = None) -> None:
-    """Build genuine OpenCASCADE B-Rep solid, validate geometry, tessellate for 3D viewer, generate report."""
-    _, cad_result = generate_cad_result(spec)
+def _run_reconstruct(
+    c: Conversion,
+    spec: ParametricModelSpec,
+    db: Session,
+    extra_assumptions: Optional[list[str]] = None,
+    ai_bundle: Optional[dict] = None,
+) -> None:
+    """Build genuine OpenCASCADE B-Rep solid, run CHECK A-F verification, render 6-panel sheet & report."""
+    from app.services.cad_verifier import verify_cad_against_drawing
+
+    part, cad_result = generate_cad_result(spec)
     is_valid = bool(cad_result["properties"]["is_valid_solid"])
 
     analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
     mv_data = analysis_data.get("multiview", {})
     dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
+    preview_path = PREVIEW_DIR / c.preview_filename if c.preview_filename else None
+    verif_path = PREVIEW_DIR / f"{c.id}_verification.png"
+
+    front_v = next((v for v in mv_data.get("detected_views", []) if v.get("view_type") == "front"), None)
+    front_bounds = front_v.get("bounds") if front_v else analysis_data.get("bbox")
+
+    if ai_bundle and ai_bundle.get("verification"):
+        verif = ai_bundle["verification"]
+        iteration_history = ai_bundle.get("iteration_history", [])
+        discrepancies_extra = [
+            f"[{d.get('view', 'all').upper()} / {d.get('severity', 'major')}] {d.get('description', '')}"
+            for d in (ai_bundle.get("discrepancies") or [])
+        ]
+    else:
+        verif = verify_cad_against_drawing(
+            part=part,
+            cad_result=cad_result,
+            original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
+            explicit_dims=dims_data,
+            front_view_bounds=front_bounds,
+            out_image_path=verif_path,
+            title=spec.part_name,
+            section_plane="YZ",
+            iteration=1,
+            critic_verdict=None,
+            missing_dimensions=mv_data.get("missing_info", []),
+        )
+        iteration_history = []
+        discrepancies_extra = []
+
     report = generate_validation_report(
         filename=c.original_filename,
         analysis={
             "confidence_score": c.confidence_score or 0.75,
             "view_count": mv_data.get("view_count", 1),
-            "missing_info": mv_data.get("missing_info", []),
+            "missing_info": list(verif.get("missing_dimensions") or mv_data.get("missing_info", [])),
             "warnings": mv_data.get("warnings", []),
             "inconsistencies": mv_data.get("inconsistencies", []),
         },
@@ -266,6 +304,23 @@ def _run_reconstruct(c: Conversion, spec: ParametricModelSpec, db: Session, extr
     )
     if extra_assumptions:
         report["assumptions"] = list(report.get("assumptions") or []) + list(extra_assumptions)
+    if discrepancies_extra:
+        report["discrepancies"] = list(report.get("discrepancies") or []) + discrepancies_extra
+
+    # Attach honest CHECK A–F metrics, separate contour metric, iteration history & 6-panel proof image URL
+    report["accuracy_status"] = verif["accuracy_status"]
+    report["verification_image_url"] = f"/api/conversions/{c.id}/verification-image"
+    report["checks"] = verif["checks"]
+    report["iteration_history"] = iteration_history
+    report["solid_properties"] = {
+        **report.get("solid_properties", {}),
+        "solid_count": verif["checks"]["CHECK_F_SOLID_INTEGRITY"]["solid_count"],
+        "shell_count": verif["checks"]["CHECK_F_SOLID_INTEGRITY"]["shell_count"],
+        "brep_check_valid": verif["checks"]["CHECK_F_SOLID_INTEGRITY"]["brep_check_valid"],
+        "detected_cyl_diameters_mm": verif["checks"]["CHECK_F_SOLID_INTEGRITY"]["detected_cyl_diameters_mm"],
+    }
+    if verif["checks"]["CHECK_E_DIMENSIONS"]["checks"]:
+        report["dimensional_checks"] = verif["checks"]["CHECK_E_DIMENSIONS"]["checks"]
 
     c.parameters_json = json.dumps(spec.model_dump())
     c.cad_result_json = json.dumps(cad_result)
@@ -278,8 +333,8 @@ def _run_reconstruct(c: Conversion, spec: ParametricModelSpec, db: Session, extr
     db.refresh(c)
 
 
-def _run_ai_auto_build(c: Conversion, db: Session) -> None:
-    """Automated SolidWorks mode: Gemini Vision writes & self-repairs real parametric build123d code."""
+def _run_ai_auto_build(c: Conversion, db: Session, max_iterations: int = 10) -> None:
+    """Automated SolidWorks mode: Gemini Vision generates, verifies (6-panel + CHECK A-F) & self-repairs up to 10x."""
     api_key = _get_gemini_key(db)
     if not api_key:
         raise HTTPException(
@@ -296,8 +351,12 @@ def _run_ai_auto_build(c: Conversion, db: Session) -> None:
         raise HTTPException(status_code=404, detail="Drawing preview image not found.")
 
     analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    mv_data = analysis_data.get("multiview", {})
     dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
     raw_texts = analysis_data.get("raw_texts", [])
+    front_v = next((v for v in mv_data.get("detected_views", []) if v.get("view_type") == "front"), None)
+    front_bounds = front_v.get("bounds") if front_v else analysis_data.get("bbox")
+    verif_path = PREVIEW_DIR / f"{c.id}_verification.png"
 
     ai_out = generate_and_verify_cad_script(
         image_path=preview_path,
@@ -306,15 +365,17 @@ def _run_ai_auto_build(c: Conversion, db: Session) -> None:
         raw_texts=raw_texts,
         units=c.units,
         projection=c.projection,
-        max_attempts=3,
+        max_attempts=max_iterations,
+        verification_image_path=verif_path,
+        front_view_bounds=front_bounds,
     )
     sp = ai_out.get("script_params") or {}
     base_spec = ParametricModelSpec(
         part_type="custom_script",
         part_name=ai_out["part_name"],
         classification_note=(
-            f"AI Auto-Built parametric build123d solid (attempt {ai_out['attempts']}/3). "
-            f"{ai_out.get('reasoning', '')}"
+            f"AI Auto-Built parametric build123d solid (best of {len(ai_out.get('iteration_history', []))} visual checks, "
+            f"status={ai_out.get('accuracy_status', 'NEEDS_CORRECTION')}). {ai_out.get('reasoning', '')}"
         ).strip(),
         cad_script=ai_out["cad_script"],
         script_params=sp,
@@ -328,7 +389,7 @@ def _run_ai_auto_build(c: Conversion, db: Session) -> None:
     )
     extra_notes = [f"AI Assumption: {a}" for a in (ai_out.get("assumptions") or [])]
     extra_notes += [f"Unresolved on drawing: {m}" for m in (ai_out.get("missing_dimensions") or [])]
-    _run_reconstruct(c, base_spec, db, extra_assumptions=extra_notes)
+    _run_reconstruct(c, base_spec, db, extra_assumptions=extra_notes, ai_bundle=ai_out)
 
 
 def _get_or_404(conversion_id: str, db: Session) -> Conversion:
@@ -502,6 +563,16 @@ def get_preview_image(conversion_id: str, db: Session = Depends(get_db)):
     return FileResponse(str(preview_path), media_type="image/png")
 
 
+@router.get("/{conversion_id}/verification-image")
+def get_verification_image(conversion_id: str, db: Session = Depends(get_db)):
+    """Serve the 6-panel Original vs Front/Top/Side/Section/Iso CAD verification sheet."""
+    c = _get_or_404(conversion_id, db)
+    verif_path = PREVIEW_DIR / f"{c.id}_verification.png"
+    if not verif_path.exists():
+        raise HTTPException(status_code=404, detail="Verification sheet has not been generated yet.")
+    return FileResponse(str(verif_path), media_type="image/png")
+
+
 @router.get("/{conversion_id}/pdf-pages")
 def list_pdf_pages(
     conversion_id: str,
@@ -605,7 +676,7 @@ def _process_single_pdf_page(
 
         if auto_build:
             if use_ai_coder:
-                _run_ai_auto_build(part_conv, db)
+                _run_ai_auto_build(part_conv, db, max_iterations=4)
             elif part_conv.parameters_json:
                 spec = ParametricModelSpec(**json.loads(part_conv.parameters_json))
                 _run_reconstruct(part_conv, spec, db)
@@ -953,6 +1024,12 @@ def delete_conversion(conversion_id: str, db: Session = Depends(get_db)):
     for thumb in PREVIEW_DIR.glob(f"{c.id}_p*_thumb.png"):
         try:
             thumb.unlink()
+        except Exception:
+            pass
+    verif_file = PREVIEW_DIR / f"{c.id}_verification.png"
+    if verif_file.is_file():
+        try:
+            verif_file.unlink()
         except Exception:
             pass
     db.delete(c)

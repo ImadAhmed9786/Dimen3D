@@ -240,7 +240,30 @@ export interface ValidationReport {
     delta_mm: number;
     status: string;
   }>;
-  solid_properties: SolidProperties;
+  accuracy_status?: 'VERIFIED' | 'NEEDS_CORRECTION' | 'INSUFFICIENT_INFO';
+  verification_image_url?: string;
+  checks?: Record<string, Record<string, unknown>>;
+  iteration_history?: Array<{
+    iteration: number;
+    critic_verdict: string;
+    accuracy_status: string;
+    solid_valid: boolean;
+    solid_count: number;
+    volume_mm3: number;
+    bbox_mm: number[];
+    section_area_mm2: number;
+    dim_failed: number;
+    major_discrepancies: number;
+    minor_discrepancies: number;
+    discrepancies: Array<{ view?: string; category?: string; severity?: string; description?: string }>;
+    fix_plan?: string;
+  }>;
+  solid_properties: SolidProperties & {
+    solid_count?: number;
+    shell_count?: number;
+    brep_check_valid?: boolean;
+    detected_cyl_diameters_mm?: number[];
+  };
 }
 
 export interface ConversionSummary {

@@ -25,6 +25,7 @@ def call_gemini_generate(
     temperature: float = 0.15,
     timeout_sec: float = 75.0,
     models: Optional[List[str]] = None,
+    json_mode: bool = False,
 ) -> Tuple[str, str]:
     """Call Gemini generateContent using x-goog-api-key header with automatic model fallback.
 
@@ -32,21 +33,40 @@ def call_gemini_generate(
     """
     chain = models or GEMINI_MODEL_CHAIN
     headers = {"x-goog-api-key": api_key.strip(), "Content-Type": "application/json"}
+    gen_cfg: Dict[str, Any] = {"temperature": temperature}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
     payload = {
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": temperature},
+        "generationConfig": gen_cfg,
     }
+
+    import time
 
     errors: List[str] = []
     for model in chain:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
-        try:
-            with httpx.Client(timeout=timeout_sec) as client:
-                resp = client.post(url, headers=headers, json=payload)
-        except Exception as exc:
-            msg = f"{model}: {type(exc).__name__}"
-            logger.warning("Gemini request failed (%s): %s", model, exc)
-            errors.append(msg)
+        resp = None
+        for attempt in range(2):
+            try:
+                with httpx.Client(
+                    timeout=httpx.Timeout(connect=20.0, read=timeout_sec, write=30.0, pool=15.0),
+                    limits=httpx.Limits(max_keepalive_connections=0),
+                ) as client:
+                    resp = client.post(url, headers=headers, json=payload)
+                break
+            except Exception as exc:
+                if attempt == 0 and any(t in type(exc).__name__ for t in ("ConnectError", "RemoteProtocolError", "ProtocolError")):
+                    logger.warning("Transient TLS/network drop (%s attempt 1), retrying: %s", model, exc)
+                    time.sleep(1.0)
+                    continue
+                msg = f"{model}: {type(exc).__name__}"
+                logger.warning("Gemini request failed (%s): %s", model, exc)
+                errors.append(msg)
+                resp = None
+                break
+
+        if resp is None:
             continue
 
         if resp.status_code == 200:

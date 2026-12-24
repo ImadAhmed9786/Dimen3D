@@ -120,10 +120,29 @@ export const CadWorkspace: React.FC = () => {
             ))}
           </select>
           {conv && <StatusBadge status={conv.status} />}
-          {conv?.is_solid_valid && (
-            <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-emerald-400 font-medium">
-              <CheckCircle2 className="w-3.5 h-3.5" /> Valid Solid
+          {conv?.report?.accuracy_status ? (
+            <span
+              className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-semibold border ${
+                conv.report.accuracy_status === 'VERIFIED'
+                  ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                  : conv.report.accuracy_status === 'INSUFFICIENT_INFO'
+                  ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                  : 'border-red-500/40 bg-red-500/15 text-red-300'
+              }`}
+            >
+              {conv.report.accuracy_status === 'VERIFIED' ? (
+                <CheckCircle2 className="w-3.5 h-3.5" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5" />
+              )}
+              {conv.report.accuracy_status.replace(/_/g, ' ')}
             </span>
+          ) : (
+            conv?.is_solid_valid && (
+              <span className="hidden md:inline-flex items-center gap-1 text-[11px] text-amber-300 font-medium">
+                <AlertTriangle className="w-3.5 h-3.5" /> Unverified Solid
+              </span>
+            )
           )}
         </div>
 
@@ -227,30 +246,89 @@ export const CadWorkspace: React.FC = () => {
             ) : tab === 'report' ? (
               conv.report ? (
                 <div className="space-y-3 text-xs">
-                  <div className="p-3 rounded bg-obsidian border border-border">
+                  <div className="p-3 rounded bg-obsidian border border-border space-y-1">
                     <div className="flex justify-between">
-                      <span className="text-slate-400">Solid Validity</span>
-                      <span className={conv.report.is_valid_solid ? 'text-emerald-400 font-semibold' : 'text-red-400 font-semibold'}>
-                        {conv.report.is_valid_solid ? 'PASS (B-Rep)' : 'FAIL'}
+                      <span className="text-slate-400">Accuracy Status</span>
+                      <span
+                        className={
+                          conv.report.accuracy_status === 'VERIFIED'
+                            ? 'text-emerald-400 font-semibold'
+                            : conv.report.accuracy_status === 'INSUFFICIENT_INFO'
+                            ? 'text-amber-300 font-semibold'
+                            : 'text-red-400 font-semibold'
+                        }
+                      >
+                        {(conv.report.accuracy_status || 'NEEDS_CORRECTION').replace(/_/g, ' ')}
                       </span>
                     </div>
-                    <div className="flex justify-between mt-1">
-                      <span className="text-slate-400">Confidence</span>
-                      <span className="font-mono text-white">{Math.round(conv.report.confidence_score * 100)}%</span>
+                    <div className="flex justify-between">
+                      <span className="text-slate-400">B-Rep Topology / Solids</span>
+                      <span className="font-mono text-white">
+                        {conv.report.is_valid_solid ? 'Valid' : 'Invalid'} · {conv.report.solid_properties.solid_count ?? 1} solid
+                      </span>
                     </div>
-                    <div className="flex justify-between mt-1">
+                    <div className="flex justify-between">
                       <span className="text-slate-400">Volume</span>
                       <span className="font-mono text-white">
                         {conv.report.solid_properties.volume_mm3.toLocaleString()} mm³
                       </span>
                     </div>
-                    <div className="flex justify-between mt-1">
+                    <div className="flex justify-between">
                       <span className="text-slate-400">Surface Area</span>
                       <span className="font-mono text-white">
                         {conv.report.solid_properties.surface_area_mm2.toLocaleString()} mm²
                       </span>
                     </div>
                   </div>
+
+                  {conv.report.verification_image_url && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400">
+                        6-Panel Projection &amp; Section Check
+                      </div>
+                      <a href={conv.report.verification_image_url} target="_blank" rel="noreferrer">
+                        <img
+                          src={conv.report.verification_image_url}
+                          alt="Orthographic & Section verification sheet"
+                          className="w-full rounded border border-border hover:border-electric transition-colors"
+                        />
+                      </a>
+                    </div>
+                  )}
+
+                  {conv.report.discrepancies && conv.report.discrepancies.length > 0 && (
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-red-400 mb-1">
+                        Detected Discrepancies
+                      </div>
+                      {conv.report.discrepancies.map((d, i) => (
+                        <div key={i} className="text-[11px] text-red-200 mb-1">• {d}</div>
+                      ))}
+                    </div>
+                  )}
+
+                  {conv.report.iteration_history && conv.report.iteration_history.length > 0 && (
+                    <div>
+                      <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1">
+                        Repair Iteration History ({conv.report.iteration_history.length})
+                      </div>
+                      <div className="space-y-1">
+                        {conv.report.iteration_history.map((it) => (
+                          <div key={it.iteration} className="p-2 rounded bg-obsidian border border-border text-[10px] font-mono">
+                            <div className="flex justify-between">
+                              <span className="text-white">Iter {it.iteration} ({it.solid_count} solid)</span>
+                              <span className={it.accuracy_status === 'VERIFIED' ? 'text-emerald-400' : 'text-amber-300'}>
+                                {it.accuracy_status}
+                              </span>
+                            </div>
+                            <div className="text-slate-400">
+                              maj={it.major_discrepancies} min={it.minor_discrepancies} dimFail={it.dim_failed} sec={it.section_area_mm2} mm²
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   <div>
                     <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-1.5">
