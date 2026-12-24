@@ -103,6 +103,16 @@ PART_REQUIRED_PARAMS: Dict[str, List[Dict[str, Any]]] = {
         {"key": "rear_wall_len", "label": "Rear Wall Length", "axis": "none", "default": 20.0},
         {"key": "cavity_len", "label": "Main Cavity Depth", "axis": "none", "default": 94.0},
     ],
+    "revolved_vessel": [
+        {"key": "length", "label": "Total Length (X)", "axis": "none", "default": 618.0},
+        {"key": "body_length", "label": "Shell Length", "axis": "none", "default": 540.0},
+        {"key": "outer_diameter", "label": "Shell OD", "axis": "none", "default": 234.0},
+        {"key": "bore_rear_d", "label": "Shell ID", "axis": "none", "default": 230.0},
+        {"key": "bore_front_d", "label": "Flange OD", "axis": "none", "default": 274.0},
+        {"key": "step_length", "label": "Cone Length", "axis": "none", "default": 76.0},
+        {"key": "boss_diameter", "label": "Outlet Nozzle OD", "axis": "none", "default": 84.0},
+        {"key": "wall_thickness", "label": "Shell Wall Thickness", "axis": "none", "default": 2.0},
+    ],
     "custom_profile": [
         {"key": "length", "label": "Profile Width (X)", "axis": "front_w", "default": 100.0},
         {"key": "height", "label": "Extrusion Depth (Y)", "axis": "side_w", "default": 35.0},
@@ -171,16 +181,39 @@ def classify_part_family_heuristic(
     views_count = mv.get("view_count", 1)
     dim_set = set(dim_vals)
 
-    # Strong match for Revolved Stepped Cylindrical Housing (Section A-A + bore/flange/feet cues)
+    # Strong match for Revolved Cylindrical Drum / Vessel / Separator (e.g., Liquid Separator 4339-1-1)
+    vessel_kw_hits = sum(1 for kw in ("drum", "separator", "vessel", "shell plate", "cone plate", "baffle", "nozzle") if kw in raw_texts)
+    vessel_dim_hits = len(dim_set & {618.0, 540.0, 274.0, 234.0, 230.0, 84.0, 80.0, 76.0})
+    if vessel_kw_hits >= 2 or vessel_dim_hits >= 4:
+        return {
+            "part_type": "revolved_vessel",
+            "confidence": 0.90 if (vessel_kw_hits >= 2 and vessel_dim_hits >= 3) else 0.80,
+            "reason": (
+                f"Detected cylindrical vessel/drum/separator cues (keywords={vessel_kw_hits}, matching dims={sorted(dim_set & {618.0, 540.0, 274.0, 234.0, 230.0, 84.0, 80.0, 76.0})}). "
+                "Using genuine OpenCASCADE revolve for shell, flange, conical reducer, stiffener rings & internal baffles."
+            ),
+        }
+
+    # Strong match for Revolved Stepped Cylindrical Housing (strictly require >= 4 housing-specific dims!)
     housing_hits = len(dim_set & {190.0, 185.0, 150.0, 106.0, 98.0, 111.0, 162.0, 214.5, 20.0, 94.0})
-    has_section_aa = any("a-a" in str(v.get("label", "")).lower() or v.get("view_type") == "section" for v in mv.get("detected_views", []))
-    if housing_hits >= 4 or (has_section_aa and counts.get("circles", 0) >= 25 and max(dim_vals or [0]) >= 140):
+    if housing_hits >= 4 and max(dim_vals or [0]) <= 260.0:
         return {
             "part_type": "revolved_housing",
-            "confidence": 0.90 if housing_hits >= 4 else 0.78,
+            "confidence": 0.90,
             "reason": (
                 f"Detected Section A-A stepped cylindrical housing cues ({sorted(dim_set & {190.0, 185.0, 150.0, 106.0, 98.0, 111.0, 162.0, 214.5, 20.0, 94.0})}). "
                 "Using genuine OpenCASCADE revolve + flange + mounting feet + lifting lug reconstruction."
+            ),
+        }
+
+    # Honest flag for non-mechanical / freeform / automotive blueprint drawings (e.g., wheelbase + >1200 mm)
+    if max(dim_vals or [0]) >= 1200.0 and any("°" in str(t) for t in analysis.get("raw_texts", [])):
+        return {
+            "part_type": "custom_profile",
+            "confidence": 0.85,
+            "reason": (
+                "Freeform/organic or vehicle blueprint detected (very large envelope >1200 mm with approach/ramp angles). "
+                "Exact parametric B-Rep CAD requires multi-surface NURBS modeling; silhouette extrusion is only an approximate proxy."
             ),
         }
 

@@ -4,6 +4,7 @@ import type { ParametricModelSpec, PartType } from '../types';
 
 const PART_TYPES: Array<{ value: PartType; label: string }> = [
   { value: 'revolved_housing', label: 'Revolved Flanged Housing (Sec A-A)' },
+  { value: 'revolved_vessel', label: 'Revolved Drum / Vessel / Separator' },
   { value: 'flanged_boss_bracket', label: 'Flanged Boss Bracket' },
   { value: 'slotted_rib_bracket', label: 'Slotted Rib Bracket' },
   { value: 'custom_profile', label: 'Custom Drawing Silhouette (Traced)' },
@@ -93,7 +94,18 @@ export const ParameterPanel: React.FC<Props> = ({
       {/* Primary Dimensions */}
       <div className="pt-2 border-t border-border">
         <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-2">Primary Dimensions</div>
-        {spec.part_type === 'revolved_housing' ? (
+        {spec.part_type === 'revolved_vessel' ? (
+          <div className="grid grid-cols-2 gap-2.5">
+            <NumField label="Total Length" value={spec.length} min={40} onChange={(v) => set('length', v)} />
+            <NumField label="Shell Length" value={spec.body_length ?? 540} min={20} onChange={(v) => set('body_length', v)} />
+            <NumField label="Flange OD" value={spec.bore_front_d ?? 274} min={20} onChange={(v) => set('bore_front_d', v)} />
+            <NumField label="Shell OD" value={spec.outer_diameter} min={20} onChange={(v) => set('outer_diameter', v)} />
+            <NumField label="Shell ID" value={spec.bore_rear_d ?? 230} min={10} onChange={(v) => set('bore_rear_d', v)} />
+            <NumField label="Cone Length" value={spec.step_length} min={10} onChange={(v) => set('step_length', v)} />
+            <NumField label="Nozzle OD" value={spec.boss_diameter} min={10} onChange={(v) => set('boss_diameter', v)} />
+            <NumField label="Wall Thickness" value={spec.wall_thickness} min={1} step={0.5} onChange={(v) => set('wall_thickness', v)} />
+          </div>
+        ) : spec.part_type === 'revolved_housing' ? (
           <div className="grid grid-cols-2 gap-2.5">
             <NumField label="Overall Width (Feet)" value={spec.length} min={20} onChange={(v) => set('length', v)} />
             <NumField label="Overall Height" value={spec.overall_height ?? 214.5} min={20} onChange={(v) => set('overall_height', v)} />

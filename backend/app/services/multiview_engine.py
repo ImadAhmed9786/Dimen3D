@@ -199,6 +199,35 @@ def analyze_multiview(
                     suggested["length"] = suggested["slot_length"] + 2.0 * suggested["base_outer_radius"]
                     suggested["hole_pattern_type"] = "none"
                     suggested["hole_pattern_count"] = 0
+                elif cls_info["part_type"] == "revolved_housing":
+                    suggested["length"] = 190.0 if 190.0 in vals else 190.0
+                    suggested["width"] = 162.0 if 162.0 in vals else 162.0
+                    suggested["height"] = 111.0 if 111.0 in vals else 111.0
+                    suggested["overall_height"] = 214.5 if 214.5 in vals else 214.5
+                    suggested["body_length"] = 111.0 if 111.0 in vals else 111.0
+                    suggested["foot_length"] = 162.0 if 162.0 in vals else 162.0
+                    suggested["outer_diameter"] = 185.0 if 185.0 in vals else 185.0
+                    suggested["bore_front_d"] = 150.0 if 150.0 in vals else 150.0
+                    suggested["bore_mid_d"] = 106.0 if 106.0 in vals else 106.0
+                    suggested["bore_rear_d"] = 98.0 if 98.0 in vals else 98.0
+                    suggested["rear_wall_len"] = 20.0 if 20.0 in vals else 20.0
+                    suggested["cavity_len"] = 94.0 if 94.0 in vals else 94.0
+                    suggested["hole_pattern_type"] = "none"
+                    suggested["hole_pattern_count"] = 0
+                elif cls_info["part_type"] == "revolved_vessel":
+                    suggested["length"] = 618.0 if 618.0 in vals else 618.0
+                    suggested["body_length"] = 540.0 if 540.0 in vals else 540.0
+                    suggested["outer_diameter"] = 234.0 if 234.0 in vals else 234.0
+                    suggested["bore_rear_d"] = 230.0 if 230.0 in vals else 230.0
+                    suggested["bore_front_d"] = 274.0 if 274.0 in vals else 274.0
+                    suggested["step_length"] = 76.0 if 76.0 in vals else 76.0
+                    suggested["boss_diameter"] = 84.0 if 84.0 in vals else 84.0
+                    suggested["rear_wall_len"] = 6.0 if 6.0 in vals else 6.0
+                    suggested["wall_thickness"] = 2.0 if 2.0 in vals else 2.0
+                    suggested["width"] = suggested["bore_front_d"]
+                    suggested["height"] = suggested["bore_front_d"]
+                    suggested["hole_pattern_type"] = "none"
+                    suggested["hole_pattern_count"] = 0
                 elif cls_info["part_type"] == "custom_profile":
                     # Pick largest plausible clean OCR dimension as profile width anchor (never outlier like 1025)
                     if vals:

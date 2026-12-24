@@ -501,8 +501,19 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         })
 
     elif spec.part_type == "revolved_housing":
+        # Mathematical constraint guard: bore must NEVER exceed flange outer diameter!
+        if spec.bore_rear_d >= spec.outer_diameter - 10 or spec.bore_mid_d >= spec.outer_diameter - 6:
+            raise ValueError(
+                f"Invalid housing geometry: bore diameter (Ø{spec.bore_rear_d:g} / Ø{spec.bore_mid_d:g}) "
+                f"must be smaller than outer flange diameter (Ø{spec.outer_diameter:g} mm). "
+                "Update OD or switch part type."
+            )
         from app.services.revolved_housing_engine import build_revolved_housing
         part, _conf_map = build_revolved_housing(spec, feature_log)
+
+    elif spec.part_type == "revolved_vessel":
+        from app.services.revolved_vessel_engine import build_revolved_vessel
+        part, _conf_map = build_revolved_vessel(spec, feature_log)
 
     elif spec.part_type == "custom_profile":
         # Genuine OpenCASCADE B-Rep extrusion of the actual extracted 2D drawing silhouette & inner holes!
@@ -590,19 +601,19 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         part = bd.Box(L, W, H)
 
     # Apply fillet and chamfer only for generic templates (specialized/custom brackets apply geometry natively)
-    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "custom_profile"):
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile"):
         if spec.fillet_radius > 0:
             part = _safe_fillet(part, float(spec.fillet_radius), feature_log)
 
         if spec.chamfer_size > 0:
             part = _safe_chamfer(part, float(spec.chamfer_size), feature_log)
 
-    # Apply pattern holes
+    # Apply pattern holes ONLY for generic templates (specialized CAD engines build their own exact holes!)
     bb = part.bounding_box()
     z_min, z_max = bb.min.Z, bb.max.Z
     part_total_h = max(0.5, z_max - z_min)
 
-    if spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile") and spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
         hd = float(spec.hole_pattern_diameter)
         cut_h = part_total_h + 4.0
         hole_pts: List[Tuple[float, float]] = []

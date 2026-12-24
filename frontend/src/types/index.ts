@@ -19,6 +19,7 @@ export type PartType =
   | 'slotted_rib_bracket'
   | 'flanged_boss_bracket'
   | 'revolved_housing'
+  | 'revolved_vessel'
   | 'custom_profile';
 
 export interface MissingDimEntry {

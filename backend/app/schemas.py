@@ -79,7 +79,7 @@ class ParametricModelSpec(BaseModel):
     part_type: Literal[
         "plate_with_holes", "block", "cylinder_flange", "l_bracket",
         "revolved_shaft", "enclosure_shell", "stepped_block", "slotted_rib_bracket",
-        "flanged_boss_bracket", "revolved_housing", "custom_profile",
+        "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile",
     ] = "plate_with_holes"
     part_name: str = "Reconstructed Part"
     classification_note: Optional[str] = None

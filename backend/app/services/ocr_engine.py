@@ -244,20 +244,44 @@ def extract_dimensions_from_texts(
 
         # Detect parenthesized reference dimensions e.g. "(111)", "(Ø150)", "(214,5)"
         is_reference = bool(re.match(r"^\(.*\)$", raw))
-        # Strip outer parens and convert European comma decimals (e.g. 214,5 -> 214.5)
+        # Strip outer parens
         unwrapped = re.sub(r"^\((.*)\)$", r"\1", raw).strip()
+        # Handle European thousands separator even when attached to "mm" (e.g. "1.298mm" -> "1298mm", "4.499 mm" -> "4499 mm")
+        unwrapped = re.sub(r"(?<!\d)(\d)\.(\d{3})(?!\d)", r"\1\2", unwrapped)
+        # Convert European comma decimals (e.g. "214,5" -> "214.5")
         unwrapped = re.sub(r"(\d),(\d)", r"\1.\2", unwrapped)
 
         # Normalize OCR misreads: Φ -> Ø, "018" -> "Ø18", "2-010" -> "2-Ø10", "2-020" -> "2-Ø20"
         cleaned_raw = unwrapped.replace("Φ", "Ø").replace("φ", "Ø").replace("⌀", "Ø")
-        # Fix common toleranced dimension OCR glue: "940" -> "94" when followed/preceded by tolerance cue
-        if re.match(r"^(\d{2,3})0$", cleaned_raw) and source == "explicit_ocr" and float(cleaned_raw) > 500:
-            cleaned_raw = cleaned_raw[:-1]
+        # ONLY fix literally glued "940" when it's a known tolerance-glue artifact — NEVER truncate 540, 600, 750, 1000!
+        if cleaned_raw == "940" and source == "explicit_ocr":
+            cleaned_raw = "94"
         cleaned_raw = re.sub(r"^(\d+\s*[-x×X]\s*)0(\d{2})$", r"\1Ø\2", cleaned_raw)
         if re.match(r"^0(\d{2})$", cleaned_raw) and source == "explicit_ocr":
             cleaned_raw = f"Ø{cleaned_raw[1:]}"
         # Skip pure GD&T / surface-roughness / DIN standard codes
         if re.search(r"^(din|iso|\d+\.\d+\s*[a-z]?$|0\.0\d|2768|1\.6|3\.2|12\.5)$", cleaned_raw, re.IGNORECASE):
+            continue
+        # Skip hyphenated angle/dimension ranges like "9.6-10.1°" -> take midpoint cleanly instead of mangling to "1.0°"
+        range_match = re.match(r"^(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)\s*(mm|in|°)?$", cleaned_raw, re.IGNORECASE)
+        if range_match:
+            v1, v2 = float(range_match.group(1)), float(range_match.group(2))
+            u_raw = range_match.group(3)
+            mid_v = round((v1 + v2) / 2.0, 2)
+            unit_r = "deg" if u_raw == "°" else _normalize_unit(u_raw, default_unit)
+            dims.append({
+                "id": uuid.uuid4().hex[:8],
+                "label": f"Range {v1:g}–{v2:g} {unit_r}",
+                "kind": "angle" if unit_r == "deg" else "unknown",
+                "value": mid_v,
+                "unit": unit_r,
+                "raw_text": raw,
+                "source": source,
+                "confidence": round(min(conf_base, 0.90), 2),
+                "tolerance": f"{v1:g}–{v2:g}",
+                "verified": False,
+                "notes": "Range dimension (using midpoint until specified).",
+            })
             continue
 
         # Diameter
