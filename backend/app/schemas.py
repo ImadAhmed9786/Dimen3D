@@ -80,11 +80,14 @@ class ParametricModelSpec(BaseModel):
         "plate_with_holes", "block", "cylinder_flange", "l_bracket",
         "revolved_shaft", "enclosure_shell", "stepped_block", "slotted_rib_bracket",
         "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile",
+        "custom_script",
     ] = "plate_with_holes"
     part_name: str = "Reconstructed Part"
     classification_note: Optional[str] = None
     profile_polygon: List[List[float]] = Field(default_factory=list)
     profile_holes: List[List[List[float]]] = Field(default_factory=list)
+    cad_script: Optional[str] = None
+    script_params: Dict[str, float] = Field(default_factory=dict)
     units: Literal["mm", "in"] = "mm"
     projection: Literal["first_angle", "third_angle"] = "third_angle"
 
@@ -212,3 +215,15 @@ class EstimateMissingRequest(BaseModel):
     anchor_axis: Literal["front_w", "front_h", "top_w", "top_h", "side_w", "side_h"] = "front_w"
     apply_aspect_ratio: bool = False
     use_ai_vision: bool = False
+
+
+class RotateRequest(BaseModel):
+    degrees: Literal[90, 180, 270] = 90
+
+
+class PdfBreakdownRequest(BaseModel):
+    page_indices: List[int] = Field(..., min_length=1, max_length=60)
+    project_name: Optional[str] = None
+    auto_analyze: bool = True
+    auto_build: bool = True
+    use_ai_coder: bool = False

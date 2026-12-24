@@ -6,6 +6,8 @@ import type {
   ExportRecord,
   ExtractedDimension,
   ParametricModelSpec,
+  PdfBreakdownResponse,
+  PdfPagesResponse,
   Project,
   Projection,
   SystemCapabilities,
@@ -64,8 +66,33 @@ export const api = {
       projectId ? `/api/conversions/sample?project_id=${projectId}` : '/api/conversions/sample',
       { method: 'POST' },
     ),
-  analyzeConversion: (id: string) =>
-    request<ConversionDetail>(`/api/conversions/${id}/analyze`, { method: 'POST' }),
+  analyzeConversion: (id: string, pageIndex = 0) =>
+    request<ConversionDetail>(`/api/conversions/${id}/analyze?page_index=${pageIndex}`, { method: 'POST' }),
+  rotateConversion: (id: string, degrees: 90 | 180 | 270 = 90) =>
+    request<ConversionDetail>(`/api/conversions/${id}/rotate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ degrees }),
+    }),
+  listPdfPages: (id: string, scanTitles = false) =>
+    request<PdfPagesResponse>(`/api/conversions/${id}/pdf-pages?scan_titles=${scanTitles ? 'true' : 'false'}`),
+  breakdownPdf: (
+    id: string,
+    payload: {
+      page_indices: number[];
+      project_name?: string;
+      auto_analyze?: boolean;
+      auto_build?: boolean;
+      use_ai_coder?: boolean;
+    },
+  ) =>
+    request<PdfBreakdownResponse>(`/api/conversions/${id}/pdf-breakdown`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  aiAutoBuild: (id: string) =>
+    request<ConversionDetail>(`/api/conversions/${id}/ai-build`, { method: 'POST' }),
   verifyDimensions: (
     id: string,
     payload: { dimensions: ExtractedDimension[]; units?: Units; projection?: Projection; parameters?: ParametricModelSpec },

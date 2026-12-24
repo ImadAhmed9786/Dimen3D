@@ -20,17 +20,27 @@ from app.schemas import (
     EstimateMissingRequest,
     ExportRecordResponse,
     ParametricModelSpec,
+    PdfBreakdownRequest,
     ReconstructRequest,
+    RotateRequest,
     VerifyDimensionsRequest,
 )
 from app.models import AppSetting
+from app.services.ai_cad_coder import CadScriptError, generate_and_verify_cad_script
 from app.services.ai_interpreter import (
     evaluate_missing_and_estimate,
     interpret_drawing_with_gemini,
 )
 from app.services.profile_extractor import extract_front_view_profile
 from app.services.cad_engine import generate_cad_result
-from app.services.file_processor import FileProcessingError, prepare_drawing, validate_extension
+from app.services.file_processor import (
+    FileProcessingError,
+    extract_pdf_page_to_file,
+    inspect_pdf_pages,
+    prepare_drawing,
+    rotate_preview_image,
+    validate_extension,
+)
 from app.services.multiview_engine import analyze_multiview
 from app.services.ocr_engine import extract_dimensions_from_texts, run_ocr_on_image
 from app.services.sample_generator import create_mounting_plate_dxf
@@ -98,6 +108,226 @@ def _to_detail(c: Conversion) -> ConversionDetail:
         report=json.loads(c.report_json) if c.report_json else None,
         exports=exports,
     )
+
+
+def _get_gemini_key(db: Session) -> Optional[str]:
+    import os
+    key_row = db.query(AppSetting).filter(AppSetting.key == "gemini_api_key").first()
+    return (key_row.value.strip() if key_row and key_row.value else None) or os.environ.get("GEMINI_API_KEY")
+
+
+def _run_analysis(c: Conversion, db: Session, page_index: int = 0) -> None:
+    """Internal helper to run vector/CV parsing, OCR, multiview, and silhouette extraction."""
+    stored_path = UPLOAD_DIR / c.stored_filename
+    if not stored_path.exists():
+        raise HTTPException(status_code=404, detail="Original drawing file not found.")
+
+    existing_analysis = json.loads(c.analysis_json) if c.analysis_json else {}
+    rotate_deg = int(existing_analysis.get("rotate_deg", 0) or 0)
+    saved_pdf_info = existing_analysis.get("pdf_info")
+
+    prep = prepare_drawing(stored_path, c.file_extension, c.id, page_index=page_index, rotate_deg=rotate_deg)
+    source_type = prep.get("source_type", "raster")
+    preview_path = PREVIEW_DIR / prep["preview_filename"]
+
+    if source_type in ("vector_dxf", "vector_svg"):
+        geometry = prep
+        texts = prep.get("texts", [])
+        dims = extract_dimensions_from_texts(texts, default_unit=c.units, source="explicit_vector")
+        for d in prep.get("dxf_dimensions", []):
+            if d.get("measurement") is not None:
+                dims.append({
+                    "id": uuid.uuid4().hex[:8],
+                    "label": d.get("text") or "DXF Dimension",
+                    "kind": "unknown",
+                    "value": float(d["measurement"]),
+                    "unit": prep.get("detected_unit", c.units),
+                    "raw_text": d.get("text") or str(d["measurement"]),
+                    "source": "explicit_vector",
+                    "confidence": 0.98,
+                    "tolerance": None,
+                    "verified": False,
+                    "notes": "Extracted from native DXF DIMENSION entity.",
+                })
+    else:
+        geometry = analyze_raster_drawing(preview_path)
+        geometry["source_type"] = source_type
+        texts = list(prep.get("texts", []))
+        ocr_texts = run_ocr_on_image(preview_path)
+        all_texts = texts + ocr_texts
+        geometry["texts"] = all_texts
+        src = "explicit_vector" if texts else "explicit_ocr"
+        dims = extract_dimensions_from_texts(all_texts, default_unit=c.units, source=src)
+
+    mv = analyze_multiview(
+        geometry=geometry,
+        extracted_dims=dims,
+        projection=c.projection,
+        default_unit=c.units,
+    )
+
+    analysis_payload: dict = {
+        "source_type": source_type,
+        "rotate_deg": rotate_deg,
+        "layers": geometry.get("layers", []),
+        "bbox": geometry.get("bbox"),
+        "counts": geometry.get("counts", {}),
+        "circle_count": len(geometry.get("circles", [])),
+        "circles_preview": geometry.get("circles", [])[:24],
+        "text_count": len(geometry.get("texts", [])),
+        "raw_texts": [t.get("text", "") for t in geometry.get("texts", [])[:120]],
+        "multiview": {
+            "projection": mv["projection"],
+            "projection_label": mv["projection_label"],
+            "detected_views": mv["detected_views"],
+            "view_count": mv["view_count"],
+            "warnings": mv["warnings"],
+            "inconsistencies": mv["inconsistencies"],
+            "missing_info": mv["missing_info"],
+        },
+    }
+    if source_type == "pdf":
+        analysis_payload["pdf_info"] = saved_pdf_info or {
+            "page_count": prep.get("page_count", 1),
+            "page_index": prep.get("page_index", page_index),
+            "auto_rotated": prep.get("auto_rotated", False),
+        }
+
+    suggested_params = dict(mv["suggested_parameters"])
+
+    # Extract real front-view silhouette & inner holes for BOTH raster images AND PDF pages!
+    if source_type in ("raster", "pdf"):
+        front_v = next((v for v in mv["detected_views"] if v.get("view_type") == "front"), None)
+        front_bounds = front_v.get("bounds") if front_v else geometry.get("bbox")
+        prof = extract_front_view_profile(
+            preview_path,
+            front_bounds,
+            target_width_mm=float(suggested_params.get("length", 100.0)),
+        )
+        if prof:
+            suggested_params["profile_polygon"] = prof["outer_polygon"]
+            suggested_params["profile_holes"] = prof["hole_polygons"]
+            analysis_payload["extracted_profile"] = {
+                "vertex_count": len(prof["outer_polygon"]),
+                "hole_count": prof["hole_count"],
+                "aspect_h_over_w": prof["aspect_h_over_w"],
+            }
+
+    missing_report = evaluate_missing_and_estimate(
+        parameters=suggested_params,
+        analysis=analysis_payload,
+        dims=dims,
+        anchor_mm=float(suggested_params.get("length", 100.0)),
+        anchor_axis="front_w",
+        apply_aspect_ratio=False,
+    )
+    analysis_payload["missing_dimension_report"] = {
+        "part_type": missing_report["part_type"],
+        "anchor_mm": missing_report["anchor_mm"],
+        "anchor_axis": missing_report["anchor_axis"],
+        "mm_per_px": missing_report["mm_per_px"],
+        "missing_count": missing_report["missing_count"],
+        "resolution": missing_report["resolution"],
+    }
+
+    c.preview_filename = prep.get("preview_filename")
+    c.drawing_width_px = prep.get("preview_width_px")
+    c.drawing_height_px = prep.get("preview_height_px")
+    c.analysis_json = json.dumps(analysis_payload)
+    c.dimensions_json = json.dumps(dims)
+    c.parameters_json = json.dumps(suggested_params)
+    c.confidence_score = mv["confidence_score"]
+    c.status = "awaiting_verification"
+    db.commit()
+    db.refresh(c)
+
+
+def _run_reconstruct(c: Conversion, spec: ParametricModelSpec, db: Session, extra_assumptions: Optional[list[str]] = None) -> None:
+    """Build genuine OpenCASCADE B-Rep solid, validate geometry, tessellate for 3D viewer, generate report."""
+    _, cad_result = generate_cad_result(spec)
+    is_valid = bool(cad_result["properties"]["is_valid_solid"])
+
+    analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    mv_data = analysis_data.get("multiview", {})
+    dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
+    report = generate_validation_report(
+        filename=c.original_filename,
+        analysis={
+            "confidence_score": c.confidence_score or 0.75,
+            "view_count": mv_data.get("view_count", 1),
+            "missing_info": mv_data.get("missing_info", []),
+            "warnings": mv_data.get("warnings", []),
+            "inconsistencies": mv_data.get("inconsistencies", []),
+        },
+        dimensions=dims_data,
+        parameters=spec.model_dump(),
+        cad_result=cad_result,
+    )
+    if extra_assumptions:
+        report["assumptions"] = list(report.get("assumptions") or []) + list(extra_assumptions)
+
+    c.parameters_json = json.dumps(spec.model_dump())
+    c.cad_result_json = json.dumps(cad_result)
+    c.report_json = json.dumps(report)
+    c.is_solid_valid = is_valid
+    c.confidence_score = report["confidence_score"]
+    c.status = "completed" if is_valid else "failed"
+    c.error_message = None if is_valid else "OpenCASCADE reported an invalid solid body."
+    db.commit()
+    db.refresh(c)
+
+
+def _run_ai_auto_build(c: Conversion, db: Session) -> None:
+    """Automated SolidWorks mode: Gemini Vision writes & self-repairs real parametric build123d code."""
+    api_key = _get_gemini_key(db)
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Gemini Vision API key is required for AI Auto-Build (Automated CAD Coder). "
+                "Add your Gemini API key in Settings, or use offline analysis + Verify/Edit Parameters."
+            ),
+        )
+    if not c.analysis_json:
+        _run_analysis(c, db)
+    preview_path = PREVIEW_DIR / (c.preview_filename or "")
+    if not preview_path.is_file():
+        raise HTTPException(status_code=404, detail="Drawing preview image not found.")
+
+    analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
+    raw_texts = analysis_data.get("raw_texts", [])
+
+    ai_out = generate_and_verify_cad_script(
+        image_path=preview_path,
+        api_key=api_key,
+        extracted_dims=dims_data,
+        raw_texts=raw_texts,
+        units=c.units,
+        projection=c.projection,
+        max_attempts=3,
+    )
+    sp = ai_out.get("script_params") or {}
+    base_spec = ParametricModelSpec(
+        part_type="custom_script",
+        part_name=ai_out["part_name"],
+        classification_note=(
+            f"AI Auto-Built parametric build123d solid (attempt {ai_out['attempts']}/3). "
+            f"{ai_out.get('reasoning', '')}"
+        ).strip(),
+        cad_script=ai_out["cad_script"],
+        script_params=sp,
+        units=c.units,
+        projection=c.projection,
+        length=float(sp.get("length", 100.0)) if float(sp.get("length", 0)) > 0.1 else 100.0,
+        width=float(sp.get("width", 60.0)) if float(sp.get("width", 0)) > 0.1 else 60.0,
+        height=float(sp.get("height", 20.0)) if float(sp.get("height", 0)) > 0.1 else 20.0,
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+    )
+    extra_notes = [f"AI Assumption: {a}" for a in (ai_out.get("assumptions") or [])]
+    extra_notes += [f"Unresolved on drawing: {m}" for m in (ai_out.get("missing_dimensions") or [])]
+    _run_reconstruct(c, base_spec, db, extra_assumptions=extra_notes)
 
 
 def _get_or_404(conversion_id: str, db: Session) -> Conversion:
@@ -172,6 +402,37 @@ async def upload_drawing(
         conv.preview_filename = prep.get("preview_filename")
         conv.drawing_width_px = prep.get("preview_width_px")
         conv.drawing_height_px = prep.get("preview_height_px")
+        if ext == ".pdf":
+            page_count = int(prep.get("page_count", 1))
+            conv.analysis_json = json.dumps({
+                "source_type": "pdf",
+                "rotate_deg": 0,
+                "pdf_info": {
+                    "page_count": page_count,
+                    "page_index": int(prep.get("page_index", 0)),
+                    "auto_rotated": bool(prep.get("auto_rotated", False)),
+                },
+                "layers": [],
+                "bbox": None,
+                "counts": {},
+                "circle_count": 0,
+                "circles_preview": [],
+                "text_count": len(prep.get("texts", [])),
+                "raw_texts": [t.get("text", "") for t in prep.get("texts", [])[:120]],
+                "multiview": {
+                    "projection": conv.projection,
+                    "projection_label": "Third-Angle Projection (ISO/ASME)" if conv.projection == "third_angle" else "First-Angle Projection (ISO)",
+                    "detected_views": [],
+                    "view_count": 0,
+                    "warnings": (
+                        [f"Multi-page PDF detected ({page_count} pages). Use the PDF Breakdown panel below to select pages and build individual 3D parts."]
+                        if page_count > 1
+                        else []
+                    ),
+                    "inconsistencies": [],
+                    "missing_info": [],
+                },
+            })
         db.commit()
         db.refresh(conv)
     except FileProcessingError as exc:
@@ -240,130 +501,231 @@ def get_preview_image(conversion_id: str, db: Session = Depends(get_db)):
     return FileResponse(str(preview_path), media_type="image/png")
 
 
-@router.post("/{conversion_id}/analyze", response_model=ConversionDetail)
-def analyze_conversion(conversion_id: str, db: Session = Depends(get_db)):
-    """Run vision / vector parsing, OCR, dimension extraction, and multi-view analysis."""
+@router.get("/{conversion_id}/pdf-pages")
+def list_pdf_pages(
+    conversion_id: str,
+    scan_titles: bool = False,
+    db: Session = Depends(get_db),
+):
+    """Inspect pages of an uploaded PDF and generate upright thumbnails for breakdown selection."""
     c = _get_or_404(conversion_id, db)
+    if c.file_extension.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Page breakdown is only available for PDF drawings.")
     stored_path = UPLOAD_DIR / c.stored_filename
     if not stored_path.exists():
-        raise HTTPException(status_code=404, detail="Original drawing file not found.")
+        raise HTTPException(status_code=404, detail="Uploaded PDF not found on disk.")
+    try:
+        return inspect_pdf_pages(stored_path, c.id, scan_titles=scan_titles)
+    except Exception as exc:
+        logger.exception("Failed inspecting PDF pages for %s", conversion_id)
+        raise HTTPException(status_code=500, detail=f"PDF page inspection failed: {exc}")
 
+
+@router.get("/{conversion_id}/pdf-pages/{page_index}/thumb")
+def get_pdf_page_thumb(conversion_id: str, page_index: int, db: Session = Depends(get_db)):
+    """Serve compact upright thumbnail PNG for a specific PDF page."""
+    c = _get_or_404(conversion_id, db)
+    if c.file_extension.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="Not a PDF conversion.")
+    thumb_path = PREVIEW_DIR / f"{c.id}_p{page_index + 1}_thumb.png"
+    if not thumb_path.exists():
+        inspect_pdf_pages(UPLOAD_DIR / c.stored_filename, c.id)
+    if not thumb_path.exists():
+        raise HTTPException(status_code=404, detail="PDF thumbnail not found.")
+    return FileResponse(str(thumb_path), media_type="image/png")
+
+
+@router.post("/{conversion_id}/rotate", response_model=ConversionDetail)
+def rotate_drawing_preview(
+    conversion_id: str,
+    payload: RotateRequest,
+    db: Session = Depends(get_db),
+):
+    """Rotate drawing preview clockwise by 90/180/270° and persist rotation for subsequent OCR/analysis."""
+    c = _get_or_404(conversion_id, db)
+    if not c.preview_filename:
+        raise HTTPException(status_code=400, detail="No preview image available to rotate.")
+    preview_path = PREVIEW_DIR / c.preview_filename
+    if not preview_path.exists():
+        raise HTTPException(status_code=404, detail="Preview image missing.")
+    pw, ph = rotate_preview_image(preview_path, payload.degrees)
+    c.drawing_width_px = pw
+    c.drawing_height_px = ph
+    analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    analysis_data["rotate_deg"] = (int(analysis_data.get("rotate_deg", 0) or 0) + int(payload.degrees)) % 360
+    c.analysis_json = json.dumps(analysis_data)
+    db.commit()
+    db.refresh(c)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/pdf-breakdown")
+def breakdown_pdf_into_parts(
+    conversion_id: str,
+    payload: PdfBreakdownRequest,
+    db: Session = Depends(get_db),
+):
+    """Split a multi-page PDF into standalone part conversions, analyze each, and optionally build 3D solids."""
+    parent = _get_or_404(conversion_id, db)
+    if parent.file_extension.lower() != ".pdf":
+        raise HTTPException(status_code=400, detail="PDF breakdown only supports .pdf files.")
+    parent_pdf = UPLOAD_DIR / parent.stored_filename
+    if not parent_pdf.exists():
+        raise HTTPException(status_code=404, detail="Original PDF not found on disk.")
+
+    if payload.use_ai_coder and not _get_gemini_key(db):
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini Vision API key not configured. Add it in Settings to use AI Auto-Build, or uncheck AI Auto-Build for offline breakdown.",
+        )
+
+    # Create or reuse a project grouping all parts extracted from this PDF
+    proj_name = (payload.project_name or "").strip() or f"{Path(parent.original_filename).stem} (PDF Pack)"
+    project = Project(
+        id=str(uuid.uuid4()),
+        name=proj_name[:180],
+        description=f"Auto-extracted from multi-page PDF '{parent.original_filename}'.",
+        units=parent.units,
+        projection=parent.projection,
+    )
+    db.add(project)
+    db.commit()
+    db.refresh(project)
+
+    results = []
+    succeeded = 0
+    failed = 0
+    seen_indices = sorted({int(i) for i in payload.page_indices if int(i) >= 0})
+
+    for page_idx in seen_indices:
+        part_conv_id = str(uuid.uuid4())
+        part_stored = f"{part_conv_id}.pdf"
+        part_pdf_path = UPLOAD_DIR / part_stored
+        part_filename = f"{Path(parent.original_filename).stem}_P{page_idx + 1:02d}.pdf"
+        part_conv = Conversion(
+            id=part_conv_id,
+            project_id=project.id,
+            original_filename=part_filename[:250],
+            stored_filename=part_stored,
+            file_extension=".pdf",
+            file_size_bytes=0,
+            mime_type="application/pdf",
+            units=parent.units,
+            projection=parent.projection,
+            status="uploaded",
+        )
+        try:
+            extract_pdf_page_to_file(parent_pdf, page_idx, part_pdf_path)
+            part_conv.file_size_bytes = part_pdf_path.stat().st_size
+            db.add(part_conv)
+            db.commit()
+            db.refresh(part_conv)
+
+            prep = prepare_drawing(part_pdf_path, ".pdf", part_conv_id, page_index=0)
+            part_conv.preview_filename = prep.get("preview_filename")
+            part_conv.drawing_width_px = prep.get("preview_width_px")
+            part_conv.drawing_height_px = prep.get("preview_height_px")
+            db.commit()
+
+            if payload.auto_analyze or payload.auto_build:
+                _run_analysis(part_conv, db, page_index=0)
+
+            if payload.auto_build:
+                if payload.use_ai_coder:
+                    _run_ai_auto_build(part_conv, db)
+                elif part_conv.parameters_json:
+                    spec = ParametricModelSpec(**json.loads(part_conv.parameters_json))
+                    _run_reconstruct(part_conv, spec, db)
+
+            succeeded += 1
+            bbox_out = None
+            if part_conv.cad_result_json:
+                cad_obj = json.loads(part_conv.cad_result_json)
+                bbox_out = cad_obj.get("properties", {}).get("bounding_box")
+            results.append({
+                "page_index": page_idx,
+                "page_number": page_idx + 1,
+                "conversion_id": part_conv.id,
+                "filename": part_conv.original_filename,
+                "status": part_conv.status,
+                "is_solid_valid": bool(part_conv.is_solid_valid),
+                "part_type": (json.loads(part_conv.parameters_json).get("part_type") if part_conv.parameters_json else None),
+                "bbox": bbox_out,
+                "error": part_conv.error_message,
+            })
+        except Exception as exc:
+            logger.exception("PDF breakdown failed on page %d of %s", page_idx + 1, conversion_id)
+            failed += 1
+            if part_pdf_path.exists():
+                try:
+                    part_conv.status = "failed"
+                    part_conv.error_message = str(exc)
+                    db.merge(part_conv)
+                    db.commit()
+                except Exception:
+                    db.rollback()
+            results.append({
+                "page_index": page_idx,
+                "page_number": page_idx + 1,
+                "conversion_id": part_conv.id if part_pdf_path.exists() else None,
+                "filename": part_filename,
+                "status": "failed",
+                "is_solid_valid": False,
+                "part_type": None,
+                "bbox": None,
+                "error": str(exc),
+            })
+
+    return {
+        "project_id": project.id,
+        "project_name": project.name,
+        "total_requested": len(seen_indices),
+        "succeeded": succeeded,
+        "failed": failed,
+        "parts": results,
+        "zip_download_url": f"/api/projects/{project.id}/export-zip",
+    }
+
+
+@router.post("/{conversion_id}/ai-build", response_model=ConversionDetail)
+def ai_auto_build_model(conversion_id: str, db: Session = Depends(get_db)):
+    """Automated SolidWorks mode: Gemini Vision generates, validates & self-repairs real parametric build123d code."""
+    c = _get_or_404(conversion_id, db)
+    c.status = "reconstructing"
+    c.error_message = None
+    db.commit()
+    try:
+        _run_ai_auto_build(c, db)
+        return _to_detail(c)
+    except HTTPException:
+        c.status = "awaiting_verification" if c.analysis_json else "uploaded"
+        db.commit()
+        raise
+    except CadScriptError as exc:
+        c.status = "failed"
+        c.error_message = str(exc)
+        db.commit()
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception as exc:
+        logger.exception("AI Auto-Build failed for %s", conversion_id)
+        c.status = "failed"
+        c.error_message = str(exc)
+        db.commit()
+        raise HTTPException(status_code=502, detail=f"AI Auto-Build failed: {exc}")
+
+
+@router.post("/{conversion_id}/analyze", response_model=ConversionDetail)
+def analyze_conversion(conversion_id: str, page_index: int = 0, db: Session = Depends(get_db)):
+    """Run vision / vector parsing, OCR, dimension extraction, and multi-view analysis."""
+    c = _get_or_404(conversion_id, db)
     c.status = "analyzing"
     c.error_message = None
     db.commit()
-
     try:
-        prep = prepare_drawing(stored_path, c.file_extension, c.id)
-        source_type = prep.get("source_type", "raster")
-        preview_path = PREVIEW_DIR / prep["preview_filename"]
-
-        if source_type in ("vector_dxf", "vector_svg"):
-            geometry = prep
-            texts = prep.get("texts", [])
-            dims = extract_dimensions_from_texts(texts, default_unit=c.units, source="explicit_vector")
-            # Also include native DXF DIMENSION entities
-            for d in prep.get("dxf_dimensions", []):
-                if d.get("measurement") is not None:
-                    dims.append({
-                        "id": uuid.uuid4().hex[:8],
-                        "label": d.get("text") or "DXF Dimension",
-                        "kind": "unknown",
-                        "value": float(d["measurement"]),
-                        "unit": prep.get("detected_unit", c.units),
-                        "raw_text": d.get("text") or str(d["measurement"]),
-                        "source": "explicit_vector",
-                        "confidence": 0.98,
-                        "tolerance": None,
-                        "verified": False,
-                        "notes": "Extracted from native DXF DIMENSION entity.",
-                    })
-        else:
-            geometry = analyze_raster_drawing(preview_path)
-            geometry["source_type"] = source_type
-            texts = list(prep.get("texts", []))
-            ocr_texts = run_ocr_on_image(preview_path)
-            all_texts = texts + ocr_texts
-            geometry["texts"] = all_texts
-            src = "explicit_vector" if texts else "explicit_ocr"
-            dims = extract_dimensions_from_texts(all_texts, default_unit=c.units, source=src)
-
-        mv = analyze_multiview(
-            geometry=geometry,
-            extracted_dims=dims,
-            projection=c.projection,
-            default_unit=c.units,
-        )
-
-        # Keep analysis payload compact (cap raw line segments stored in DB)
-        analysis_payload = {
-            "source_type": source_type,
-            "layers": geometry.get("layers", []),
-            "bbox": geometry.get("bbox"),
-            "counts": geometry.get("counts", {}),
-            "circle_count": len(geometry.get("circles", [])),
-            "circles_preview": geometry.get("circles", [])[:24],
-            "text_count": len(geometry.get("texts", [])),
-            "raw_texts": [t.get("text", "") for t in geometry.get("texts", [])[:40]],
-            "multiview": {
-                "projection": mv["projection"],
-                "projection_label": mv["projection_label"],
-                "detected_views": mv["detected_views"],
-                "view_count": mv["view_count"],
-                "warnings": mv["warnings"],
-                "inconsistencies": mv["inconsistencies"],
-                "missing_info": mv["missing_info"],
-            },
-        }
-
-        suggested_params = dict(mv["suggested_parameters"])
-
-        # For raster drawings, also trace the REAL front-view silhouette & inner holes so custom_profile
-        # extrudes the actual shape instead of ever dumping a random flat rectangle!
-        if source_type == "raster":
-            front_v = next((v for v in mv["detected_views"] if v.get("view_type") == "front"), None)
-            front_bounds = front_v.get("bounds") if front_v else geometry.get("bbox")
-            prof = extract_front_view_profile(
-                preview_path,
-                front_bounds,
-                target_width_mm=float(suggested_params.get("length", 100.0)),
-            )
-            if prof:
-                suggested_params["profile_polygon"] = prof["outer_polygon"]
-                suggested_params["profile_holes"] = prof["hole_polygons"]
-                analysis_payload["extracted_profile"] = {
-                    "vertex_count": len(prof["outer_polygon"]),
-                    "hole_count": prof["hole_count"],
-                    "aspect_h_over_w": prof["aspect_h_over_w"],
-                }
-
-        # Automatically compute missing-dimension audit + aspect-ratio suggestions right on analyze!
-        missing_report = evaluate_missing_and_estimate(
-            parameters=suggested_params,
-            analysis=analysis_payload,
-            dims=dims,
-            anchor_mm=float(suggested_params.get("length", 100.0)),
-            anchor_axis="front_w",
-            apply_aspect_ratio=False,
-        )
-        analysis_payload["missing_dimension_report"] = {
-            "part_type": missing_report["part_type"],
-            "anchor_mm": missing_report["anchor_mm"],
-            "anchor_axis": missing_report["anchor_axis"],
-            "mm_per_px": missing_report["mm_per_px"],
-            "missing_count": missing_report["missing_count"],
-            "resolution": missing_report["resolution"],
-        }
-
-        c.preview_filename = prep.get("preview_filename")
-        c.analysis_json = json.dumps(analysis_payload)
-        c.dimensions_json = json.dumps(dims)
-        c.parameters_json = json.dumps(suggested_params)
-        c.confidence_score = mv["confidence_score"]
-        c.status = "awaiting_verification"
-        db.commit()
-        db.refresh(c)
+        _run_analysis(c, db, page_index=page_index)
         return _to_detail(c)
-
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Analysis failed for %s", conversion_id)
         c.status = "failed"
@@ -488,37 +850,7 @@ def reconstruct_3d_model(
         if payload.dimensions is not None:
             c.dimensions_json = json.dumps([d.model_dump() for d in payload.dimensions])
 
-        _, cad_result = generate_cad_result(spec)
-        is_valid = bool(cad_result["properties"]["is_valid_solid"])
-
-        analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
-        mv_data = analysis_data.get("multiview", {})
-        dims_data = json.loads(c.dimensions_json) if c.dimensions_json else []
-        report = generate_validation_report(
-            filename=c.original_filename,
-            analysis={
-                "confidence_score": c.confidence_score or 0.75,
-                "view_count": mv_data.get("view_count", 1),
-                "missing_info": mv_data.get("missing_info", []),
-                "warnings": mv_data.get("warnings", []),
-                "inconsistencies": mv_data.get("inconsistencies", []),
-            },
-            dimensions=dims_data,
-            parameters=spec.model_dump(),
-            cad_result=cad_result,
-        )
-
-        c.parameters_json = json.dumps(spec.model_dump())
-        c.cad_result_json = json.dumps(cad_result)
-        c.report_json = json.dumps(report)
-        c.is_solid_valid = is_valid
-        c.confidence_score = report["confidence_score"]
-        c.status = "completed" if is_valid else "failed"
-        if not is_valid:
-            c.error_message = "OpenCASCADE reported an invalid solid body."
-
-        db.commit()
-        db.refresh(c)
+        _run_reconstruct(c, spec, db)
         return _to_detail(c)
 
     except Exception as exc:
@@ -539,6 +871,11 @@ def delete_conversion(conversion_id: str, db: Session = Depends(get_db)):
                 p.unlink()
             except Exception:
                 pass
+    for thumb in PREVIEW_DIR.glob(f"{c.id}_p*_thumb.png"):
+        try:
+            thumb.unlink()
+        except Exception:
+            pass
     db.delete(c)
     db.commit()
     return {"deleted": True, "id": conversion_id}

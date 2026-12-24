@@ -117,6 +117,9 @@ PART_REQUIRED_PARAMS: Dict[str, List[Dict[str, Any]]] = {
         {"key": "length", "label": "Profile Width (X)", "axis": "front_w", "default": 100.0},
         {"key": "height", "label": "Extrusion Depth (Y)", "axis": "side_w", "default": 35.0},
     ],
+    "custom_script": [
+        {"key": "length", "label": "Overall Envelope (X)", "axis": "front_w", "default": 100.0},
+    ],
 }
 
 
@@ -182,9 +185,16 @@ def classify_part_family_heuristic(
     dim_set = set(dim_vals)
 
     # Strong match for Revolved Cylindrical Drum / Vessel / Separator (e.g., Liquid Separator 4339-1-1)
-    vessel_kw_hits = sum(1 for kw in ("drum", "separator", "vessel", "shell plate", "cone plate", "baffle", "nozzle") if kw in raw_texts)
+    vessel_kw_hits = sum(
+        1
+        for kw in (
+            "drum", "separator", "vessel", "shell plate", "flange plate",
+            "cone plate", "baffle", "nozzle", "stiffener", "rotate drum",
+        )
+        if kw in raw_texts
+    )
     vessel_dim_hits = len(dim_set & {618.0, 540.0, 274.0, 234.0, 230.0, 84.0, 80.0, 76.0})
-    if vessel_kw_hits >= 2 or vessel_dim_hits >= 4:
+    if vessel_kw_hits >= 2 or (vessel_kw_hits >= 1 and vessel_dim_hits >= 2) or vessel_dim_hits >= 4:
         return {
             "part_type": "revolved_vessel",
             "confidence": 0.90 if (vessel_kw_hits >= 2 and vessel_dim_hits >= 3) else 0.80,

@@ -481,7 +481,12 @@ def parse_svg_entities(svg_path: Path, preview_filename: str) -> Dict[str, Any]:
     }
 
 
-def process_pdf(pdf_path: Path, preview_filename: str, page_index: int = 0) -> Dict[str, Any]:
+def process_pdf(
+    pdf_path: Path,
+    preview_filename: str,
+    page_index: int = 0,
+    rotate_deg: int = 0,
+) -> Dict[str, Any]:
     """Render selected page of PDF to PNG (auto-correcting sideways rotation if needed) and extract embedded text."""
     import fitz
 
@@ -510,10 +515,20 @@ def process_pdf(pdf_path: Path, preview_filename: str, page_index: int = 0) -> D
     doc.close()
 
     # Auto-rotate sideways portrait scans of landscape engineering sheets (common CAD PDF exports!)
-    if not texts and ph > pw * 1.15:
+    auto_rotated = False
+    if rotate_deg % 360 == 0 and not texts and ph > pw * 1.15:
         try:
             with Image.open(preview_path) as im:
                 rotated = im.rotate(90, expand=True)
+                rotated.save(preview_path, format="PNG")
+                pw, ph = rotated.size
+                auto_rotated = True
+        except Exception:
+            pass
+    elif rotate_deg % 360 != 0:
+        try:
+            with Image.open(preview_path) as im:
+                rotated = im.rotate(-int(rotate_deg % 360), expand=True)
                 rotated.save(preview_path, format="PNG")
                 pw, ph = rotated.size
         except Exception:
@@ -523,11 +538,146 @@ def process_pdf(pdf_path: Path, preview_filename: str, page_index: int = 0) -> D
         "source_type": "pdf",
         "page_count": page_count,
         "page_index": safe_idx,
+        "auto_rotated": auto_rotated,
         "preview_path": str(preview_path),
         "preview_width_px": pw,
         "preview_height_px": ph,
         "texts": texts,
     }
+
+
+def _guess_page_label(text: str, page_number: int) -> Tuple[Optional[str], Optional[str]]:
+    """Extract likely drawing number (e.g. 4339-1-15) and short part title from raw page text."""
+    import re
+
+    clean = re.sub(r"\s+", " ", text or "").strip()
+    if not clean:
+        return None, None
+    dwg_match = re.search(r"\b(\d{3,6}-\d{1,3}(?:-\d{1,3})?)\b", clean)
+    dwg_no = dwg_match.group(1) if dwg_match else None
+    # Heuristic title keywords common on mechanical engineering drawings
+    title_match = re.search(
+        r"(rotate\s+drum|cover\s+lid|cover\s+collar|drum\s+sleeve|guide\s+shaft|"
+        r"bearing\s+housing|brg\.?\s*housing|pillow\s+block|bottom\s+shaft|spacer|"
+        r"sprocket|washer|roller|swing\s+frame|l[- ]?bracket|connecting\s+shaft|"
+        r"crank\s+plate(?:[- ]?\d)?|main\s+frame|tube\s+frame|gearbox\s+plate|"
+        r"general\s+assembly|mounting\s+plate|flange|housing|bracket|shaft|pulley|gear)",
+        clean,
+        re.IGNORECASE,
+    )
+    title = title_match.group(1).title() if title_match else None
+    if not title:
+        words = [w for w in clean.split(" ") if len(w) >= 3 and any(ch.isalpha() for ch in w)]
+        title = " ".join(words[:5])[:48] if words else None
+    return dwg_no, title
+
+
+def inspect_pdf_pages(
+    pdf_path: Path,
+    conversion_id: str,
+    max_pages: int = 60,
+    scan_titles: bool = False,
+) -> Dict[str, Any]:
+    """Inspect all pages of a PDF, generate compact upright thumbnails, and detect part hints."""
+    import fitz
+
+    doc = fitz.open(str(pdf_path))
+    total_pages = len(doc)
+    limit = min(total_pages, max_pages)
+    pages: List[Dict[str, Any]] = []
+
+    for idx in range(limit):
+        page = doc[idx]
+        raw_text = (page.get_text("text") or "").strip()
+        is_scanned = len(raw_text) < 20
+        thumb_name = f"{conversion_id}_p{idx + 1}_thumb.png"
+        thumb_path = PREVIEW_DIR / thumb_name
+
+        if not thumb_path.exists():
+            pix = page.get_pixmap(matrix=fitz.Matrix(0.45, 0.45), alpha=False)
+            pix.save(str(thumb_path))
+            if is_scanned and pix.height > pix.width * 1.15:
+                try:
+                    with Image.open(thumb_path) as im:
+                        im.rotate(90, expand=True).save(thumb_path, format="PNG")
+                except Exception:
+                    pass
+
+        dwg_no, title = _guess_page_label(raw_text, idx + 1)
+
+        # Optional title-block OCR on scanned pages (renders bottom-right corner only for speed)
+        if scan_titles and is_scanned:
+            try:
+                from app.services.ocr_engine import _get_rapid_ocr
+
+                ocr = _get_rapid_ocr()
+                if ocr is not None:
+                    hi_path = PREVIEW_DIR / f"{conversion_id}_p{idx + 1}_title_tmp.png"
+                    pix_hi = page.get_pixmap(matrix=fitz.Matrix(1.2, 1.2), alpha=False)
+                    pix_hi.save(str(hi_path))
+                    with Image.open(hi_path) as im:
+                        if im.height > im.width * 1.15:
+                            im = im.rotate(90, expand=True)
+                        w, h = im.size
+                        # Crop lower-right title block where drawing number & part name typically live
+                        crop = im.crop((int(w * 0.48), int(h * 0.68), w, h))
+                        arr = np.array(crop)
+                    try:
+                        hi_path.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                    res, _ = ocr(arr)
+                    if res:
+                        ocr_txt = " ".join(str(item[1]) for item in res if item and len(item) >= 2)
+                        raw_text = ocr_txt[:240]
+                        dwg_no, title = _guess_page_label(ocr_txt, idx + 1)
+            except Exception as exc:
+                logger.debug("Title OCR failed for PDF page %d: %s", idx + 1, exc)
+
+        pages.append({
+            "page_index": idx,
+            "page_number": idx + 1,
+            "is_scanned": is_scanned,
+            "drawing_number": dwg_no,
+            "title_hint": title or f"Sheet {idx + 1}",
+            "text_snippet": raw_text[:180],
+            "thumb_url": f"/api/conversions/{conversion_id}/pdf-pages/{idx}/thumb",
+        })
+
+    doc.close()
+    return {
+        "page_count": total_pages,
+        "inspected_count": len(pages),
+        "truncated": total_pages > limit,
+        "pages": pages,
+    }
+
+
+def extract_pdf_page_to_file(pdf_path: Path, page_index: int, out_pdf_path: Path) -> None:
+    """Extract a single page from a multi-page PDF into its own standalone PDF file."""
+    import fitz
+
+    src = fitz.open(str(pdf_path))
+    if page_index < 0 or page_index >= len(src):
+        src.close()
+        raise FileProcessingError(f"Page index {page_index} out of range (PDF has {len(src)} pages).")
+    dst = fitz.open()
+    dst.insert_pdf(src, from_page=page_index, to_page=page_index)
+    dst.save(str(out_pdf_path))
+    dst.close()
+    src.close()
+
+
+def rotate_preview_image(preview_path: Path, degrees_cw: int = 90) -> Tuple[int, int]:
+    """Rotate a saved PNG preview image clockwise in-place (90/180/270)."""
+    deg = int(degrees_cw) % 360
+    if deg == 0:
+        with Image.open(preview_path) as im:
+            return im.size
+    with Image.open(preview_path) as im:
+        rotated = im.rotate(-deg, expand=True)
+        rotated.save(preview_path, format="PNG")
+        return rotated.size
 
 
 def process_raster(image_path: Path, preview_filename: str) -> Dict[str, Any]:
@@ -549,7 +699,13 @@ def process_raster(image_path: Path, preview_filename: str) -> Dict[str, Any]:
         }
 
 
-def prepare_drawing(file_path: Path, ext: str, conversion_id: str) -> Dict[str, Any]:
+def prepare_drawing(
+    file_path: Path,
+    ext: str,
+    conversion_id: str,
+    page_index: int = 0,
+    rotate_deg: int = 0,
+) -> Dict[str, Any]:
     """Unified entry point: validate, convert if needed, render preview, and extract raw data."""
     preview_filename = f"{conversion_id}_preview.png"
     ext = ext.lower()
@@ -572,12 +728,16 @@ def prepare_drawing(file_path: Path, ext: str, conversion_id: str) -> Dict[str, 
         return data
 
     if ext == ".pdf":
-        data = process_pdf(file_path, preview_filename)
+        data = process_pdf(file_path, preview_filename, page_index=page_index, rotate_deg=rotate_deg)
         data["preview_filename"] = preview_filename
         return data
 
     if ext in RASTER_EXTENSIONS:
         data = process_raster(file_path, preview_filename)
+        if rotate_deg % 360 != 0:
+            pw, ph = rotate_preview_image(PREVIEW_DIR / preview_filename, rotate_deg)
+            data["preview_width_px"] = pw
+            data["preview_height_px"] = ph
         data["preview_filename"] = preview_filename
         return data
 

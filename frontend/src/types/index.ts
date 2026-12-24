@@ -20,7 +20,8 @@ export type PartType =
   | 'flanged_boss_bracket'
   | 'revolved_housing'
   | 'revolved_vessel'
-  | 'custom_profile';
+  | 'custom_profile'
+  | 'custom_script';
 
 export interface MissingDimEntry {
   key: string;
@@ -115,6 +116,8 @@ export interface ParametricModelSpec {
   classification_note?: string | null;
   profile_polygon?: number[][];
   profile_holes?: number[][][];
+  cad_script?: string | null;
+  script_params?: Record<string, number>;
   units: Units;
   projection: Projection;
   length: number;
@@ -277,6 +280,12 @@ export interface ConversionDetail extends ConversionSummary {
       missing_info: string[];
     };
     extracted_profile?: { vertex_count: number; hole_count: number; aspect_h_over_w: number };
+    rotate_deg?: number;
+    pdf_info?: {
+      page_count: number;
+      page_index: number;
+      auto_rotated?: boolean;
+    };
     missing_dimension_report?: {
       part_type: PartType;
       anchor_mm: number;
@@ -332,4 +341,43 @@ export interface SystemCapabilities {
   solidworks: { available: boolean; reason: string; path: string | null };
   freecad: { available: boolean; path: string | null };
   export_formats: { step: boolean; iges: boolean; stl: boolean; sldprt: boolean };
+}
+
+export interface PdfPageInfo {
+  page_index: number;
+  page_number: number;
+  is_scanned: boolean;
+  drawing_number: string | null;
+  title_hint: string;
+  text_snippet: string;
+  thumb_url: string;
+}
+
+export interface PdfPagesResponse {
+  page_count: number;
+  inspected_count: number;
+  truncated: boolean;
+  pages: PdfPageInfo[];
+}
+
+export interface PdfBreakdownPartResult {
+  page_index: number;
+  page_number: number;
+  conversion_id: string | null;
+  filename: string;
+  status: string;
+  is_solid_valid: boolean;
+  part_type: string | null;
+  bbox: { size_x: number; size_y: number; size_z: number } | null;
+  error: string | null;
+}
+
+export interface PdfBreakdownResponse {
+  project_id: string;
+  project_name: string;
+  total_requested: number;
+  succeeded: number;
+  failed: number;
+  parts: PdfBreakdownPartResult[];
+  zip_download_url: string;
 }

@@ -153,8 +153,8 @@ def analyze_multiview(
     # Build a sensible initial ParametricModelSpec strictly prioritizing explicit dimensions
     suggested = _infer_parameters(geometry, extracted_dims, default_unit, projection)
 
-    # Run heuristic AI part-family classification when raster multi-view drawing has rich cues
-    if source_type == "raster":
+    # Run heuristic AI part-family classification when raster/PDF multi-view drawing has rich cues
+    if source_type in ("raster", "pdf"):
         try:
             from app.services.ai_interpreter import classify_part_family_heuristic
             fake_analysis = {

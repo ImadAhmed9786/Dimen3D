@@ -89,7 +89,7 @@ export const Settings: React.FC = () => {
         <div className="pt-3 border-t border-border">
           <label className="block">
             <span className="text-[11px] text-slate-400 flex items-center justify-between mb-1">
-              <span>Optional Gemini Vision API Key (for AI Drawing Interpretation)</span>
+              <span>Optional Gemini Vision API Key (Unlocks AI Auto-Build / Automated CAD Coder)</span>
               <span className={geminiConfigured ? 'text-emerald-400 font-medium' : 'text-slate-500'}>
                 {geminiConfigured ? 'Configured' : 'Not set (offline OCR + aspect ratio active)'}
               </span>

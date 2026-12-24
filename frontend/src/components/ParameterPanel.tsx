@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import type { ParametricModelSpec, PartType } from '../types';
 
 const PART_TYPES: Array<{ value: PartType; label: string }> = [
+  { value: 'custom_script', label: 'AI Parametric CAD Script (build123d)' },
   { value: 'revolved_housing', label: 'Revolved Flanged Housing (Sec A-A)' },
   { value: 'revolved_vessel', label: 'Revolved Drum / Vessel / Separator' },
   { value: 'flanged_boss_bracket', label: 'Flanged Boss Bracket' },
@@ -94,7 +95,42 @@ export const ParameterPanel: React.FC<Props> = ({
       {/* Primary Dimensions */}
       <div className="pt-2 border-t border-border">
         <div className="text-[10px] uppercase tracking-wider text-slate-400 mb-2">Primary Dimensions</div>
-        {spec.part_type === 'revolved_vessel' ? (
+        {spec.part_type === 'custom_script' ? (
+          <div className="space-y-3">
+            {spec.script_params && Object.keys(spec.script_params).length > 0 ? (
+              <div className="grid grid-cols-2 gap-2.5">
+                {Object.entries(spec.script_params).map(([k, v]) => (
+                  <NumField
+                    key={k}
+                    label={k.replace(/_/g, ' ')}
+                    value={Number(v)}
+                    min={0.1}
+                    step={0.5}
+                    onChange={(nv) =>
+                      set('script_params', { ...(spec.script_params || {}), [k]: nv })
+                    }
+                  />
+                ))}
+              </div>
+            ) : (
+              <div className="text-[11px] text-slate-400 bg-obsidian border border-border rounded p-2">
+                Edit dimensions directly in the parametric build123d script below.
+              </div>
+            )}
+            <details className="rounded border border-border bg-obsidian">
+              <summary className="px-2.5 py-2 text-[11px] font-medium text-blue-200 cursor-pointer select-none">
+                View / Edit Parametric CAD Code (build123d)
+              </summary>
+              <textarea
+                value={spec.cad_script || ''}
+                onChange={(e) => set('cad_script', e.target.value)}
+                rows={12}
+                spellCheck={false}
+                className="w-full bg-obsidian border-t border-border px-2.5 py-2 text-[10px] font-mono text-slate-200 focus:outline-none"
+              />
+            </details>
+          </div>
+        ) : spec.part_type === 'revolved_vessel' ? (
           <div className="grid grid-cols-2 gap-2.5">
             <NumField label="Total Length" value={spec.length} min={40} onChange={(v) => set('length', v)} />
             <NumField label="Shell Length" value={spec.body_length ?? 540} min={20} onChange={(v) => set('body_length', v)} />

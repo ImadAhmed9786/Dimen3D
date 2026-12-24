@@ -575,6 +575,16 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 "status": "warning",
             })
 
+    elif spec.part_type == "custom_script":
+        from app.services.ai_cad_coder import execute_cad_script
+        part, script_log, merged = execute_cad_script(
+            spec.cad_script or "",
+            spec.script_params or None,
+        )
+        feature_log.extend(script_log)
+        if merged:
+            spec.script_params = merged
+
     elif spec.part_type == "stepped_block":
         base = bd.Box(L, W, H, align=(bd.Align.CENTER, bd.Align.CENTER, bd.Align.MIN))
         sh = float(spec.step_height) if spec.step_height > 0 else H * 0.8
@@ -601,7 +611,7 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
         part = bd.Box(L, W, H)
 
     # Apply fillet and chamfer only for generic templates (specialized/custom brackets apply geometry natively)
-    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile"):
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script"):
         if spec.fillet_radius > 0:
             part = _safe_fillet(part, float(spec.fillet_radius), feature_log)
 
@@ -613,7 +623,7 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
     z_min, z_max = bb.min.Z, bb.max.Z
     part_total_h = max(0.5, z_max - z_min)
 
-    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile") and spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
+    if spec.part_type not in ("slotted_rib_bracket", "flanged_boss_bracket", "revolved_housing", "revolved_vessel", "custom_profile", "custom_script") and spec.hole_pattern_type != "none" and spec.hole_pattern_count > 0:
         hd = float(spec.hole_pattern_diameter)
         cut_h = part_total_h + 4.0
         hole_pts: List[Tuple[float, float]] = []

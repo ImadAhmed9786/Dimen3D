@@ -5,9 +5,11 @@ import {
   Box,
   Cpu,
   FileUp,
+  RotateCw,
   Sparkles,
   CheckCircle2,
   Eye,
+  Wand2,
 } from 'lucide-react';
 import { api } from '../api/client';
 import type {
@@ -21,6 +23,7 @@ import type {
 import { DimensionTable } from '../components/DimensionTable';
 import { MissingDimensionPanel } from '../components/MissingDimensionPanel';
 import { ParameterPanel } from '../components/ParameterPanel';
+import { PdfBreakdownPanel } from '../components/PdfBreakdownPanel';
 import { StatusBadge } from '../components/StatusBadge';
 
 export const NewConversion: React.FC = () => {
@@ -39,11 +42,14 @@ export const NewConversion: React.FC = () => {
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
+  const [geminiConfigured, setGeminiConfigured] = useState(false);
+  const [previewNonce, setPreviewNonce] = useState(0);
 
   const convIdParam = searchParams.get('id');
 
   useEffect(() => {
     api.listProjects().then(setProjects).catch(() => {});
+    api.getSettings().then((s) => setGeminiConfigured(Boolean(s.gemini_configured))).catch(() => {});
   }, []);
 
   useEffect(() => {
@@ -96,15 +102,48 @@ export const NewConversion: React.FC = () => {
     }
   };
 
-  const handleAnalyze = async () => {
+  const handleAnalyze = async (pageIndex = 0) => {
     if (!conversion) return;
     setBusy('Running CV / vector parsing, OCR & multi-view analysis...');
     setError(null);
     try {
-      const c = await api.analyzeConversion(conversion.id);
+      const c = await api.analyzeConversion(conversion.id, pageIndex);
       setConversion(c);
       setDimensions(c.dimensions || []);
       setSpec(c.parameters || null);
+      setPreviewNonce((n) => n + 1);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleRotate = async () => {
+    if (!conversion) return;
+    setBusy('Rotating drawing 90° clockwise...');
+    setError(null);
+    try {
+      const c = await api.rotateConversion(conversion.id, 90);
+      setConversion(c);
+      setPreviewNonce((n) => n + 1);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const handleAiAutoBuild = async () => {
+    if (!conversion) return;
+    setBusy('AI CAD Coder writing & verifying parametric build123d solid...');
+    setError(null);
+    try {
+      const c = await api.aiAutoBuild(conversion.id);
+      setConversion(c);
+      setDimensions(c.dimensions || []);
+      setSpec(c.parameters || null);
+      navigate(`/workspace/${c.id}`);
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -155,6 +194,30 @@ export const NewConversion: React.FC = () => {
         )}
       </div>
 
+      {/* Clear 4-step workflow bar */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px]">
+        {[
+          { step: '1', label: 'Upload Image or Multi-Page PDF', active: !conversion },
+          { step: '2', label: 'Rotate / Break Down PDF Pages', active: Boolean(conversion && !conversion.analysis?.multiview?.view_count) },
+          { step: '3', label: 'AI Auto-Build or Verify Dims', active: Boolean(conversion && conversion.status === 'awaiting_verification') },
+          { step: '4', label: '3D CAD Workspace & Export STEP', active: Boolean(conversion && conversion.status === 'completed') },
+        ].map((s) => (
+          <div
+            key={s.step}
+            className={`px-3 py-2 rounded border flex items-center gap-2 ${
+              s.active
+                ? 'border-electric/60 bg-electric/10 text-blue-100'
+                : 'border-border bg-surface/60 text-slate-400'
+            }`}
+          >
+            <span className={`w-5 h-5 rounded-full flex items-center justify-center font-mono text-[10px] font-semibold shrink-0 ${s.active ? 'bg-electric text-white' : 'bg-obsidian text-slate-400'}`}>
+              {s.step}
+            </span>
+            <span className="truncate">{s.label}</span>
+          </div>
+        ))}
+      </div>
+
       {error && (
         <div className="p-3.5 rounded-md bg-red-500/10 border border-red-500/30 text-xs text-red-200 flex items-start gap-2">
           <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
@@ -200,7 +263,7 @@ export const NewConversion: React.FC = () => {
                 Drop your 2D engineering drawing here
               </div>
               <p className="text-xs text-slate-400 mt-1.5">
-                Supports PNG, JPG, JPEG, PDF, DXF, DWG*, SVG, TIFF, BMP (up to 50 MB)
+                Supports PNG, JPG, JPEG, <strong className="text-blue-200">Multi-Page PDF (auto-breaks down into parts)</strong>, DXF, DWG*, SVG, TIFF, BMP (up to 50 MB)
               </p>
               <div className="mt-5 inline-flex items-center px-4 py-2 rounded-md bg-electric hover:bg-electric-hover text-white text-xs font-semibold">
                 {busy || 'Browse Files'}
@@ -277,15 +340,27 @@ export const NewConversion: React.FC = () => {
                   <Eye className="w-4 h-4 text-electric" />
                   <span className="truncate">{conversion.original_filename}</span>
                 </div>
-                <span className="text-[11px] font-mono text-slate-400">
-                  {(conversion.file_size_bytes / 1024).toFixed(1)} KB · {conversion.units} ·{' '}
-                  {conversion.projection === 'third_angle' ? '3rd Angle' : '1st Angle'}
-                </span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={Boolean(busy)}
+                    onClick={handleRotate}
+                    className="px-2 py-1 rounded border border-border hover:bg-panel text-[11px] text-slate-200 flex items-center gap-1 disabled:opacity-50"
+                    title="Rotate drawing 90° clockwise"
+                  >
+                    <RotateCw className="w-3 h-3" />
+                    Rotate 90°
+                  </button>
+                  <span className="text-[11px] font-mono text-slate-400">
+                    {(conversion.file_size_bytes / 1024).toFixed(1)} KB · {conversion.units} ·{' '}
+                    {conversion.projection === 'third_angle' ? '3rd Angle' : '1st Angle'}
+                  </span>
+                </div>
               </div>
               <div className="bg-obsidian p-4 flex items-center justify-center min-h-[340px]">
                 {conversion.preview_url ? (
                   <img
-                    src={conversion.preview_url}
+                    src={`${conversion.preview_url}?v=${previewNonce}`}
                     alt={conversion.original_filename}
                     className="max-h-[420px] w-auto object-contain rounded border border-border"
                   />
@@ -308,7 +383,7 @@ export const NewConversion: React.FC = () => {
               <button
                 type="button"
                 disabled={Boolean(busy)}
-                onClick={handleAnalyze}
+                onClick={() => handleAnalyze(0)}
                 className="w-full py-2.5 px-4 rounded-md bg-electric hover:bg-electric-hover disabled:opacity-60 text-white text-xs font-semibold flex items-center justify-center gap-2"
               >
                 <Cpu className="w-3.5 h-3.5" />
@@ -316,8 +391,38 @@ export const NewConversion: React.FC = () => {
                   ? 'Analyzing...'
                   : conversion.analysis
                   ? 'Re-run AI / CV Analysis'
-                  : '1. Analyze Drawing'}
+                  : '1. Analyze Drawing (Offline OCR/CV)'}
               </button>
+
+              <button
+                type="button"
+                disabled={Boolean(busy) || !geminiConfigured}
+                onClick={handleAiAutoBuild}
+                className="w-full py-2.5 px-4 rounded-md border border-electric/50 bg-electric/15 hover:bg-electric/25 disabled:opacity-50 text-blue-100 text-xs font-semibold flex items-center justify-center gap-2"
+                title={
+                  geminiConfigured
+                    ? 'Gemini Vision writes & verifies real parametric build123d CAD code for any part'
+                    : 'Configure a Gemini API key in Settings to unlock Automated SolidWorks AI CAD coding'
+                }
+              >
+                <Wand2 className="w-3.5 h-3.5 text-electric" />
+                {busy && busy.includes('CAD Coder')
+                  ? 'AI Building Solid...'
+                  : 'AI Auto-Build (Automated CAD)'}
+              </button>
+              {!geminiConfigured && (
+                <p className="text-[11px] text-slate-400 leading-snug -mt-2">
+                  Want 1-click AI reconstruction for <em>any</em> arbitrary drawing? Add a free Gemini API key in{' '}
+                  <button
+                    type="button"
+                    onClick={() => navigate('/settings')}
+                    className="text-electric hover:underline"
+                  >
+                    Settings
+                  </button>
+                  .
+                </p>
+              )}
 
               {conversion.analysis && (
                 <div className="space-y-3 pt-2 border-t border-border text-xs">
@@ -385,6 +490,16 @@ export const NewConversion: React.FC = () => {
               )}
             </div>
           </div>
+
+          {/* Multi-Page PDF Breakdown Panel */}
+          {conversion.file_extension.toLowerCase() === '.pdf' && (conversion.analysis?.pdf_info?.page_count ?? 1) > 1 && (
+            <PdfBreakdownPanel
+              conversionId={conversion.id}
+              filename={conversion.original_filename}
+              geminiConfigured={geminiConfigured}
+              onSelectSinglePage={(idx) => handleAnalyze(idx)}
+            />
+          )}
 
           {/* Step 2 & 3: Dimension Verification + Missing-Dim Estimator + Parametric Spec */}
           {spec && (
