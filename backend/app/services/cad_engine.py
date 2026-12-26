@@ -274,6 +274,7 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
         })
 
     # Optional circular bolt-hole patterns detected in front/circular view
+    # Cut cleanly through the ACTUAL flange segment(s) whose radius encloses the bolt circle PCD!
     for b_idx, bp in enumerate(fg.get("bolt_patterns") or []):
         cnt = int(bp.get("count", 0))
         pcd = float(bp.get("pcd_mm", 0.0))
@@ -281,15 +282,33 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
         if cnt < 3 or pcd <= 6.0 or hd < 1.5 or pcd >= max_outer_r * 2.2:
             continue
         r_pcd = pcd / 2.0
-        flange_depth = max(12.0, axial_len * 0.28)
         bb = part.bounding_box()
-        y_face = float(bb.max.Y)
+        y_min_p = float(bb.min.Y)
+        y_max_p = float(bb.max.Y)
+        # Note: revolve rotated +90° around Z maps sketch x ∈ [x0, x1] centered at mid onto Y ∈ [y_min, y_max]
+        # Wait: +90° Z rotation maps (+X) -> (+Y), so x_start -> y_min and x_end -> y_max!
+        flange_span = None
+        if segs:
+            x_min_s = min(float(s["x0"]) for s in segs)
+            x_max_s = max(float(s["x1"]) for s in segs)
+            x_mid = 0.5 * (x_min_s + x_max_s)
+            enc = [s for s in segs if float(s["r_out"]) >= r_pcd + hd * 0.25]
+            if enc:
+                f0 = min(float(s["x0"]) for s in enc) - x_mid
+                f1 = max(float(s["x1"]) for s in enc) - x_mid
+                flange_span = (f0, f1)
+        if flange_span is not None:
+            y_cut0, y_cut1 = flange_span[0] - 2.0, flange_span[1] + 2.0
+        else:
+            y_cut0, y_cut1 = y_min_p - 2.0, y_max_p + 2.0
+        cut_len = max(4.0, y_cut1 - y_cut0)
+        y_cut_c = 0.5 * (y_cut0 + y_cut1)
         for i in range(cnt):
             ang = 2.0 * math.pi * i / cnt
             hx = r_pcd * math.cos(ang)
             hz = r_pcd * math.sin(ang)
-            hc = bd.Cylinder(radius=hd / 2.0, height=flange_depth + 4.0).rotate(bd.Axis.X, 90.0).moved(
-                bd.Location((hx, y_face - flange_depth / 2.0 + 1.0, hz))
+            hc = bd.Cylinder(radius=hd / 2.0, height=cut_len).rotate(bd.Axis.X, 90.0).moved(
+                bd.Location((hx, y_cut_c, hz))
             )
             part = _as_single_solid(part - hc)
         feature_log.append({

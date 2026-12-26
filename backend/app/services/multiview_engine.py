@@ -18,6 +18,7 @@ def analyze_multiview(
     projection: str = "third_angle",
     default_unit: str = "mm",
     image_path: Optional[Any] = None,
+    strict_blind: bool = False,
 ) -> Dict[str, Any]:
     """Identify orthographic views, check projection consistency, and flag missing info."""
     regions = geometry.get("view_regions", [])
@@ -286,8 +287,8 @@ def analyze_multiview(
         except Exception as exc:
             logger.warning("Multi-view section geometry extraction failed: %s", exc)
 
-    # Run heuristic AI part-family classification ONLY if multi-view feature graph did not already build!
-    if source_type in ("raster", "pdf") and suggested.get("part_type") != "multiview_feature_graph":
+    # Run heuristic AI part-family classification ONLY if NOT strict_blind and multi-view feature graph did not already build!
+    if not strict_blind and source_type in ("raster", "pdf") and suggested.get("part_type") != "multiview_feature_graph":
         try:
             from app.services.ai_interpreter import classify_part_family_heuristic
             fake_analysis = {

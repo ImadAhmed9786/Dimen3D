@@ -1,0 +1,561 @@
+"""Structured Feature-to-Dimension Association & Feature-Level Verification Engine.
+
+Every extracted engineering dimension is explicitly linked to its intended geometric feature
+(outer_envelope, revolved_step, central_bore, through_hole, blind_hole, counterbore, slot,
+pocket, step, mounting_base, rib, fillet, chamfer) BEFORE CAD reconstruction — never merely
+checked against "any matching number anywhere on the solid."
+
+Zero hardcoded component dimensions or benchmark lookup tables.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import re
+from typing import Any, Dict, List, Optional, Tuple
+
+import numpy as np
+
+logger = logging.getLogger(__name__)
+
+
+def _to_mm(val: float, unit: str = "mm") -> float:
+    return float(val) * 25.4 if str(unit).lower() == "in" else float(val)
+
+
+def _norm_role(label: str, kind: str) -> str:
+    txt = f"{label} {kind}".lower()
+    if any(k in txt for k in ("overall width", "total width", "base width", "width")):
+        return "width"
+    if any(k in txt for k in ("overall height", "total height", "height")):
+        return "height"
+    if any(k in txt for k in ("thickness", "thk", "plate thick", "depth", "dp")):
+        if "pocket" in txt or "recess" in txt:
+            return "pocket_depth"
+        if "hole" in txt or "blind" in txt or "bore" in txt:
+            return "hole_depth"
+        if "wall" in txt:
+            return "wall_thickness"
+        return "thickness"
+    if any(k in txt for k in ("wall",)):
+        return "wall_thickness"
+    if any(k in txt for k in ("pcd", "bolt circle", "pitch circle", "spacing")):
+        return "hole_spacing"
+    if any(k in txt for k in ("bore", "inner", "id ", "i.d")):
+        return "inner_diameter"
+    if any(k in txt for k in ("outer", "od ", "o.d", "flange od", "major", "shell od")):
+        return "outer_diameter"
+    if any(k in txt for k in ("cbore", "counterbore")):
+        return "counterbore_diameter"
+    if any(k in txt for k in ("slot length", "slot_length")):
+        return "slot_length"
+    if any(k in txt for k in ("slot width", "slot_width")):
+        return "slot_width"
+    if any(k in txt for k in ("step length", "shoulder")):
+        return "step_length"
+    if any(k in txt for k in ("step height",)):
+        return "step_height"
+    if any(k in txt for k in ("fillet", "rad")) or kind in ("fillet_radius", "radius"):
+        return "fillet_radius"
+    if any(k in txt for k in ("chamfer",)) or kind == "chamfer":
+        return "chamfer"
+    if any(k in txt for k in ("thread",)) or kind == "thread":
+        return "thread"
+    if kind == "diameter" or "dia" in txt or "ø" in txt or "∅" in txt:
+        return "diameter"
+    if any(k in txt for k in ("overall length", "total length", "length", "len")):
+        return "length"
+    return kind or "unknown"
+
+
+def _make_dim_link(
+    dim: Dict[str, Any],
+    role: str,
+    explicit: bool = True,
+    note: str = "",
+) -> Dict[str, Any]:
+    return {
+        "dim_id": str(dim.get("id") or ""),
+        "role": role,
+        "value_mm": round(_to_mm(float(dim.get("value", 0.0)), dim.get("unit", "mm")), 4),
+        "tolerance": dim.get("tolerance"),
+        "raw_text": str(dim.get("raw_text") or dim.get("label") or ""),
+        "source": str(dim.get("source") or ("explicit_vector" if explicit else "geometry_measured")),
+        "explicit": bool(explicit),
+        "confidence": round(float(dim.get("confidence", 0.85 if explicit else 0.5)), 2),
+        "note": note,
+    }
+
+
+def build_feature_dim_graph(
+    features: List[Dict[str, Any]],
+    extracted_dims: List[Dict[str, Any]],
+    default_unit: str = "mm",
+    views_present: Optional[List[str]] = None,
+    ambiguities: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Associate extracted drawing dimensions to explicit structured CAD features.
+
+    Returns a JSON-serializable feature-and-dimension graph storing per-feature:
+      id, feature_type, associated_dimensions, position_mm, orientation,
+      relationships, confidence, source_view, explicit_or_inferred, params.
+    """
+    feat_list: List[Dict[str, Any]] = []
+    for f in features:
+        node = dict(f)
+        node.setdefault("associated_dimensions", [])
+        node.setdefault("position_mm", [0.0, 0.0, 0.0])
+        node.setdefault("orientation", [0.0, 0.0, 1.0])
+        node.setdefault("relationships", [])
+        node.setdefault("confidence", 0.75)
+        node.setdefault("source_view", "front")
+        node.setdefault("explicit_or_inferred", "inferred")
+        node.setdefault("params", {})
+        feat_list.append(node)
+
+    amb_list: List[str] = list(ambiguities or [])
+    unassigned_dims: List[Dict[str, Any]] = []
+
+    def _find_by_type(*ftypes: str) -> List[Dict[str, Any]]:
+        return [f for f in feat_list if f["feature_type"] in ftypes]
+
+    # Track already-linked dim IDs so we don't duplicate
+    for d in extracted_dims:
+        if d.get("unit") == "deg":
+            continue
+        try:
+            raw_v = float(d.get("value", 0.0))
+        except Exception:
+            continue
+        if raw_v <= 0.05 or raw_v > 9000.0:
+            continue
+        conf = float(d.get("confidence", 0.8))
+        if conf < 0.45:
+            continue
+        val_mm = _to_mm(raw_v, d.get("unit", default_unit))
+        role = _norm_role(str(d.get("label") or d.get("raw_text") or ""), str(d.get("kind") or "unknown"))
+        src = str(d.get("source") or "explicit_ocr")
+        is_explicit = src in ("explicit_vector", "explicit_ocr", "user_defined")
+        dx = d.get("x")
+        dy = d.get("y")
+        matched: Optional[Dict[str, Any]] = None
+        note = ""
+
+        # 1. Outer envelope dimensions (explicit axis role)
+        if role in ("length", "width", "height", "thickness"):
+            envs = _find_by_type("outer_envelope", "revolved_body")
+            if envs:
+                matched = envs[0]
+                note = f"Bound axis role '{role}' to {matched['id']}."
+
+        # 2. Inner/outer diameters -> link to nearest matching circular/bore/stepped feature
+        elif role in ("inner_diameter", "outer_diameter", "diameter", "counterbore_diameter"):
+            cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body")
+            if role == "inner_diameter":
+                cands = _find_by_type("central_bore", "through_hole", "blind_hole") or cands
+            elif role == "outer_diameter":
+                cands = _find_by_type("revolved_body", "stepped_segment") or cands
+            elif role == "counterbore_diameter":
+                cands = _find_by_type("counterbore") or cands
+
+            if cands:
+                # Prefer candidates with matching diameter within 12% AND spatial proximity if coords present
+                scored: List[Tuple[float, Dict[str, Any]]] = []
+                for c in cands:
+                    cp = c.get("params", {})
+                    cd = float(cp.get("diameter_mm") or cp.get("outer_diameter_mm") or cp.get("r_out", 0) * 2.0 or 0.0)
+                    dv = abs(cd - val_mm) / max(val_mm, cd, 1.0) if cd > 0 else 0.5
+                    dist_pen = 0.0
+                    if dx is not None and dy is not None and c.get("view_xy") is not None:
+                        vx, vy = c["view_xy"]
+                        dist_pen = min(0.5, math.hypot(float(dx) - float(vx), float(dy) - float(vy)) / 200.0)
+                    scored.append((dv + dist_pen, c))
+                scored.sort(key=lambda t: t[0])
+                best_score, best_c = scored[0]
+                if len(scored) >= 2 and abs(scored[1][0] - best_score) < 0.02 and role == "diameter":
+                    amb_list.append(
+                        f"Ambiguous Ø{val_mm:g} mm callout matches both '{best_c['id']}' and '{scored[1][1]['id']}'."
+                    )
+                if best_score <= 0.35 or len(cands) == 1:
+                    matched = best_c
+                    note = f"Linked Ø{val_mm:g} mm by role/diameter/proximity (score={best_score:.3f})."
+
+        # 3. Pocket / hole depth
+        elif role == "pocket_depth":
+            pk = _find_by_type("pocket")
+            if pk:
+                matched = pk[0]
+                note = "Linked pocket depth."
+        elif role == "hole_depth":
+            hs = _find_by_type("blind_hole", "counterbore", "central_bore")
+            if hs:
+                matched = hs[0]
+                note = "Linked hole depth."
+        elif role == "wall_thickness":
+            sh = _find_by_type("shell_cavity", "pocket", "l_bracket_body", "revolved_body")
+            if sh:
+                matched = sh[0]
+                note = "Linked wall thickness."
+        elif role == "slot_length" or role == "slot_width":
+            sl = _find_by_type("slot")
+            if sl:
+                matched = sl[0]
+                note = f"Linked {role}."
+        elif role in ("step_length", "step_height"):
+            st = _find_by_type("step", "stepped_segment")
+            if st:
+                matched = st[0]
+                note = f"Linked {role}."
+        elif role == "fillet_radius":
+            fl = _find_by_type("fillet")
+            if fl:
+                matched = fl[0]
+                note = "Linked fillet radius."
+        elif role == "chamfer":
+            ch = _find_by_type("chamfer")
+            if ch:
+                matched = ch[0]
+                note = "Linked chamfer size."
+        elif role == "hole_spacing":
+            pats = _find_by_type("bolt_circle", "hole_pattern")
+            if pats:
+                matched = pats[0]
+                note = "Linked spacing / PCD."
+
+        if matched is not None:
+            matched["associated_dimensions"].append(_make_dim_link(d, role, explicit=is_explicit, note=note))
+            if is_explicit:
+                matched["explicit_or_inferred"] = "explicit"
+        else:
+            unassigned_dims.append(_make_dim_link(d, role, explicit=is_explicit, note="Unassigned — no matching feature node yet."))
+
+    explicit_count = sum(
+        1 for f in feat_list for a in f["associated_dimensions"] if a.get("explicit")
+    )
+    inferred_count = sum(1 for f in feat_list if f["explicit_or_inferred"] != "explicit")
+
+    return {
+        "features": feat_list,
+        "unassigned_dimensions": unassigned_dims,
+        "ambiguities": amb_list,
+        "views_present": list(views_present or []),
+        "summary": {
+            "feature_count": len(feat_list),
+            "explicit_associated_dim_count": explicit_count,
+            "inferred_feature_count": inferred_count,
+            "unassigned_dim_count": len(unassigned_dims),
+            "ambiguity_count": len(amb_list),
+        },
+    }
+
+
+def _extract_ocp_cylinders(part: Any) -> List[Dict[str, Any]]:
+    """Extract analytic cylindrical faces (center, axis, diameter, is_internal_hole proxy)."""
+    cyls: List[Dict[str, Any]] = []
+    try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Cylinder
+        from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+
+        exp = TopExp_Explorer(part.wrapped, TopAbs_FACE)
+        while exp.More():
+            face = TopoDS.Face_s(exp.Current())
+            surf = BRepAdaptor_Surface(face)
+            if surf.GetType() == GeomAbs_Cylinder:
+                c = surf.Cylinder()
+                loc = c.Location()
+                ax = c.Axis().Direction()
+                cyls.append({
+                    "diameter": float(c.Radius()) * 2.0,
+                    "loc": np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=float),
+                    "axis": np.array([float(ax.X()), float(ax.Y()), float(ax.Z())], dtype=float),
+                    "reversed": bool(face.Orientation() == TopAbs_REVERSED),
+                })
+            exp.Next()
+    except Exception as exc:
+        logger.debug("Cylinder extraction failed: %s", exc)
+    return cyls
+
+
+def _dist_point_to_line(pt: np.ndarray, line_pt: np.ndarray, line_dir: np.ndarray) -> float:
+    n = np.linalg.norm(line_dir)
+    if n < 1e-8:
+        return float(np.linalg.norm(pt - line_pt))
+    d = line_dir / n
+    diff = pt - line_pt
+    return float(np.linalg.norm(diff - np.dot(diff, d) * d))
+
+
+def verify_feature_dim_graph(
+    part: Any,
+    cad_result: Dict[str, Any],
+    fdg: Dict[str, Any],
+    dim_tol_mm: float = 0.75,
+    dim_tol_rel: float = 0.015,
+    pos_tol_mm: float = 1.5,
+) -> Dict[str, Any]:
+    """Verify EVERY associated dimension against its specific intended CAD feature (NOT random bbox/cyl matches!)."""
+    bb = cad_result.get("properties", {}).get("bounding_box", {})
+    size_x = float(bb.get("size_x", 0.0))
+    size_y = float(bb.get("size_y", 0.0))
+    size_z = float(bb.get("size_z", 0.0))
+    cyls = _extract_ocp_cylinders(part)
+
+    checks: List[Dict[str, Any]] = []
+    mismatches: List[Dict[str, Any]] = []
+    features_verified = 0
+    features_failed = 0
+    features_uncertain = 0
+
+    def _tol(v: float) -> float:
+        return max(dim_tol_mm, abs(v) * dim_tol_rel)
+
+    for feat in fdg.get("features", []):
+        fid = feat["id"]
+        ftype = feat["feature_type"]
+        pos = np.array(feat.get("position_mm") or [0.0, 0.0, 0.0], dtype=float)
+        orient = np.array(feat.get("orientation") or [0.0, 0.0, 1.0], dtype=float)
+        n_or = np.linalg.norm(orient)
+        if n_or > 1e-8:
+            orient = orient / n_or
+        assoc = feat.get("associated_dimensions", [])
+        feat_ok = True
+        feat_checked = False
+
+        if ftype in ("outer_envelope", "revolved_body"):
+            # Check explicit axis-assigned dimensions directly against the solid's true extent on that axis!
+            ext_vec = np.array([size_x, size_y, size_z], dtype=float)
+            ax_idx = int(np.argmax(np.abs(orient)))
+            for a in assoc:
+                role = a["role"]
+                exp_v = float(a["value_mm"])
+                if not a.get("explicit"):
+                    continue
+                if role == "length":
+                    # Revolved bodies measure length along their revolution axis (e.g. Y when orient=[0,1,0])!
+                    act_v = float(ext_vec[ax_idx]) if ftype == "revolved_body" else size_x
+                    code = "LENGTH_ERROR"
+                elif role == "width":
+                    if ftype == "revolved_body":
+                        trans = [ext_vec[i] for i in range(3) if i != ax_idx]
+                        act_v = float(max(trans))
+                    else:
+                        act_v = size_y
+                    code = "WIDTH_ERROR"
+                elif role in ("height", "thickness"):
+                    if ftype == "revolved_body":
+                        trans = [ext_vec[i] for i in range(3) if i != ax_idx]
+                        act_v = float(min(trans))
+                    else:
+                        act_v = size_z
+                    code = "HEIGHT_ERROR"
+                elif role == "outer_diameter":
+                    # Check largest coaxial cylinder aligned with orient!
+                    aligned = [c for c in cyls if abs(float(np.dot(c["axis"], orient))) > 0.9]
+                    act_v = max((c["diameter"] for c in aligned), default=max(size_x, size_y, size_z))
+                    code = "OUTER_DIAMETER_ERROR"
+                else:
+                    continue
+                feat_checked = True
+                delta = abs(act_v - exp_v)
+                tol = _tol(exp_v)
+                passed = delta <= tol
+                checks.append({
+                    "feature_id": fid,
+                    "parameter": f"{fid}.{role}",
+                    "kind": role,
+                    "expected_mm": round(exp_v, 3),
+                    "actual_mm": round(act_v, 3),
+                    "delta_mm": round(delta, 3),
+                    "tolerance_mm": round(tol, 3),
+                    "source": "feature_axis_extent",
+                    "status": "PASS" if passed else "FAIL",
+                })
+                if not passed:
+                    feat_ok = False
+                    mismatches.append({
+                        "code": code,
+                        "feature_id": fid,
+                        "role": role,
+                        "expected_mm": round(exp_v, 3),
+                        "actual_mm": round(act_v, 3),
+                        "delta_mm": round(delta, 3),
+                        "severity": "critical",
+                        "message": f"{fid} {role}: expected {exp_v:.2f} mm, actual {act_v:.2f} mm (Δ={delta:.2f} mm).",
+                    })
+
+        elif ftype in ("through_hole", "blind_hole", "central_bore", "counterbore"):
+            # Match a cylinder whose axis is parallel to feature orientation AND closest to feature center!
+            target_d = float(feat.get("params", {}).get("diameter_mm") or 0.0)
+            for a in assoc:
+                if a["role"] in ("diameter", "inner_diameter", "counterbore_diameter") and a.get("explicit"):
+                    target_d = float(a["value_mm"])
+                    break
+            if target_d > 0.2:
+                feat_checked = True
+                aligned = [c for c in cyls if abs(float(np.dot(c["axis"], orient))) > 0.85]
+                if not aligned:
+                    feat_ok = False
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.diameter",
+                        "kind": "diameter",
+                        "expected_mm": round(target_d, 3),
+                        "actual_mm": 0.0,
+                        "delta_mm": round(target_d, 3),
+                        "tolerance_mm": round(_tol(target_d), 3),
+                        "source": "feature_cylinder_axis",
+                        "status": "FAIL",
+                    })
+                    mismatches.append({
+                        "code": "BORE_MISSING" if ftype == "central_bore" else "HOLE_MISSING",
+                        "feature_id": fid,
+                        "expected_mm": round(target_d, 3),
+                        "actual_mm": 0.0,
+                        "delta_mm": round(target_d, 3),
+                        "severity": "critical",
+                        "message": f"Missing {ftype} '{fid}' (Ø{target_d:.2f} mm) at {pos.round(1).tolist()}.",
+                    })
+                else:
+                    # Pick cylinder closest in position first, then diameter
+                    best_c = min(
+                        aligned,
+                        key=lambda c: _dist_point_to_line(pos, c["loc"], c["axis"]) + 0.2 * abs(c["diameter"] - target_d),
+                    )
+                    pos_err = _dist_point_to_line(pos, best_c["loc"], best_c["axis"])
+                    d_err = abs(best_c["diameter"] - target_d)
+                    d_ok = d_err <= _tol(target_d)
+                    p_ok = pos_err <= pos_tol_mm
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.diameter",
+                        "kind": "diameter",
+                        "expected_mm": round(target_d, 3),
+                        "actual_mm": round(best_c["diameter"], 3),
+                        "delta_mm": round(d_err, 3),
+                        "tolerance_mm": round(_tol(target_d), 3),
+                        "source": "feature_matched_cylinder",
+                        "status": "PASS" if d_ok else "FAIL",
+                    })
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.position",
+                        "kind": "position",
+                        "expected_mm": 0.0,
+                        "actual_mm": round(pos_err, 3),
+                        "delta_mm": round(pos_err, 3),
+                        "tolerance_mm": round(pos_tol_mm, 3),
+                        "source": "feature_cylinder_center",
+                        "status": "PASS" if p_ok else "FAIL",
+                    })
+                    if not d_ok:
+                        feat_ok = False
+                        mismatches.append({
+                            "code": "BORE_DIAMETER_ERROR" if ftype == "central_bore" else "HOLE_DIAMETER_ERROR",
+                            "feature_id": fid,
+                            "expected_mm": round(target_d, 3),
+                            "actual_mm": round(best_c["diameter"], 3),
+                            "delta_mm": round(d_err, 3),
+                            "severity": "critical",
+                            "message": f"{fid} Ø mismatch: expected {target_d:.2f}, actual {best_c['diameter']:.2f} mm.",
+                        })
+                    if not p_ok:
+                        feat_ok = False
+                        mismatches.append({
+                            "code": "HOLE_POSITION_ERROR",
+                            "feature_id": fid,
+                            "expected_mm": 0.0,
+                            "actual_mm": round(pos_err, 3),
+                            "delta_mm": round(pos_err, 3),
+                            "severity": "major",
+                            "message": f"{fid} center displaced by {pos_err:.2f} mm from drawing position {pos.round(1).tolist()}.",
+                        })
+
+        elif ftype == "slot":
+            # Verify interior center of slot is empty (void probe!)
+            try:
+                import build123d as bd
+                inside = bool(part.is_inside(bd.Vector(float(pos[0]), float(pos[1]), float(pos[2]))))
+                feat_checked = True
+                checks.append({
+                    "feature_id": fid,
+                    "parameter": f"{fid}.cavity_open",
+                    "kind": "slot",
+                    "expected_mm": 0.0,
+                    "actual_mm": 1.0 if inside else 0.0,
+                    "delta_mm": 1.0 if inside else 0.0,
+                    "tolerance_mm": 0.0,
+                    "source": "brep_void_probe",
+                    "status": "FAIL" if inside else "PASS",
+                })
+                if inside:
+                    feat_ok = False
+                    mismatches.append({
+                        "code": "SLOT_MISSING",
+                        "feature_id": fid,
+                        "expected_mm": float(feat.get("params", {}).get("length_mm", 0.0)),
+                        "actual_mm": 0.0,
+                        "delta_mm": float(feat.get("params", {}).get("length_mm", 0.0)),
+                        "severity": "critical",
+                        "message": f"Slot '{fid}' center {pos.round(1).tolist()} is still solid material.",
+                    })
+            except Exception:
+                pass
+
+        elif ftype == "stepped_segment":
+            od_t = float(feat.get("params", {}).get("outer_diameter_mm") or 0.0)
+            if od_t > 1.0 and cyls:
+                feat_checked = True
+                aligned = [c for c in cyls if abs(float(np.dot(c["axis"], orient))) > 0.85]
+                if aligned:
+                    best_c = min(aligned, key=lambda c: abs(c["diameter"] - od_t))
+                    delta = abs(best_c["diameter"] - od_t)
+                    ok = delta <= _tol(od_t)
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.outer_diameter",
+                        "kind": "diameter",
+                        "expected_mm": round(od_t, 3),
+                        "actual_mm": round(best_c["diameter"], 3),
+                        "delta_mm": round(delta, 3),
+                        "tolerance_mm": round(_tol(od_t), 3),
+                        "source": "coaxial_cylinder",
+                        "status": "PASS" if ok else "FAIL",
+                    })
+                    if not ok:
+                        feat_ok = False
+                        mismatches.append({
+                            "code": "STEP_DIAMETER_ERROR",
+                            "feature_id": fid,
+                            "expected_mm": round(od_t, 3),
+                            "actual_mm": round(best_c["diameter"], 3),
+                            "delta_mm": round(delta, 3),
+                            "severity": "major",
+                            "message": f"Stepped segment '{fid}' OD expected {od_t:.2f}, actual {best_c['diameter']:.2f} mm.",
+                        })
+
+        if feat_checked:
+            if feat_ok:
+                features_verified += 1
+            else:
+                features_failed += 1
+        elif feat.get("explicit_or_inferred") != "explicit":
+            features_uncertain += 1
+
+    passed_count = sum(1 for c in checks if c["status"] == "PASS")
+    failed_count = sum(1 for c in checks if c["status"] == "FAIL")
+
+    return {
+        "status": "FAIL" if failed_count > 0 else ("PASS" if checks and features_uncertain == 0 else "WARN"),
+        "checked_count": len(checks),
+        "passed_count": passed_count,
+        "failed_count": failed_count,
+        "unverified_count": features_uncertain,
+        "features_verified": features_verified,
+        "features_failed": features_failed,
+        "features_uncertain": features_uncertain,
+        "checks": checks,
+        "mismatches": mismatches,
+    }

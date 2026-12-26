@@ -212,7 +212,10 @@ def generate_validation_report(
     checks: Dict[str, Any] = {}
     geo_edge_metrics: Dict[str, Any] = {}
     accuracy_status = "NEEDS_CORRECTION"
+    verification_status = "PARTIALLY VERIFIED"
     verif_image_path = None
+    feature_verification = None
+    fdg = parameters.get("feature_dim_graph") or analysis.get("feature_dim_graph")
 
     if part is not None and out_verification_path is not None:
         from app.services.cad_verifier import verify_cad_against_drawing
@@ -231,10 +234,14 @@ def generate_validation_report(
             iteration=iteration,
             critic_verdict=critic_verdict,
             missing_dimensions=missing_info,
+            view_bounds_map=vb,
+            feature_dim_graph=fdg,
         )
         checks = verif["checks"]
         verif_image_path = verif["verification_image_path"]
         accuracy_status = verif["accuracy_status"]
+        verification_status = verif.get("verification_status", "PARTIALLY VERIFIED")
+        feature_verification = verif.get("feature_verification")
 
         # Geometric Euclidean Chamfer contour comparison per orthographic view (separate from dim checks!)
         for vname, axes in (("front", (0, 2)), ("top", (0, 1)), ("side", (1, 2))):
@@ -255,24 +262,33 @@ def generate_validation_report(
                 discrepancies.append(
                     f"{chk['parameter']}: expected {chk['expected_mm']} mm vs actual {chk['actual_mm']} mm (Δ={chk['delta_mm']} mm)"
                 )
+        for mm in (feature_verification or {}).get("mismatches", []):
+            if mm.get("message") and mm["message"] not in discrepancies:
+                discrepancies.append(mm["message"])
 
         # Tighten status honestly when critical info is missing or geometric contour disagrees severely
         if checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS":
             accuracy_status = "NEEDS_CORRECTION"
+            verification_status = "FAILED"
         elif checks.get("CHECK_E_DIMENSIONS", {}).get("failed_count", 0) > 0:
             accuracy_status = "NEEDS_CORRECTION"
+            verification_status = "FAILED"
         elif missing_info and accuracy_status != "VERIFIED":
             accuracy_status = "INSUFFICIENT_INFO"
+            verification_status = "NEEDS CLARIFICATION"
 
     else:
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
+        verification_status = "FAILED" if not is_valid else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
 
     # Honest confidence (never claims 100% accuracy just because solid is valid!)
     base_conf = float(analysis.get("confidence_score", 0.65))
-    if accuracy_status == "VERIFIED":
+    if verification_status == "VERIFIED":
         base_conf = min(0.95, max(base_conf, 0.85))
-    elif accuracy_status == "INSUFFICIENT_INFO":
-        base_conf = min(base_conf, 0.62)
+    elif verification_status == "NEEDS CLARIFICATION":
+        base_conf = min(base_conf, 0.60)
+    elif verification_status == "FAILED":
+        base_conf = min(base_conf, 0.45)
     else:
         base_conf = min(base_conf, 0.72)
     if not is_valid:
@@ -284,6 +300,7 @@ def generate_validation_report(
         "kernel": cad_result.get("kernel", "build123d / OpenCASCADE (OCP)"),
         "is_valid_solid": is_valid,
         "accuracy_status": accuracy_status,
+        "verification_status": verification_status,
         "confidence_score": round(base_conf, 2),
         "extracted_dimension_count": len(dimensions),
         "recognised_features": [f["name"] for f in cad_result.get("feature_tree", [])],
@@ -293,6 +310,7 @@ def generate_validation_report(
         "assumptions": assumptions,
         "discrepancies": discrepancies,
         "dimensional_checks": comparisons,
+        "feature_verification": feature_verification,
         "geometric_edge_metrics": geo_edge_metrics,
         "checks": checks,
         "verification_image_path": verif_image_path,
@@ -431,6 +449,75 @@ def reconstruct_and_revalidate_multiview(
                             fg["base_plate"]["depth_y"] = exp_v
                             cur_spec_dict["width"] = exp_v
                             actions.append(f"Adjusted base depth_y {old_d:.1f} -> {exp_v:g} mm.")
+
+        # Targeted Correction 5: Structured feature-to-dimension mismatches (plates, holes, slots, steps, envelopes!)
+        fv = report.get("feature_verification") or {}
+        for mm in fv.get("mismatches", []):
+            code = mm.get("code", "")
+            fid = str(mm.get("feature_id", ""))
+            exp_v = float(mm.get("expected_mm", 0.0) or 0.0)
+            if code == "LENGTH_ERROR" and exp_v > 0.5:
+                old = float(cur_spec_dict.get("length", 0.0))
+                if abs(exp_v - old) > 0.25:
+                    cur_spec_dict["length"] = round(exp_v, 3)
+                    if isinstance(fg.get("base_plate"), dict):
+                        fg["base_plate"]["width_x"] = round(exp_v, 3)
+                    actions.append(f"Corrected envelope length {old:.2f} -> {exp_v:.2f} mm ({fid}).")
+            elif code == "WIDTH_ERROR" and exp_v > 0.5:
+                old = float(cur_spec_dict.get("width", 0.0))
+                if abs(exp_v - old) > 0.25:
+                    cur_spec_dict["width"] = round(exp_v, 3)
+                    if isinstance(fg.get("base_plate"), dict):
+                        fg["base_plate"]["depth_y"] = round(exp_v, 3)
+                    actions.append(f"Corrected envelope width {old:.2f} -> {exp_v:.2f} mm ({fid}).")
+            elif code == "HEIGHT_ERROR" and exp_v > 0.5:
+                old = float(cur_spec_dict.get("height", 0.0))
+                if abs(exp_v - old) > 0.25:
+                    cur_spec_dict["height"] = round(exp_v, 3)
+                    actions.append(f"Corrected envelope height {old:.2f} -> {exp_v:.2f} mm ({fid}).")
+            elif code in ("HOLE_DIAMETER_ERROR", "BORE_DIAMETER_ERROR") and exp_v > 0.2:
+                # Update matching hole or central bore directly
+                for h in cur_spec_dict.get("holes", []):
+                    if h.get("id") == fid:
+                        old_d = float(h.get("diameter", 0.0))
+                        if abs(exp_v - old_d) > 0.2:
+                            h["diameter"] = round(exp_v, 3)
+                            actions.append(f"Corrected hole '{fid}' Ø {old_d:.2f} -> {exp_v:.2f} mm.")
+                if fid == "central_bore" and cur_spec_dict.get("part_type") in ("cylinder_flange",):
+                    old_d = float(cur_spec_dict.get("inner_diameter", 0.0))
+                    if abs(exp_v - old_d) > 0.2:
+                        cur_spec_dict["inner_diameter"] = round(exp_v, 3)
+                        actions.append(f"Corrected central bore Ø {old_d:.2f} -> {exp_v:.2f} mm.")
+            elif code == "HOLE_POSITION_ERROR":
+                # Snap hole position from feature_dim_graph definition
+                fdg_feats = (cur_spec_dict.get("feature_dim_graph") or analysis.get("feature_dim_graph") or {}).get("features", [])
+                target_f = next((f for f in fdg_feats if f.get("id") == fid), None)
+                if target_f and target_f.get("position_mm"):
+                    px, py = float(target_f["position_mm"][0]), float(target_f["position_mm"][1])
+                    for h in cur_spec_dict.get("holes", []):
+                        if h.get("id") == fid and (abs(float(h.get("x", 0)) - px) > 0.25 or abs(float(h.get("y", 0)) - py) > 0.25):
+                            h["x"], h["y"] = round(px, 3), round(py, 3)
+                            actions.append(f"Repositioned hole '{fid}' to ({px:.2f}, {py:.2f}) mm.")
+            elif code == "BORE_MISSING" and exp_v > 0.5:
+                if float(fg.get("forced_bore_mm", 0.0)) < exp_v - 0.3:
+                    fg["forced_bore_mm"] = round(exp_v, 3)
+                    actions.append(f"Added missing bore Ø{exp_v:.2f} mm ({fid}).")
+            elif code == "SLOT_MISSING":
+                fdg_feats = (cur_spec_dict.get("feature_dim_graph") or analysis.get("feature_dim_graph") or {}).get("features", [])
+                target_f = next((f for f in fdg_feats if f.get("id") == fid), None)
+                if target_f and not any(s.get("id") == fid for s in cur_spec_dict.get("slots", [])):
+                    sp_pos = target_f.get("position_mm") or [0.0, 0.0, 0.0]
+                    sp_p = target_f.get("params") or {}
+                    cur_spec_dict.setdefault("slots", []).append({
+                        "id": fid,
+                        "label": fid,
+                        "x": float(sp_pos[0]),
+                        "y": float(sp_pos[1]),
+                        "length": float(sp_p.get("length_mm", 20.0)),
+                        "width": float(sp_p.get("width_mm", 8.0)),
+                        "depth": sp_p.get("depth_mm"),
+                    })
+                    actions.append(f"Added missing slot '{fid}'.")
 
         history.append({
             "iteration": it,

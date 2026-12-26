@@ -13,6 +13,7 @@ backend/data/uploads/
 backend/data/previews/
 backend/data/exports/
 backend/data/temp/
+backend/data/blind_benchmark/
 backend/data/app_window_profile/
 backend/data/*.db
 backend/data/*.db-wal
