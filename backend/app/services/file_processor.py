@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import subprocess
 import uuid
 import xml.etree.ElementTree as ET
@@ -499,13 +500,96 @@ def parse_svg_entities(svg_path: Path, preview_filename: str) -> Dict[str, Any]:
     }
 
 
+def _extract_pdf_vector_primitives(page: Any, zoom: float = 2.0) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Extract exact vector lines, rectangles, and cubic-Bézier circles from PyMuPDF `get_drawings()`.
+
+    All coordinates are converted to preview-PNG pixel space (`* zoom`).
+    """
+    lines: List[Dict[str, Any]] = []
+    rects: List[Dict[str, Any]] = []
+    circles: List[Dict[str, Any]] = []
+
+    def _pt(p: Any) -> Tuple[float, float]:
+        return (float(p.x) * zoom, float(p.y) * zoom)
+
+    for dr in page.get_drawings() or []:
+        items = dr.get("items") or []
+        i = 0
+        while i < len(items):
+            it = items[i]
+            kind = it[0]
+            if kind == "re":
+                r = it[1]
+                x0, y0 = float(r.x0) * zoom, float(r.y0) * zoom
+                x1, y1 = float(r.x1) * zoom, float(r.y1) * zoom
+                if abs(x1 - x0) >= 2.0 and abs(y1 - y0) >= 2.0:
+                    rects.append({
+                        "x": min(x0, x1),
+                        "y": min(y0, y1),
+                        "w": abs(x1 - x0),
+                        "h": abs(y1 - y0),
+                        "cx": 0.5 * (x0 + x1),
+                        "cy": 0.5 * (y0 + y1),
+                    })
+                i += 1
+            elif kind == "l":
+                p0 = _pt(it[1])
+                p1 = _pt(it[2])
+                lines.append({"x1": p0[0], "y1": p0[1], "x2": p1[0], "y2": p1[1], "line_type": "visible", "layer": "pdf_vector"})
+                i += 1
+            elif kind == "c":
+                # Collect contiguous cubic Bézier chain and detect exact closed circles (typically 4 segments)
+                chain_pts: List[Tuple[float, float]] = []
+                start_pt = _pt(it[1])
+                j = i
+                closed = False
+                while j < len(items) and items[j][0] == "c":
+                    seg = items[j]
+                    p1, p2, p3, p4 = _pt(seg[1]), _pt(seg[2]), _pt(seg[3]), _pt(seg[4])
+                    chain_pts.extend([p1, p2, p3, p4])
+                    j += 1
+                    if math.hypot(p4[0] - start_pt[0], p4[1] - start_pt[1]) < 1.5 and (j - i) >= 2:
+                        closed = True
+                        break
+                if closed and (j - i) >= 2:
+                    # Exact circle center from curve endpoints/bbox (symmetric for 4-segment circle Béziers)
+                    xs = [p[0] for p in chain_pts]
+                    ys = [p[1] for p in chain_pts]
+                    # Also collect true on-curve endpoints (every 4th pair start/end)
+                    ep_pts = [_pt(items[k][1]) for k in range(i, j)]
+                    ex = [p[0] for p in ep_pts]
+                    ey = [p[1] for p in ep_pts]
+                    bw = max(xs) - min(xs)
+                    bh = max(ys) - min(ys)
+                    cx = 0.5 * (min(ex) + max(ex)) if (j - i) == 4 else 0.5 * (min(xs) + max(xs))
+                    cy = 0.5 * (min(ey) + max(ey)) if (j - i) == 4 else 0.5 * (min(ys) + max(ys))
+                    radii = [math.hypot(p[0] - cx, p[1] - cy) for p in ep_pts]
+                    r_mean = sum(radii) / max(len(radii), 1)
+                    r_spread = max(radii) - min(radii) if radii else 999.0
+                    # For 4-segment cubic circle, endpoints sit at ±r on cardinal/45° axes so spread ~ 0
+                    if r_mean >= 1.5 and r_spread <= max(1.0, r_mean * 0.06) and abs(bw - bh) <= max(2.0, max(bw, bh) * 0.08):
+                        circles.append({
+                            "cx": round(cx, 4),
+                            "cy": round(cy, 4),
+                            "radius": round(r_mean, 4),
+                            "diameter": round(r_mean * 2.0, 4),
+                            "layer": "pdf_vector",
+                            "line_type": "visible",
+                            "source": "vector",
+                        })
+                i = j if j > i else i + 1
+            else:
+                i += 1
+    return lines, rects, circles
+
+
 def process_pdf(
     pdf_path: Path,
     preview_filename: str,
     page_index: int = 0,
     rotate_deg: int = 0,
 ) -> Dict[str, Any]:
-    """Render selected page of PDF to PNG (auto-correcting sideways rotation if needed) and extract embedded text."""
+    """Render selected page of PDF to PNG (auto-correcting sideways rotation if needed) and extract embedded text & vector geometry."""
     import fitz
 
     doc = fitz.open(str(pdf_path))
@@ -525,6 +609,7 @@ def process_pdf(
 
     # Render high-res preview for OpenCV & OCR analysis
     zoom = 2.0
+    vec_lines, vec_rects, vec_circles = _extract_pdf_vector_primitives(page, zoom=zoom)
     mat = fitz.Matrix(zoom, zoom)
     pix = page.get_pixmap(matrix=mat, alpha=False)
     preview_path = PREVIEW_DIR / preview_filename
@@ -561,6 +646,10 @@ def process_pdf(
         "preview_width_px": pw,
         "preview_height_px": ph,
         "texts": texts,
+        "pdf_vector_lines": vec_lines if not auto_rotated and rotate_deg % 360 == 0 else [],
+        "pdf_vector_rects": vec_rects if not auto_rotated and rotate_deg % 360 == 0 else [],
+        "pdf_vector_circles": vec_circles if not auto_rotated and rotate_deg % 360 == 0 else [],
+        "is_vector_pdf": bool(vec_rects or vec_circles or len(vec_lines) >= 4) and not auto_rotated and rotate_deg % 360 == 0,
     }
 
 
