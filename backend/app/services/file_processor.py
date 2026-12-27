@@ -81,7 +81,13 @@ def _convert_dwg_to_dxf(dwg_path: Path) -> Path:
     )
 
 
-def _render_dxf_preview(doc: Any, out_path: Path, width: int = 1400, height: int = 980) -> Tuple[int, int]:
+def _render_dxf_preview(
+    doc: Any,
+    out_path: Path,
+    width: int = 1400,
+    height: int = 980,
+    out_transform: Optional[Dict[str, float]] = None,
+) -> Tuple[int, int]:
     """Render a clean dark-blueprint style preview PNG from an ezdxf document."""
     msp = doc.modelspace()
     pts: List[Tuple[float, float]] = []
@@ -137,6 +143,16 @@ def _render_dxf_preview(doc: Any, out_path: Path, width: int = 1400, height: int
     scale = min((width - 2 * pad) / span_x, (height - 2 * pad) / span_y)
     ox = (width - span_x * scale) / 2.0
     oy = (height - span_y * scale) / 2.0
+    if out_transform is not None:
+        out_transform.update({
+            "min_x": float(min_x),
+            "min_y": float(min_y),
+            "scale": float(scale),
+            "ox": float(ox),
+            "oy": float(oy),
+            "width": float(width),
+            "height": float(height),
+        })
 
     def tx(x: float, y: float) -> Tuple[float, float]:
         return (ox + (x - min_x) * scale, height - (oy + (y - min_y) * scale))
@@ -297,7 +313,8 @@ def parse_dxf_entities(dxf_path: Path, preview_filename: str) -> Dict[str, Any]:
             continue
 
     preview_path = PREVIEW_DIR / preview_filename
-    pw, ph = _render_dxf_preview(doc, preview_path)
+    render_tx: Dict[str, float] = {}
+    pw, ph = _render_dxf_preview(doc, preview_path, out_transform=render_tx)
 
     # Calculate bounding box of visible geometry
     xs, ys = [], []
@@ -335,6 +352,7 @@ def parse_dxf_entities(dxf_path: Path, preview_filename: str) -> Dict[str, Any]:
         "detected_unit": detected_unit,
         "preview_width_px": pw,
         "preview_height_px": ph,
+        "dxf_render_transform": render_tx if render_tx else None,
         "layers": sorted(layers),
         "lines": lines,
         "circles": circles,
@@ -542,6 +560,7 @@ def process_pdf(
         "preview_path": str(preview_path),
         "preview_width_px": pw,
         "preview_height_px": ph,
+        "dxf_render_transform": render_tx if render_tx else None,
         "texts": texts,
     }
 

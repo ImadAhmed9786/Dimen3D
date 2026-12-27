@@ -322,3 +322,26 @@ def test_rc7_pocket_depth_and_thickness_ocr_classification():
     assert by_val[10.0]["kind"] == "pocket_depth", dims
     assert by_val[22.0]["kind"] == "thickness", dims
     assert by_val[4.0]["kind"] == "wall_thickness", dims
+
+
+def test_rc4_dxf_view_bounds_map_enables_deterministic_verified(tmp_path: Path):
+    p = tmp_path / "hb04_like_pocket.dxf"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(-60, -45), (60, -45), (60, 45), (-60, 45)], close=True)
+    for hx, hy in ((-44, -29), (44, -29), (-44, 29), (44, 29)):
+        msp.add_circle((hx, hy), 4.0)
+    msp.add_lwpolyline([(-28, -19), (28, -19), (28, 19), (-28, 19)], close=True)
+    msp.add_text("POCKET DEPTH 10 mm", height=3.2, dxfattribs={"insert": (-28, 22)})
+    msp.add_lwpolyline([(-60, -90), (60, -90), (60, -68), (-60, -68)], close=True)
+    msp.add_text("FRONT VIEW  22 mm THICKNESS", height=3.5, dxfattribs={"insert": (-60, -98)})
+    msp.add_text("TOP VIEW  120 mm LENGTH  90 mm WIDTH", height=3.5, dxfattribs={"insert": (-60, 52)})
+    msp.add_text("4xØ8", height=3.5, dxfattribs={"insert": (64, 0)})
+    doc.saveas(str(p))
+
+    rec = reconstruct_blind_from_drawing(p, out_verification_path=tmp_path / "rc4.png")
+    chk_a = rec["report"]["checks"]["CHECK_A_FRONT_PROJECTION"]
+    assert chk_a["aligned_comparison"]["available"] is True, chk_a
+    assert chk_a["status"] == "PASS", chk_a
+    assert rec["verification_status"] == "VERIFIED", rec["report"]

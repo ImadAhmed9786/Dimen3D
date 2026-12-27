@@ -305,6 +305,47 @@ def _detect_obround_slots(view: Dict[str, Any], cx_ref: float, cy_ref: float) ->
     return slots
 
 
+def _build_dxf_view_bounds_map(
+    parsed: Dict[str, Any],
+    front_v: Optional[Dict[str, Any]],
+    top_v: Optional[Dict[str, Any]],
+    side_v: Optional[Dict[str, Any]],
+    pad_px: int = 12,
+) -> Dict[str, Dict[str, int]]:
+    """Map DXF world-space view cluster bboxes into exact preview PNG pixel coordinates."""
+    tx = parsed.get("dxf_render_transform") or {}
+    scale = float(tx.get("scale") or 0.0)
+    if scale <= 0.0:
+        return {}
+    min_x = float(tx["min_x"])
+    min_y = float(tx["min_y"])
+    ox = float(tx["ox"])
+    oy = float(tx["oy"])
+    img_w = int(tx["width"])
+    img_h = int(tx["height"])
+
+    def _to_px_rect(view: Dict[str, Any]) -> Dict[str, int]:
+        bx0, by0, bx1, by1 = view["bbox"]
+        px0 = ox + (bx0 - min_x) * scale
+        px1 = ox + (bx1 - min_x) * scale
+        py_top = img_h - (oy + (by1 - min_y) * scale)
+        py_bot = img_h - (oy + (by0 - min_y) * scale)
+        x0 = max(0, int(math.floor(min(px0, px1))) - pad_px)
+        y0 = max(0, int(math.floor(min(py_top, py_bot))) - pad_px)
+        x1 = min(img_w, int(math.ceil(max(px0, px1))) + pad_px)
+        y1 = min(img_h, int(math.ceil(max(py_top, py_bot))) + pad_px)
+        return {"x": x0, "y": y0, "w": max(1, x1 - x0), "h": max(1, y1 - y0)}
+
+    vb: Dict[str, Dict[str, int]] = {}
+    if front_v is not None:
+        vb["front"] = _to_px_rect(front_v)
+    if top_v is not None:
+        vb["top"] = _to_px_rect(top_v)
+    if side_v is not None:
+        vb["side"] = _to_px_rect(side_v)
+    return vb
+
+
 def _reconstruct_from_vector_dxf(
     parsed: Dict[str, Any],
     extracted_dims: List[Dict[str, Any]],
@@ -617,7 +658,7 @@ def _reconstruct_from_vector_dxf(
     else:
         # Check standalone THICKNESS / HEIGHT text in extracted_dims
         for d in extracted_dims:
-            if d.get("kind") in ("height", "wall_thickness") and float(d.get("value", 0)) > 0.5:
+            if d.get("kind") in ("height", "thickness", "wall_thickness") and float(d.get("value", 0)) > 0.5:
                 height_mm = _to_mm(float(d["value"]), d.get("unit", unit))
                 break
     if height_mm is None or height_mm <= 0.5:
@@ -758,7 +799,7 @@ def _reconstruct_from_vector_dxf(
         "feature_dim_graph": fdg,
         "missing_info": missing_info,
         "views_present": views_present,
-        "view_bounds_map": {},
+        "view_bounds_map": _build_dxf_view_bounds_map(parsed, front_v, top_v, side_v),
     }
     return _attach_dxf_drawing_ir(built_res, extracted_dims, unit, projection)
 
