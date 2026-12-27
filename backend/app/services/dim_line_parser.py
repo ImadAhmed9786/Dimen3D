@@ -25,15 +25,23 @@ logger = logging.getLogger(__name__)
 SCALE_CONSISTENCY_MAX_REL = 0.005  # ±0.5% across parsed linear dims
 DIM_CROSSCHECK_TOL_MM = 0.1        # ±0.1 mm parsed value vs measured geometry × scale
 
-_NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?)$")
+_NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?|\.\d+)$")
 _HOLE_CALLOUT_RE = re.compile(
-    r"(?:(\d+)\s*[x×X\-]\s*)?(?:Ø|ø|∅|Φ|φ|⌀|DIA\.?)\s*(\d+(?:[.,]\d+)?)"
+    r"(?:(\d+)\s*[x×X\-]\s*)?(?:Ø|ø|∅|Φ|φ|⌀|DIA\.?)\s*(\d+(?:[.,]\d+)?|\.\d+)"
     r"(?:\s*(THRU(?:\s+ALL)?|THROUGH))?"
-    r"(?:\s*(?:↧|DEPTH|DP\.?)\s*(\d+(?:[.,]\d+)?))?",
+    r"(?:\s*(?:↧|DEPTH|DP\.?)\s*(\d+(?:[.,]\d+)?|\.\d+))?",
     re.IGNORECASE,
 )
 _RADIUS_RE = re.compile(
-    r"\bR\s*(\d+(?:[.,]\d+)?)(?:\s*(TYP\.?))?(?:\s*(\d+)\s*[x×X])?",
+    r"\bR\s*(\d+(?:[.,]\d+)?|\.\d+)(?:\s*(TYP\.?))?(?:\s*(\d+)\s*[x×X])?",
+    re.IGNORECASE,
+)
+_THICKNESS_NOTE_RE = re.compile(
+    r"^\s*(\d+(?:[.,]\d+)?|\.\d+)\s*(THK|THICK|WALL|FLOOR)(?:\s+TYP\.?)?\s*$",
+    re.IGNORECASE,
+)
+_KEYWAY_NOTE_RE = re.compile(
+    r"\bKEYWAY\s+(\d+(?:[.,]\d+)?)\s*(?:MM\s*)?WIDE",
     re.IGNORECASE,
 )
 _CHAMFER_RE = re.compile(
@@ -168,7 +176,8 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
             continue
         ti, tj = arrows[i]["tip"], arrows[j]["tip"]
         mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
-        # Find nearest bare numeric text near the dimension-line midpoint
+        # Find nearest bare numeric text strictly near the dimension-line axis/midpoint.
+        # Only accept outside-tip text on genuinely narrow spans (<= 40 pt) where text can't fit inside!
         best_ci = None
         best_d = 1e9
         for ci, c in enumerate(callouts):
@@ -177,14 +186,24 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
             s_clean = c["text"].strip()
             if not _NUM_RE.match(s_clean):
                 continue
+            # Perpendicular distance from the dimension line axis (H -> delta Y, V -> delta X)
+            perp = abs(c["cy"] - my) if axis == "H" else abs(c["cx"] - mx)
+            if perp > 18.0:
+                continue
             d_pt = math.hypot(c["cx"] - mx, c["cy"] - my)
-            # Also accept offset text just outside extension line for narrow features (e.g. '10' beside thin front view!)
-            d_tip = min(math.hypot(c["cx"] - ti[0], c["cy"] - ti[1]), math.hypot(c["cx"] - tj[0], c["cy"] - tj[1]))
-            d_eff = min(d_pt, d_tip + 8.0)
-            limit = max(32.0, span_pt * 0.48) if d_pt < d_tip + 8.0 else 42.0
-            if d_eff <= limit and d_eff < best_d:
-                best_d = d_eff
-                best_ci = ci
+            # Inside-midpoint match: text lies close to the center of the span
+            along_off = abs(c["cx"] - mx) if axis == "H" else abs(c["cy"] - my)
+            if along_off <= max(18.0, span_pt * 0.28):
+                d_eff = d_pt
+                if d_eff < best_d:
+                    best_d = d_eff
+                    best_ci = ci
+            elif span_pt <= 42.0:
+                # Narrow feature: allow offset text just outside one extension line
+                d_tip = min(math.hypot(c["cx"] - ti[0], c["cy"] - ti[1]), math.hypot(c["cx"] - tj[0], c["cy"] - tj[1]))
+                if d_tip <= 32.0 and (d_tip + 10.0) < best_d:
+                    best_d = d_tip + 10.0
+                    best_ci = ci
         if best_ci is not None:
             used_arrows.add(i)
             used_arrows.add(j)
@@ -229,26 +248,60 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
             consumed_idxs.add(ci)
             continue
 
-        m_h = _HOLE_CALLOUT_RE.search(txt)
-        if m_h:
-            qty = int(m_h.group(1)) if m_h.group(1) else 1
-            diam_raw = _to_float(m_h.group(2))
-            thru = bool(m_h.group(3))
-            dp_raw = _to_float(m_h.group(4)) if m_h.group(4) else None
-            if diam_raw > 0.05:
+        m_hs = list(_HOLE_CALLOUT_RE.finditer(txt))
+        if m_hs:
+            for m_h in m_hs:
+                qty = int(m_h.group(1)) if m_h.group(1) else 1
+                diam_raw = _to_float(m_h.group(2))
+                thru = bool(m_h.group(3))
+                dp_raw = _to_float(m_h.group(4)) if m_h.group(4) else None
+                if diam_raw > 0.05:
+                    leader_callouts.append({
+                        "kind": "diameter",
+                        "quantity": qty,
+                        "value_raw": diam_raw,
+                        "value_mm": round(diam_raw * unit_factor, 4),
+                        "thru": thru,
+                        "depth_mm": round(dp_raw * unit_factor, 4) if dp_raw is not None else None,
+                        "raw_text": m_h.group(0).strip(),
+                        "view_type": _nearest_view_type(c["cx"], c["cy"], views),
+                        "bbox": c["bbox"],
+                    })
+            consumed_idxs.add(ci)
+            continue
+
+        m_thk = _THICKNESS_NOTE_RE.match(txt)
+        if m_thk:
+            t_raw = _to_float(m_thk.group(1))
+            kw = m_thk.group(2).upper()
+            kind = "wall_thickness" if kw == "WALL" else ("floor_thickness" if kw == "FLOOR" else "thickness")
+            if t_raw > 0.05:
                 leader_callouts.append({
-                    "kind": "diameter",
-                    "quantity": qty,
-                    "value_raw": diam_raw,
-                    "value_mm": round(diam_raw * unit_factor, 4),
-                    "thru": thru,
-                    "depth_mm": round(dp_raw * unit_factor, 4) if dp_raw is not None else None,
+                    "kind": kind,
+                    "quantity": 1,
+                    "value_raw": t_raw,
+                    "value_mm": round(t_raw * unit_factor, 4),
                     "raw_text": txt,
                     "view_type": _nearest_view_type(c["cx"], c["cy"], views),
                     "bbox": c["bbox"],
                 })
                 consumed_idxs.add(ci)
                 continue
+
+        m_kw = _KEYWAY_NOTE_RE.search(txt)
+        if m_kw:
+            kw_raw = _to_float(m_kw.group(1))
+            leader_callouts.append({
+                "kind": "keyway",
+                "quantity": 1,
+                "value_raw": kw_raw,
+                "value_mm": round(kw_raw * unit_factor, 4),
+                "raw_text": txt,
+                "view_type": _nearest_view_type(c["cx"], c["cy"], views),
+                "bbox": c["bbox"],
+            })
+            consumed_idxs.add(ci)
+            continue
 
         m_r = _RADIUS_RE.search(txt)
         if m_r:

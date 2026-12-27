@@ -488,23 +488,69 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
             v["classification_source"] = "projection_alignment"
         views.append(v)
 
-    # Fallback classification for unlabeled views by shared X/Y projection alignment & relative position
+    # Fallback classification for unlabeled views by shared X/Y projection alignment FIRST
+    # (so unaligned isometric views never hijack 'front' just by having a large bbox!)
+    # Only consider substantive views (>= 25 pt) as alignment peers, and respect already-assigned `used_types`!
     unlabeled = [v for v in views if v["view_type"] is None]
-    if unlabeled and not any(v["view_type"] == "front" for v in views):
-        # Largest unlabeled view in upper-left/center is primary plan/front view
-        unlabeled.sort(key=lambda v: v["w"] * v["h"], reverse=True)
-        primary = unlabeled[0]
-        primary["view_type"] = "top" if primary["circles"] else "front"
-        for other in unlabeled[1:]:
-            if abs(other["w"] - primary["w"]) / max(primary["w"], 1.0) <= 0.08 and abs(other["cx"] - primary["cx"]) <= max(primary["w"] * 0.15, 25.0):
-                other["view_type"] = "front" if primary["view_type"] == "top" else "top"
-            elif abs(other["h"] - primary["h"]) / max(primary["h"], 1.0) <= 0.08 and abs(other["cy"] - primary["cy"]) <= max(primary["h"] * 0.15, 25.0):
-                other["view_type"] = "side"
-            elif other["cx"] > pw * 0.58 and other["cy"] < ph * 0.65:
-                other["view_type"] = "isometric"
-                excluded_boxes.append({"kind": "isometric_view", "bbox": other["bbox"]})
+    if unlabeled:
+        big_unlabeled = [v for v in unlabeled if max(v["w"], v["h"]) >= 25.0]
+        def _align_peers(v: Dict[str, Any]) -> Tuple[int, float]:
+            peers = 0
+            for o in big_unlabeled:
+                if o is v:
+                    continue
+                same_x = abs(o["w"] - v["w"]) / max(v["w"], o["w"], 1.0) <= 0.06 and abs(o["cx"] - v["cx"]) <= max(v["w"] * 0.12, 20.0)
+                same_y = abs(o["h"] - v["h"]) / max(v["h"], o["h"], 1.0) <= 0.06 and abs(o["cy"] - v["cy"]) <= max(v["h"] * 0.12, 20.0)
+                if same_x or same_y:
+                    peers += 1
+            return (peers, v["w"] * v["h"])
+
+        if not any(v["view_type"] in ("front", "top") for v in views) and big_unlabeled:
+            aligned_candidates = [v for v in big_unlabeled if _align_peers(v)[0] > 0]
+            if aligned_candidates:
+                primary = max(aligned_candidates, key=lambda v: (_align_peers(v)[0], len(v["circles"]), v["w"] * v["h"]))
             else:
-                other["view_type"] = "detail"
+                primary = max(big_unlabeled, key=lambda v: v["w"] * v["h"])
+            primary_vt = "top" if primary["circles"] and "top" not in used_types else ("front" if "front" not in used_types else "detail")
+            primary["view_type"] = primary_vt
+            if primary_vt in ("top", "front", "side"):
+                used_types.add(primary_vt)
+            for other in unlabeled:
+                if other is primary:
+                    continue
+                if max(other["w"], other["h"]) < 25.0:
+                    other["view_type"] = "detail"
+                    continue
+                same_x = abs(other["w"] - primary["w"]) / max(primary["w"], 1.0) <= 0.08 and abs(other["cx"] - primary["cx"]) <= max(primary["w"] * 0.15, 25.0)
+                same_y = abs(other["h"] - primary["h"]) / max(primary["h"], 1.0) <= 0.08 and abs(other["cy"] - primary["cy"]) <= max(primary["h"] * 0.15, 25.0)
+                alt_vt = "front" if primary["view_type"] == "top" else "top"
+                if same_x and alt_vt not in used_types:
+                    other["view_type"] = alt_vt
+                    used_types.add(alt_vt)
+                elif same_y and "side" not in used_types:
+                    other["view_type"] = "side"
+                    used_types.add("side")
+                elif not same_x and not same_y and other["cx"] > pw * 0.45 and other["cy"] < ph * 0.65 and not other["circles"]:
+                    other["view_type"] = "isometric"
+                    excluded_boxes.append({"kind": "isometric_view", "bbox": other["bbox"]})
+                elif not same_x and not same_y and aligned_candidates and other["w"] * other["h"] > primary["w"] * primary["h"] * 0.6:
+                    other["view_type"] = "isometric"
+                    excluded_boxes.append({"kind": "isometric_view", "bbox": other["bbox"]})
+                else:
+                    other["view_type"] = "detail"
+        else:
+            # Partially labeled sheet: assign remaining missing standard types cleanly without duplicates!
+            for v in unlabeled:
+                if max(v["w"], v["h"]) < 25.0:
+                    v["view_type"] = "detail"
+                    continue
+                for cand_vt in ("front", "top", "side"):
+                    if cand_vt not in used_types:
+                        v["view_type"] = cand_vt
+                        used_types.add(cand_vt)
+                        break
+                else:
+                    v["view_type"] = "detail"
         views = [v for v in views if v["view_type"] != "isometric"]
 
     # Strip heavy seg lists when serializing summary, keep them internally for Step 2 dim_line_parser
