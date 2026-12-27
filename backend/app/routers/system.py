@@ -10,6 +10,23 @@ from app.models import AppSetting
 from app.schemas import SettingsUpdate
 
 router = APIRouter(prefix="/api/system", tags=["System"])
+health_router = APIRouter(prefix="/api/health", tags=["Health"])
+
+
+def _build_capabilities_payload() -> dict:
+    caps = detect_capabilities()
+    caps["supported_input_formats"] = sorted(ALLOWED_EXTENSIONS)
+    caps["max_upload_mb"] = settings.max_upload_bytes // (1024 * 1024)
+    ocr_active = bool(caps.get("ocr", {}).get("tesseract_available"))
+    dwg_active = bool(caps.get("dwg_converter", {}).get("available"))
+    brep_active = bool(caps.get("cad_kernel", {}).get("available"))
+    caps["summary"] = {
+        "ocr": ocr_active,
+        "dwg_conversion": dwg_active,
+        "brep_export": brep_active,
+        "overall_status": "healthy" if (brep_active and ocr_active) else ("degraded" if brep_active else "unhealthy"),
+    }
+    return caps
 
 
 @router.get("/health")
@@ -24,10 +41,13 @@ def health_check():
 
 @router.get("/capabilities")
 def get_capabilities():
-    caps = detect_capabilities()
-    caps["supported_input_formats"] = sorted(ALLOWED_EXTENSIONS)
-    caps["max_upload_mb"] = settings.max_upload_bytes // (1024 * 1024)
-    return caps
+    return _build_capabilities_payload()
+
+
+@health_router.get("/capabilities")
+def health_capabilities():
+    """Production readiness probe reporting OCR, DWG conversion, and B-Rep kernel health."""
+    return _build_capabilities_payload()
 
 
 @router.get("/settings")

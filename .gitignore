@@ -16,6 +16,7 @@ backend/data/verified_solids/
 backend/data/temp/
 backend/data/blind_benchmark/
 backend/data/universal_benchmark/
+backend/data/honest_benchmark/
 backend/data/selftest_*.json
 backend/data/app_window_profile/
 backend/data/*.db

@@ -52,6 +52,59 @@ def _binarize_ink(gray_roi: np.ndarray) -> np.ndarray:
     return binary
 
 
+def _has_periodic_parallel_hatch(binary: np.ndarray) -> Tuple[bool, int, float]:
+    """Distinguish true periodic parallel ANSI/ISO 45° section hatching from single isometric edges or arrows!
+
+    Samples parallel diagonal crossings along horizontal & vertical scanlines over the 45°/135°
+    morphologically extracted lines. Real cross-hatching produces >= 4 evenly spaced ink runs on
+    multiple adjacent rows (low spacing coefficient of variation). A shaded 3D bracket edge gives 1–2 runs.
+    """
+    import cv2
+
+    h, w = binary.shape[:2]
+    if h < 24 or w < 24:
+        return False, 0, 1.0
+    b_conn = cv2.dilate(binary, np.ones((3, 3), dtype=np.uint8), iterations=1)
+    klen = max(9, min(13, int(min(h, w) * 0.04)))
+    if klen % 2 == 0:
+        klen += 1
+    k45 = np.zeros((klen, klen), dtype=np.uint8)
+    k135 = np.zeros((klen, klen), dtype=np.uint8)
+    for i in range(klen):
+        k45[klen - 1 - i, i] = 1
+        k135[i, i] = 1
+    hatch_lines = cv2.bitwise_or(
+        cv2.morphologyEx(b_conn, cv2.MORPH_OPEN, k45),
+        cv2.morphologyEx(b_conn, cv2.MORPH_OPEN, k135),
+    )
+    if int(np.count_nonzero(hatch_lines)) < 120:
+        return False, 0, 1.0
+
+    # Measure alternating ink-run counts and spacing regularity across 24 horizontal scanlines
+    # (catches thin upper/lower hatched cylinder walls around a wide hollow bore!)
+    run_counts: List[int] = []
+    cvs: List[float] = []
+    for y in np.linspace(int(h * 0.06), int(h * 0.94), 24).astype(int):
+        row = (hatch_lines[y, :] > 0).astype(np.int8)
+        starts = np.where(np.diff(np.concatenate(([0], row, [0]))) == 1)[0]
+        if len(starts) >= 4:
+            run_counts.append(int(len(starts)))
+            gaps = np.diff(starts).astype(np.float64)
+            mean_g = float(np.mean(gaps))
+            if mean_g >= 3.0:
+                cvs.append(float(np.std(gaps)) / mean_g)
+    if len(run_counts) < 3:
+        return False, max(run_counts, default=0), 1.0
+    med_runs = int(round(float(np.median(run_counts))))
+    med_cv = float(np.median(cvs)) if cvs else 1.0
+    # True engineering hatching: >= 5 parallel runs (or >= 4 with very tight spacing) on >= 3 scanlines
+    is_periodic = bool(
+        (med_runs >= 5 and med_cv <= 0.58)
+        or (med_runs >= 4 and med_cv <= 0.35)
+    )
+    return is_periodic, med_runs, round(med_cv, 3)
+
+
 def _detect_hatch_mask(binary: np.ndarray) -> Tuple[np.ndarray, float]:
     """Detect diagonal 45° / 135° section-hatching regions inside a view crop."""
     import cv2
@@ -179,8 +232,13 @@ def extract_section_profile(
     section_bounds: Optional[Dict[str, Any]],
     explicit_dims: List[Dict[str, Any]],
     scale_mm_per_px: Optional[float] = None,
+    has_circular_companion: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """Recover a real stepped cylindrical (axial, r_in, r_out) profile from a hatched section view."""
+    """Recover a real stepped cylindrical (axial, r_in, r_out) profile from a hatched section view.
+
+    Strict evidence gate: refuses to revolve asymmetric prismatic silhouettes that have NEITHER
+    true periodic parallel section hatching NOR a companion circular orthographic view!
+    """
     import cv2
 
     cropped = _crop_gray(image_path, section_bounds)
@@ -189,12 +247,29 @@ def extract_section_profile(
     gray_roi, _ = cropped
     binary = _binarize_ink(gray_roi)
     wall_mask, hatch_ratio = _detect_hatch_mask(binary)
+    is_periodic_hatch, hatch_runs, hatch_cv = _has_periodic_parallel_hatch(binary)
+    wm_ok_area = int(np.count_nonzero(wall_mask)) >= int(binary.size * 0.015)
+    _, _, wm_sym = _find_best_symmetry_axis(wall_mask) if wm_ok_area else ("X", 0, 0.0)
 
-    # Use hatched wall mask if strong enough; otherwise fall back to solid binary outline
-    use_hatch = int(np.count_nonzero(wall_mask)) >= int(binary.size * 0.015) and hatch_ratio >= 0.05
+    # Use hatched wall mask when truly hatched (periodic parallel stripes, dense cross-hatch, OR
+    # high bilateral mirror symmetry on the extracted diagonal-hatch wall mask itself!).
+    use_hatch = bool(
+        wm_ok_area
+        and hatch_ratio >= 0.05
+        and (is_periodic_hatch or hatch_ratio >= 0.16 or wm_sym >= 0.72)
+    )
     profile_mask = wall_mask if use_hatch else cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=1)
 
     axis_name, axis_pos, sym_score = _find_best_symmetry_axis(profile_mask)
+    # Anti-garbage gate: NEVER revolve an asymmetric view without true section hatching or circular companion!
+    if not use_hatch and not has_circular_companion and sym_score < 0.72:
+        logger.info("Rejected revolve candidate: no periodic hatch (runs=%s, cv=%s) and low symmetry (%.2f).", hatch_runs, hatch_cv, sym_score)
+        return None
+    # True periodic parallel hatching (e.g. Section A-A of a housing with bottom mounting feet!) may have lower global symmetry
+    min_sym_hatch = 0.44 if (is_periodic_hatch and hatch_runs >= 6 and hatch_cv <= 0.50) else 0.65
+    if not has_circular_companion and sym_score < min_sym_hatch:
+        logger.info("Rejected revolve candidate: bilateral symmetry %.2f < %.2f.", sym_score, min_sym_hatch)
+        return None
     if axis_name == "Z":
         # Rotate so revolution axis runs horizontally along columns for unified slicing
         work = cv2.rotate(profile_mask, cv2.ROTATE_90_COUNTERCLOCKWISE)
@@ -317,6 +392,9 @@ def extract_section_profile(
     return {
         "axis": axis_name,
         "use_hatch": use_hatch,
+        "is_periodic_hatch": is_periodic_hatch,
+        "hatch_runs": hatch_runs,
+        "hatch_cv": hatch_cv,
         "hatch_ratio": hatch_ratio,
         "symmetry_score": sym_score,
         "scale_mm_per_px": round(float(mm_per_px), 5),

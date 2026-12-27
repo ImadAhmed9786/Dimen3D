@@ -1,0 +1,27 @@
+services:
+  dimen3d:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: dimen3d-api:beta
+    container_name: dimen3d-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      DIMEN3D_JWT_SECRET: ${DIMEN3D_JWT_SECRET:-change-me-in-production-to-a-long-random-secret}
+      DIMEN3D_DEFAULT_UNITS: mm
+      DIMEN3D_DEFAULT_PROJECTION: third_angle
+      DIMEN3D_CORS_ORIGINS: '["http://localhost:8000","http://127.0.0.1:8000","http://localhost:5173"]'
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    volumes:
+      - dimen3d_data:/app/backend/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health/capabilities"]
+      interval: 30s
+      timeout: 8s
+      start_period: 25s
+      retries: 3
+
+volumes:
+  dimen3d_data:

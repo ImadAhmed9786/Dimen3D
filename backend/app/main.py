@@ -11,7 +11,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.config import WORKSPACE_DIR, settings
 from app.database import init_db
-from app.routers import conversions, dashboard, exports, projects, system
+from app.routers import auth, conversions, dashboard, exports, projects, system
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,6 +44,8 @@ app.add_middleware(
 )
 
 app.include_router(system.router)
+app.include_router(system.health_router)
+app.include_router(auth.router)
 app.include_router(dashboard.router)
 app.include_router(projects.router)
 app.include_router(conversions.router)

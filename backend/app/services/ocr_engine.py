@@ -129,12 +129,43 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
     seen_tokens: set[str] = set()
     orig_h, orig_w = img.shape[:2]
     max_ocr_dim = 1400.0 if fast_mode else 1800.0
-    scale = min(1.0, max_ocr_dim / float(max(orig_h, orig_w)))
-    work = cv2.resize(img, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA) if scale < 1.0 else img
+    if max(orig_h, orig_w) < 600:
+        scale = min(3.0, 900.0 / float(max(orig_h, orig_w, 1)))
+        work = cv2.resize(img, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_CUBIC)
+    elif max(orig_h, orig_w) > max_ocr_dim:
+        scale = max_ocr_dim / float(max(orig_h, orig_w))
+        work = cv2.resize(img, (int(orig_w * scale), int(orig_h * scale)), interpolation=cv2.INTER_AREA)
+    else:
+        scale = 1.0
+        work = img
     inv_scale = 1.0 / scale
     h, w = work.shape[:2]
+    # Prepare an optional HSV-darkened copy (blackens saturated green/red/blue CAD annotations) for a
+    # supplementary pass ONLY — keeping `work` untouched avoids merging digits into green extension lines!
+    color_boost_work = None
+    try:
+        hsv = cv2.cvtColor(work, cv2.COLOR_BGR2HSV)
+        colored_ink = (hsv[:, :, 1] >= 75) & (hsv[:, :, 2] >= 75)
+        if int(np.count_nonzero(colored_ink)) >= 120:
+            color_boost_work = work.copy()
+            color_boost_work[colored_ink] = (0, 0, 0)
+        g_chk = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+        if float(np.std(g_chk)) < 32.0:
+            clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+            g_enh = clahe.apply(g_chk)
+            work = cv2.cvtColor(g_enh, cv2.COLOR_GRAY2BGR)
+    except Exception:
+        pass
 
-    def _add(txt: str, x: float, y: float, score: float, layer: str, check_bounds: bool = True) -> None:
+    def _add(
+        txt: str,
+        x: float,
+        y: float,
+        score: float,
+        layer: str,
+        check_bounds: bool = True,
+        bbox_px: Optional[Dict[str, int]] = None,
+    ) -> None:
         norm = txt.replace(" ", "").upper()
         if not norm:
             return
@@ -144,13 +175,27 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
         if layer != "rapidocr_0" and key in seen_tokens:
             return
         seen_tokens.add(key)
-        results.append({
+        rec: Dict[str, Any] = {
             "text": txt,
             "x": int(round(x * inv_scale)),
             "y": int(round(y * inv_scale)),
             "confidence": round(score, 2),
             "layer": layer,
-        })
+        }
+        if bbox_px:
+            rec["bbox_px"] = {
+                "x": int(round(bbox_px["x"] * inv_scale)),
+                "y": int(round(bbox_px["y"] * inv_scale)),
+                "w": max(8, int(round(bbox_px["w"] * inv_scale))),
+                "h": max(8, int(round(bbox_px["h"] * inv_scale))),
+            }
+        results.append(rec)
+
+    def _box_to_rect(box: Any, div_scale: float = 1.0) -> Dict[str, int]:
+        xs = [float(p[0]) / div_scale for p in box]
+        ys = [float(p[1]) / div_scale for p in box]
+        x0, y0 = min(xs), min(ys)
+        return {"x": int(round(x0)), "y": int(round(y0)), "w": max(8, int(round(max(xs) - x0))), "h": max(8, int(round(max(ys) - y0)))}
 
     # Pass 1: 0° upright (use_cls=False skips redundant direction-classifier model — ~2x faster!)
     try:
@@ -158,14 +203,44 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
         if res0:
             for item in res0:
                 box, txt, score = item[0], str(item[1]).strip(), float(item[2])
-                if txt and score >= 0.45:
+                min_s = 0.35 if re.search(r"\d", txt) else 0.45
+                if txt and score >= min_s:
                     cx = sum(p[0] for p in box) / 4.0
                     cy = sum(p[1] for p in box) / 4.0
-                    _add(txt, cx, cy, score, "rapidocr_0", check_bounds=True)
+                    _add(txt, cx, cy, score, "rapidocr_0", check_bounds=True, bbox_px=_box_to_rect(box))
     except Exception as exc:
         logger.warning("RapidOCR pass 0 failed: %s", exc)
 
-    # Pass 2: 90° clockwise (catches vertical dims; use_cls=False skips redundant classifier)
+    # Supplementary pass on HSV-darkened colored CAD annotations (never loses original upright readings!)
+    if color_boost_work is not None and not fast_mode:
+        try:
+            res_cb, _ = engine(color_boost_work, use_cls=False)
+            if res_cb:
+                for item in res_cb:
+                    box, txt, score = item[0], str(item[1]).strip(), float(item[2])
+                    if txt and score >= 0.40 and re.search(r"\d", txt):
+                        cx = sum(p[0] for p in box) / 4.0
+                        cy = sum(p[1] for p in box) / 4.0
+                        _add(txt, cx, cy, score, "rapidocr_color", check_bounds=True, bbox_px=_box_to_rect(box))
+        except Exception as exc:
+            logger.warning("RapidOCR color-boost pass failed: %s", exc)
+
+    # Retry pass on 2× upscaled image when thin anti-aliased CAD fonts yielded < 2 numeric callouts
+    if sum(1 for r in results if re.search(r"\d", r.get("text", ""))) < 2 and max(h, w) <= 1600:
+        try:
+            up = cv2.resize(work, (int(w * 1.8), int(h * 1.8)), interpolation=cv2.INTER_CUBIC)
+            res_up, _ = engine(up, use_cls=False)
+            if res_up:
+                for item in res_up:
+                    box, txt, score = item[0], str(item[1]).strip(), float(item[2])
+                    if txt and score >= 0.38 and re.search(r"\d", txt):
+                        cx = (sum(p[0] for p in box) / 4.0) / 1.8
+                        cy = (sum(p[1] for p in box) / 4.0) / 1.8
+                        _add(txt, cx, cy, score, "rapidocr_up", check_bounds=False, bbox_px=_box_to_rect(box, 1.8))
+        except Exception as exc:
+            logger.warning("RapidOCR upscale retry failed: %s", exc)
+
+    # Pass 2: 90° clockwise (catches vertical dims; map rotated box back into upright image coords!)
     try:
         rot = cv2.rotate(work, cv2.ROTATE_90_CLOCKWISE)
         res90, _ = engine(rot, use_cls=False)
@@ -173,9 +248,14 @@ def _ocr_with_rapidocr(image_path: Path, fast_mode: bool = False) -> List[Dict[s
             for item in res90:
                 box, txt, score = item[0], str(item[1]).strip(), float(item[2])
                 if txt and score >= 0.55 and re.match(r"^(?:\d+-)?[Ø∅øORrCcMm\d\.\s±x×°\"'-]{1,14}$", txt):
-                    rcx = sum(p[0] for p in box) / 4.0
-                    rcy = sum(p[1] for p in box) / 4.0
-                    _add(txt, rcy, h - rcx, score, "rapidocr_90", check_bounds=True)
+                    # Inverse of ROTATE_90_CLOCKWISE: (rx, ry) -> (ry, h - rx)
+                    orig_pts = [(float(p[1]), float(h) - float(p[0])) for p in box]
+                    rcx = sum(p[0] for p in orig_pts) / 4.0
+                    rcy = sum(p[1] for p in orig_pts) / 4.0
+                    xs_o = [p[0] for p in orig_pts]
+                    ys_o = [p[1] for p in orig_pts]
+                    b90 = {"x": int(round(min(xs_o))), "y": int(round(min(ys_o))), "w": max(8, int(round(max(xs_o) - min(xs_o)))), "h": max(8, int(round(max(ys_o) - min(ys_o))))}
+                    _add(txt, rcx, rcy, score, "rapidocr_90", check_bounds=True, bbox_px=b90)
     except Exception as exc:
         logger.warning("RapidOCR pass 90 failed: %s", exc)
 
@@ -226,8 +306,14 @@ def run_ocr_on_image(image_path: Path, fast_mode: bool = False) -> List[Dict[str
                 if txt and conf >= 35:
                     results.append({
                         "text": txt,
-                        "x": int(data["left"][i]),
-                        "y": int(data["top"][i]),
+                        "x": int(data["left"][i]) + int(data["width"][i]) // 2,
+                        "y": int(data["top"][i]) + int(data["height"][i]) // 2,
+                        "bbox_px": {
+                            "x": int(data["left"][i]),
+                            "y": int(data["top"][i]),
+                            "w": max(8, int(data["width"][i])),
+                            "h": max(8, int(data["height"][i])),
+                        },
                         "confidence": round(conf / 100.0, 2),
                         "layer": "tesseract",
                     })
@@ -249,6 +335,7 @@ def extract_dimensions_from_texts(
     seen_keys: set[tuple] = set()
 
     for item in texts:
+        prev_len = len(dims)
         raw = str(item.get("text", "")).strip()
         if not raw or len(raw) > 80:
             continue
@@ -297,9 +384,8 @@ def extract_dimensions_from_texts(
             })
             continue
 
-        # Diameter
-        m = _PATTERNS[0][1].search(cleaned_raw)
-        if m:
+        # Diameter(s) — use finditer so compound labels like "Ø132 OD  Ø52 BORE" extract ALL diameters!
+        for m in _PATTERNS[0][1].finditer(cleaned_raw):
             count = m.group(1)
             val = float(m.group(2))
             unit = _normalize_unit(m.group(3), default_unit)
@@ -325,9 +411,12 @@ def extract_dimensions_from_texts(
                 matched = True
 
         # Radius / Fillet
-        if not matched:
-            m = _PATTERNS[1][1].search(cleaned_raw)
-            if m and re.match(r"^(?:\d+\s*[-x×X]\s*)?(?:R|RAD|RADIUS)\s*\d", cleaned_raw, re.IGNORECASE):
+        if not matched or re.search(r"\bR\s*\d", cleaned_raw, re.IGNORECASE):
+            for m in _PATTERNS[1][1].finditer(cleaned_raw):
+                # Avoid matching 'R' inside words like 'BORE' or 'DRILL'
+                st = m.start()
+                if st > 0 and cleaned_raw[st - 1].isalpha():
+                    continue
                 count = m.group(1)
                 val = float(m.group(2))
                 unit = _normalize_unit(m.group(3), default_unit)
@@ -353,7 +442,7 @@ def extract_dimensions_from_texts(
                     matched = True
 
         # Chamfer
-        if not matched:
+        if not matched or re.search(r"\b(?:C\s*\d|CHAMFER)", cleaned_raw, re.IGNORECASE):
             m = _PATTERNS[2][1].search(cleaned_raw)
             if m:
                 val = float(m.group(1) or m.group(2) or m.group(3))
@@ -377,7 +466,7 @@ def extract_dimensions_from_texts(
                     matched = True
 
         # Thread
-        if not matched:
+        if not matched or re.search(r"\bM\d", cleaned_raw):
             m = _PATTERNS[3][1].search(cleaned_raw)
             if m:
                 val = float(m.group(1))
@@ -399,7 +488,7 @@ def extract_dimensions_from_texts(
                     matched = True
 
         # Angle
-        if not matched:
+        if not matched or "°" in cleaned_raw or "deg" in cleaned_raw.lower():
             m = _PATTERNS[4][1].search(cleaned_raw)
             if m:
                 val = float(m.group(1))
@@ -419,27 +508,34 @@ def extract_dimensions_from_texts(
                     })
                     matched = True
 
-        # Linear with explicit unit
-        if not matched:
-            m = _PATTERNS[5][1].search(cleaned_raw)
-            if m:
-                val = float(m.group(1))
-                unit = _normalize_unit(m.group(2), default_unit)
-                tol = m.group(3).replace(" ", "") if m.group(3) else None
-                if 0.1 <= val <= 10000:
-                    raw_l = cleaned_raw.lower()
-                    kind = "unknown"
-                    label = "Linear Dimension"
-                    if "len" in raw_l or raw_l.startswith("l"):
-                        kind, label = "length", "Length"
-                    elif "wid" in raw_l or raw_l.startswith("w"):
-                        kind, label = "width", "Width"
-                    elif "thk" in raw_l or "thick" in raw_l:
-                        kind, label = "wall_thickness", "Thickness"
-                    elif "hei" in raw_l or raw_l.startswith("h"):
-                        kind, label = "height", "Height"
-                    elif "dep" in raw_l:
-                        kind, label = "hole_depth", "Depth"
+        # Linear with explicit unit — inspect role word IMMEDIATELY FOLLOWING the number first
+        # (never reach backwards across another dimension like "90 mm LENGTH  50 mm WIDTH"!)
+        for m in _PATTERNS[5][1].finditer(cleaned_raw):
+            val = float(m.group(1))
+            unit = _normalize_unit(m.group(2), default_unit)
+            tol = m.group(3).replace(" ", "") if m.group(3) else None
+            if 0.1 <= val <= 10000:
+                after_raw = cleaned_raw[m.end():m.end() + 16]
+                # Truncate trailing context before the next numeric dimension token
+                after_ctx = re.split(r"\d", after_raw, maxsplit=1)[0].lower()
+                before_raw = cleaned_raw[max(0, m.start() - 14):m.start()]
+                before_ctx = re.split(r"\d", before_raw)[-1].lower()
+                ctx = after_ctx.strip() or before_ctx.strip()
+                kind = "unknown"
+                label = "Linear Dimension"
+                if "len" in ctx:
+                    kind, label = "length", "Length"
+                elif "wid" in ctx:
+                    kind, label = "width", "Width"
+                elif "thk" in ctx or "thick" in ctx:
+                    kind, label = "wall_thickness", "Thickness"
+                elif "hei" in ctx:
+                    kind, label = "height", "Height"
+                elif "dep" in ctx or "pocket" in ctx:
+                    kind, label = "hole_depth", "Depth"
+                key = ("linear", kind, round(val, 3), unit)
+                if key not in seen_keys:
+                    seen_keys.add(key)
                     dims.append({
                         "id": uuid.uuid4().hex[:8],
                         "label": label,
@@ -453,7 +549,7 @@ def extract_dimensions_from_texts(
                         "verified": False,
                         "notes": None,
                     })
-                    matched = True
+                matched = True
 
         # Standalone number (common inside DXF/PDF/raster dimension callouts)
         if not matched:
@@ -484,6 +580,17 @@ def extract_dimensions_from_texts(
                             ),
                         })
 
+        # Attach original pixel coordinates & bounding box onto every dimension extracted from this token!
+        for d in dims[prev_len:]:
+            if item.get("x") is not None and d.get("x") is None:
+                d["x"] = item["x"]
+            if item.get("y") is not None and d.get("y") is None:
+                d["y"] = item["y"]
+            if item.get("bbox_px") and not d.get("bbox_px"):
+                d["bbox_px"] = item["bbox_px"]
+            if item.get("view") and not d.get("view"):
+                d["view"] = item["view"]
+
     # Outlier guard for OCR: flag glued numbers like "1025" (from stacked "10" + "25")
     if source == "explicit_ocr" and len(dims) >= 4:
         vals = sorted(float(d["value"]) for d in dims if d["unit"] != "deg")
@@ -497,3 +604,42 @@ def extract_dimensions_from_texts(
                 )
 
     return dims
+
+
+def detect_unrecognised_annotations(
+    texts: List[Dict[str, Any]],
+    extracted_dims: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Identify unreadable or ambiguous dimension callout tokens to highlight as NEEDS INPUT."""
+    parsed_raws = {str(d.get("raw_text", "")).strip().upper() for d in extracted_dims}
+    ignore_words = re.compile(
+        r"^(front|top|side|left|right|section|sec\.?|view|scale|title|date|sheet|notes?|material|qty|rev|a-a|b-b|c-c|proj|iso|din|mm|in)$",
+        re.IGNORECASE,
+    )
+    ambig_re = re.compile(r"[Ø∅øΦφ±°\?#\*]|^[RrMmCc]\s*[^\d\w]*$|^\d+[^\d\.]+$|^\?\?+$")
+    unrec: List[Dict[str, Any]] = []
+    seen_xy: set[tuple] = set()
+
+    for idx, t in enumerate(texts):
+        raw = str(t.get("text", "")).strip()
+        if not raw or len(raw) > 24 or raw.upper() in parsed_raws or ignore_words.match(raw):
+            continue
+        if not ambig_re.search(raw):
+            continue
+        # Skip plain readable English words containing no dimension symbols
+        if re.fullmatch(r"[A-Za-z\s\-:]+", raw) and len(raw) > 2:
+            continue
+        xy_k = (round(float(t.get("x", 0)) / 10.0), round(float(t.get("y", 0)) / 10.0))
+        if xy_k in seen_xy:
+            continue
+        seen_xy.add(xy_k)
+        unrec.append({
+            "id": f"unrec_{idx + 1}",
+            "text": raw,
+            "x": t.get("x"),
+            "y": t.get("y"),
+            "bbox_px": t.get("bbox_px"),
+            "confidence": round(min(float(t.get("confidence", 0.3)), 0.40), 2),
+            "view": t.get("view") or "front",
+        })
+    return unrec

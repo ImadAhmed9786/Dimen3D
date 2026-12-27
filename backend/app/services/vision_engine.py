@@ -148,10 +148,10 @@ def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, 
                     x_ov = min(a["x"] + a["w"], b["x"] + b["w"]) - max(a["x"], b["x"])
                     if x_ov < min(a["w"], b["w"]) * 0.70:
                         continue
-                    # Adjacent vertically (gap <= 10% of image height)
+                    # Adjacent vertically across hollow section bore (gap <= 24% of image height)
                     top_r, bot_r = (a, b) if a["y"] <= b["y"] else (b, a)
                     y_gap = bot_r["y"] - (top_r["y"] + top_r["h"])
-                    if y_gap > h * 0.10 or y_gap < -h * 0.10:
+                    if y_gap > h * 0.24 or y_gap < -h * 0.10:
                         continue
                     _, ha = _detect_hatch_mask(cleaned[top_r["y"]:top_r["y"] + top_r["h"], top_r["x"]:top_r["x"] + top_r["w"]])
                     _, hb = _detect_hatch_mask(cleaned[bot_r["y"]:bot_r["y"] + bot_r["h"], bot_r["x"]:bot_r["x"] + bot_r["w"]])
@@ -268,16 +268,32 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
         raise ValueError(f"Could not read image at {image_path}")
 
     orig_h, orig_w = img.shape[:2]
+    parser_warnings: List[str] = []
+    # Upscale very low-resolution scans so Hough/contour/OCR still recover clean edges without crashing
+    min_work_dim = 640.0
     max_work_dim = 1400.0
-    scale = min(1.0, max_work_dim / float(max(orig_h, orig_w)))
+    if max(orig_h, orig_w) < min_work_dim:
+        up_scale = min(3.0, min_work_dim / float(max(orig_h, orig_w, 1)))
+        work = cv2.resize(img, (int(round(orig_w * up_scale)), int(round(orig_h * up_scale))), interpolation=cv2.INTER_CUBIC)
+        scale = up_scale
+        parser_warnings.append(
+            f"Low-resolution scan detected ({orig_w}×{orig_h} px); applied {up_scale:.1f}× bicubic enhancement."
+        )
+    elif max(orig_h, orig_w) > max_work_dim:
+        scale = max_work_dim / float(max(orig_h, orig_w))
+        work = cv2.resize(img, (int(round(orig_w * scale)), int(round(orig_h * scale))), interpolation=cv2.INTER_AREA)
+    else:
+        scale = 1.0
+        work = img
     inv_scale = 1.0 / scale
-    work = (
-        cv2.resize(img, (int(round(orig_w * scale)), int(round(orig_h * scale))), interpolation=cv2.INTER_AREA)
-        if scale < 1.0
-        else img
-    )
     h, w = work.shape[:2]
     gray = cv2.cvtColor(work, cv2.COLOR_BGR2GRAY)
+    # Mild unsharp mask if image contrast/variance is very flat (noisy/faded scans)
+    contrast_std = float(np.std(gray))
+    if contrast_std < 28.0:
+        clahe = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(8, 8))
+        gray = clahe.apply(gray)
+        parser_warnings.append("Low-contrast / faded drawing detected; applied CLAHE contrast recovery.")
 
     mean_lum = float(np.mean(gray))
     is_dark_bg = mean_lum < 110
@@ -288,6 +304,10 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
         denoised, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, 21, 10
     )
     cleaned = _strip_border_and_title_block(binary, w, h)
+    if int(np.count_nonzero(cleaned)) < 40:
+        # Fallback to raw binary without aggressive border stripping on sparse/noisy images
+        cleaned = binary
+        parser_warnings.append("Sparse line density detected; retained full frame without border stripping.")
     edges = cv2.Canny(denoised, 50, 150, apertureSize=3)
 
     def _sx(val: float) -> int:
@@ -424,23 +444,24 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
     # 3. Detect distinct orthographic/isometric/section view regions (border & title block stripped!)
     view_regions_raw = _detect_view_regions(cleaned, w, h)
     labeled_views_raw = _classify_view_layout(view_regions_raw, w, h)
-    # Tag ONLY the single best hatched view (preferring larger upper-sheet principal sections over small lower iso thumbnails!)
+    # Tag ONLY the single best TRUE PERIODIC hatched view (never mistaking shaded isometric edges for section hatching!)
     try:
-        from app.services.section_geometry import _detect_hatch_mask
+        from app.services.section_geometry import _detect_hatch_mask, _has_periodic_parallel_hatch
         best_sec_idx, best_score = None, 0.0
         for i, lv in enumerate(labeled_views_raw):
             b = lv.get("bounds")
-            if not b:
+            if not b or lv.get("view_type") == "isometric":
                 continue
             if b["y"] > h * 0.60 and (b["w"] / max(float(b["h"]), 1.0)) > 2.4:
                 continue
             sub = cleaned[b["y"]:b["y"] + b["h"], b["x"]:b["x"] + b["w"]]
             if sub.size > 400:
                 _, hr = _detect_hatch_mask(sub)
-                if hr >= 0.08:
+                is_per, runs, _ = _has_periodic_parallel_hatch(sub)
+                if hr >= 0.08 and (is_per or hr >= 0.22):
                     area_frac = (b["w"] * b["h"]) / max(float(w * h), 1.0)
                     pos_w = 1.25 if (b["y"] + b["h"] * 0.5) < h * 0.55 else 0.65
-                    sc = hr * pos_w * (area_frac ** 0.5)
+                    sc = hr * pos_w * (area_frac ** 0.5) * (1.5 if is_per else 1.0)
                     if sc > best_score:
                         best_score = sc
                         best_sec_idx = i
@@ -497,6 +518,7 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
         "view_regions": view_regions,
         "detected_views_hint": labeled_views,
         "bbox": bbox,
+        "parser_warnings": parser_warnings,
         "counts": {
             "lines": len(lines),
             "visible_lines": len(lines) - hidden_count - center_count - section_count,

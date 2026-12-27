@@ -46,6 +46,9 @@ class Settings(BaseSettings):
         "http://127.0.0.1:4173",
     ]
     database_url: str = f"sqlite:///{DB_PATH.as_posix()}"
+    jwt_secret: str | None = None
+    jwt_expire_hours: int = 72
+    free_signup_credits: int = 3
 
     class Config:
         env_prefix = "DIMEN3D_"
