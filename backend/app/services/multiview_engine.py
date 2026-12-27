@@ -328,17 +328,30 @@ def analyze_multiview(
                     if not any(bp.get("verified") for bp in circular_info["bolt_patterns"]):
                         missing_info.append("Bolt-circle PCD and hole diameters require explicit scale confirmation.")
 
-                suggested["part_type"] = "multiview_feature_graph"
-                suggested["feature_graph"] = fg
-                suggested["hole_pattern_type"] = "none"
-                suggested["hole_pattern_count"] = 0
-                suggested["classification_note"] = (
-                    f"Multi-view CAD feature reconstruction using {len(views_map)} orthographic/section views "
-                    f"({'revolve from section profile' if section_profile else 'prismatic multi-view extrude'}"
-                    f"{' + mounting base/ribs' if fg.get('base_plate') else ''}"
-                    f"{' + bolt circle' if fg.get('bolt_patterns') else ''}). "
-                    "Silhouette extrusion bypassed."
+                has_complex_mv = bool(section_profile or fg.get("base_plate") or fg.get("ribs") or fg.get("bolt_patterns"))
+                has_explicit_plate_holes = bool(
+                    suggested.get("part_type") == "plate_with_holes"
+                    and (suggested.get("holes") or (suggested.get("hole_pattern_type") not in (None, "none") and int(suggested.get("hole_pattern_count") or 0) > 0))
                 )
+                if has_complex_mv or not has_explicit_plate_holes:
+                    suggested["part_type"] = "multiview_feature_graph"
+                    suggested["feature_graph"] = fg
+                    suggested["hole_pattern_type"] = "none"
+                    suggested["hole_pattern_count"] = 0
+                    suggested["classification_note"] = (
+                        f"Multi-view CAD feature reconstruction using {len(views_map)} orthographic/section views "
+                        f"({'revolve from section profile' if section_profile else 'prismatic multi-view extrude'}"
+                        f"{' + mounting base/ribs' if fg.get('base_plate') else ''}"
+                        f"{' + bolt circle' if fg.get('bolt_patterns') else ''}). "
+                        "Silhouette extrusion bypassed."
+                    )
+                else:
+                    # Preserve explicit plate hole pattern on plain multi-view plates (never drop cut holes!)
+                    suggested["feature_graph"] = fg
+                    suggested["classification_note"] = (
+                        f"Multi-view prismatic plate using {len(views_map)} orthographic views; "
+                        f"preserved explicit {suggested.get('hole_pattern_count')}× Ø{suggested.get('hole_pattern_diameter')} mm hole pattern."
+                    )
         except Exception as exc:
             logger.warning("Multi-view section geometry extraction failed: %s", exc)
             warnings.append(f"Section geometry extraction failed ({exc}); manual verification required.")
