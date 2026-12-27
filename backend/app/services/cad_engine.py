@@ -148,17 +148,25 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
                     with bd.BuildSketch(bd.Plane.XY):
                         bd.Polygon(*dedup, align=None)
                     bd.revolve(axis=bd.Axis.X)
-                # Rotate +90° around Z so revolution axis lies along Y (centered at Y=0)
                 axial_start = clean_segs[0][0]
                 axial_end = clean_segs[-1][1]
                 axial_len = max(1.0, axial_end - axial_start)
                 max_outer_r = max(s[3] for s in clean_segs)
-                part = _as_single_solid(bp_rev.part).moved(bd.Location((-(axial_start + axial_end) / 2.0, 0.0, 0.0))).rotate(bd.Axis.Z, 90.0)
+                rev_axis = str(fg.get("revolve_axis") or "Y").upper()
+                centered = _as_single_solid(bp_rev.part).moved(bd.Location((-(axial_start + axial_end) / 2.0, 0.0, 0.0)))
+                if rev_axis == "Z":
+                    # Rotate -90° around Y so axial +X maps cleanly onto +Z (Top view X-Y is circular!)
+                    part = centered.rotate(bd.Axis.Y, -90.0)
+                else:
+                    # Rotate +90° around Z so revolution axis lies along Y (Front X-Z is circular!)
+                    part = centered.rotate(bd.Axis.Z, 90.0)
+                if float(spec.chamfer_size or 0.0) > 0.05:
+                    part = _safe_chamfer(part, float(spec.chamfer_size), feature_log)
                 feature_log.append({
                     "id": "mv_revolve",
-                    "name": f"Section Revolve ({len(clean_segs)} steps, Ø{2 * max_outer_r:.1f} max × L={axial_len:.1f} mm)",
+                    "name": f"Section Revolve ({len(clean_segs)} steps, Ø{2 * max_outer_r:.1f} max × L={axial_len:.1f} mm, axis={rev_axis})",
                     "type": "revolve",
-                    "parameters": {"step_count": len(clean_segs), "max_od_mm": round(2 * max_outer_r, 2), "length_mm": round(axial_len, 2)},
+                    "parameters": {"step_count": len(clean_segs), "max_od_mm": round(2 * max_outer_r, 2), "length_mm": round(axial_len, 2), "axis": rev_axis},
                     "status": "ok",
                 })
 
@@ -980,8 +988,10 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
     # Apply explicit template holes (specialized engines define their own geometry; post-gen cuts use spec.operations)
     for idx, hole in enumerate([] if spec.part_type in _SPECIALIZED else spec.holes):
         hd = float(hole.diameter)
-        depth = float(hole.depth) if hole.depth else part_total_h + 4.0
-        z_center = (z_max - depth / 2.0 + 0.5) if hole.depth else (z_min + z_max) / 2.0
+        # Treat any hole whose depth meets/exceeds part thickness as a true through-cut (never leave a 0.5 mm bottom skin!)
+        is_thru_cut = (not hole.depth) or (float(hole.depth) >= part_total_h - 0.05)
+        depth = (part_total_h + 4.0) if is_thru_cut else float(hole.depth)
+        z_center = (z_min + z_max) / 2.0 if is_thru_cut else (z_max - depth / 2.0 + 0.5)
         cyl = bd.Cylinder(radius=hd / 2.0, height=depth).moved(bd.Location((float(hole.x), float(hole.y), z_center)))
         try:
             part = part - cyl

@@ -290,6 +290,12 @@ def generate_validation_report(
         elif verification_status == "VERIFIED" and (unconsumed_callouts or orphan_features or missing_info):
             verification_status = "NEEDS CLARIFICATION" if missing_info else "PARTIALLY VERIFIED"
 
+    # Phase 4 Step 3: Non-empty unclassified callouts strictly block VERIFIED (never silently drop!)
+    non_geo_callouts = list(analysis.get("non_geometric_callouts") or [])
+    unclassified_callouts = list(analysis.get("unclassified_callouts") or [])
+    if unclassified_callouts and verification_status == "VERIFIED":
+        verification_status = "NEEDS CLARIFICATION"
+
     else:
         failed_features = [
             {"id": ft.get("id"), "name": ft.get("name"), "type": ft.get("type"), "error": ft.get("error")}
@@ -350,6 +356,10 @@ def generate_validation_report(
         "fallback_flags": fallback_flags,
         "unconsumed_callouts": unconsumed_callouts,
         "orphan_features": orphan_features,
+        "non_geometric_callouts": non_geo_callouts,
+        "unclassified_callouts": unclassified_callouts,
+        "units_converted_from": analysis.get("units_converted_from"),
+        "is_assembly": bool(analysis.get("is_assembly")),
         "dimensional_checks": comparisons,
         "feature_verification": feature_verification,
         "geometric_edge_metrics": geo_edge_metrics,

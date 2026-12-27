@@ -981,124 +981,187 @@ def analyze_drawing_blind(
             conf_score = float(mv["confidence_score"])
             projection_label = mv["projection_label"]
     else:
-        try:
-            geometry = analyze_raster_drawing(preview_path)
-            warnings_out.extend(geometry.get("parser_warnings", []))
-        except Exception as exc:
-            logger.warning("Vision parser fallback on %s: %s", conversion_id, exc)
-            fallback_flags.append(f"VISION_PARSER_FAILED: {exc}")
+        # Phase 4 Steps 1–4: CAD-exported vector PDFs with arrowheads / title blocks / assembly markers
+        # bypass the raster OCR silhouette path and run geometric sheet segmentation + dim-line parsing!
+        cad_pdf_res = None
+        if source_type == "pdf" and prep.get("is_vector_pdf"):
+            try:
+                from app.services.vector_pdf_reconstructor import reconstruct_cad_vector_pdf
+                cad_pdf_res = reconstruct_cad_vector_pdf(
+                    pdf_path=drawing_path,
+                    prep=prep,
+                    page_index=page_index,
+                    projection=projection,
+                )
+            except Exception as exc:
+                logger.warning("CAD vector PDF path fallback on %s: %s", conversion_id, exc)
+                cad_pdf_res = None
+
+        if cad_pdf_res is not None:
+            dims = list(cad_pdf_res["dims"])
+            views_present = list(cad_pdf_res["views_present"])
+            vb_map = dict(cad_pdf_res["view_bounds_map"])
+            missing_info = list(cad_pdf_res["missing_info"])
+            detected_views = [
+                {"view_type": vt, "detection_source": "cad_pdf_segmenter", "bounds": vb_map.get(vt), "confidence": 0.96}
+                for vt in views_present
+            ]
             geometry = {
-                "image_width_px": prep.get("preview_width_px", 800),
-                "image_height_px": prep.get("preview_height_px", 600),
-                "lines": [], "circles": [], "arcs": [], "polylines": [],
-                "rectangles": [], "polygons": [], "view_regions": [],
-                "detected_views_hint": [], "bbox": None, "counts": {},
+                "source_type": "pdf",
+                "layers": ["cad_pdf_vector"],
+                "bbox": None,
+                "counts": {"views": len(views_present), "dims": len(dims)},
+                "circles": [],
+                "texts": [],
             }
-            warnings_out.append(f"Vision parser failed ({exc}); manual dimension verification required.")
-        geometry["source_type"] = source_type
-        texts = list(prep.get("texts", []))
-        try:
-            ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
-        except Exception as exc:
-            logger.warning("OCR fallback on %s: %s", conversion_id, exc)
-            fallback_flags.append(f"OCR_FAILED: {exc}")
-            ocr_texts = []
-            warnings_out.append(f"OCR could not read text from this scan ({exc}); verify all dimensions manually.")
-        all_texts = texts + ocr_texts
-        geometry["texts"] = all_texts
-        src = "explicit_vector" if texts else "explicit_ocr"
-        dims = extract_dimensions_from_texts(all_texts, default_unit=units, source=src)
-        mv = analyze_multiview(
-            geometry=geometry,
-            extracted_dims=dims,
-            projection=projection,
-            default_unit=units,
-            image_path=preview_path,
-            strict_blind=True,
-        )
-        suggested_params = dict(mv["suggested_parameters"])
-        detected_views = list(mv.get("detected_views", []))
-        views_present = [v["view_type"] for v in detected_views if v.get("view_type")]
-        vb_map = {v["view_type"]: v["bounds"] for v in detected_views if v.get("view_type") and v.get("bounds")}
-        missing_info = list(mv.get("missing_info", []))
-        warnings_out.extend(mv.get("warnings", []))
-        inconsistencies_out.extend(mv.get("inconsistencies", []))
-        drawing_ir = mv.get("drawing_ir")
-        conf_score = float(mv["confidence_score"])
-        projection_label = mv["projection_label"]
-
-        # Phase 3: Measure exact hole center coordinates & tight Top/Front view bounds from vector PDF
-        # or sub-pixel raster contour calibration (ZERO `hole_margin` proportion placement!).
-        assumed_defaults = set(suggested_params.get("_assumed_defaults_used") or [])
-        if (
-            suggested_params.get("part_type") == "plate_with_holes"
-            and "length" not in assumed_defaults
-            and "width" not in assumed_defaults
-            and "height" not in assumed_defaults
-        ):
-            from app.services.hole_position_extractor import extract_plate_holes_and_views
-
-            exp_hd = float(suggested_params.get("hole_pattern_diameter") or 0.0) or None
-            exp_hc = int(suggested_params.get("hole_pattern_count") or 0) or None
-            hole_res = extract_plate_holes_and_views(
-                image_path=preview_path,
-                length_mm=float(suggested_params["length"]),
-                width_mm=float(suggested_params["width"]),
-                height_mm=float(suggested_params["height"]),
-                expected_hole_diameter_mm=exp_hd,
-                expected_hole_count=exp_hc,
-                pdf_vector_rects=prep.get("pdf_vector_rects") if prep.get("is_vector_pdf") else None,
-                pdf_vector_circles=prep.get("pdf_vector_circles") if prep.get("is_vector_pdf") else None,
-            )
-            if hole_res["view_bounds_map"]:
-                vb_map = dict(hole_res["view_bounds_map"])
-                detected_views = [
-                    {
-                        "view_type": vt,
-                        "detection_source": "pdf_vector_rect" if prep.get("is_vector_pdf") else "raster_ortho_rect",
-                        "bounds": b,
-                        "confidence": 0.96 if prep.get("is_vector_pdf") else 0.90,
-                    }
-                    for vt, b in vb_map.items()
-                ]
-                views_present = list(vb_map.keys())
-                if "top" in vb_map and "front" in vb_map:
-                    # Drop stale single-view complaints once BOTH clean orthographic views are paired!
-                    missing_info = [
-                        m for m in missing_info
-                        if "Single orthographic view" not in m
-                        and "Height / thickness (3rd dimension)" not in m
-                        and "Missing Top and Side orthographic projections" not in m
-                        and "No hatched sectional view detected" not in m
-                        and "differ by" not in m
-                    ]
-                    inconsistencies_out = [
-                        inc for inc in inconsistencies_out
-                        if "differ by" not in inc
-                    ]
-            if hole_res["calibrated"] and not hole_res["issues"] and hole_res["holes"]:
-                suggested_params["holes"] = hole_res["holes"]
-                suggested_params["hole_pattern_type"] = "none"
-                suggested_params["hole_pattern_count"] = 0
-                suggested_params["_hole_calibration"] = {
-                    "calibrated": True,
-                    "scale_residual_rel": hole_res["scale_residual_rel"],
-                    "scale_x_mm_per_px": hole_res["scale_x_mm_per_px"],
-                    "scale_y_mm_per_px": hole_res["scale_y_mm_per_px"],
-                    "source": hole_res["holes"][0]["position_source"],
-                }
+            if cad_pdf_res["spec"] is not None:
+                suggested_params = cad_pdf_res["spec"].model_dump()
+                fdg = cad_pdf_res["fdg"]
+                conf_score = 0.88 if not missing_info else 0.55
             else:
-                # Never fall back to `hole_margin` proportion guessing when calibration/count fails!
-                suggested_params["holes"] = []
-                suggested_params["hole_pattern_type"] = "none"
-                suggested_params["hole_pattern_count"] = 0
-                for iss in hole_res["issues"]:
-                    if iss not in missing_info:
-                        missing_info.append(iss)
-                if exp_hc and not hole_res["issues"]:
-                    missing_info.append(
-                        f"Could not measure {exp_hc}× hole center positions from the drawing — confirm positions manually."
-                    )
+                # Assembly or complex sheet needing clarification — do NOT fabricate a silent solid!
+                suggested_params = {
+                    "part_type": "plate_with_holes",
+                    "part_name": "Assembly / Unresolved CAD Sheet" if cad_pdf_res["is_assembly"] else "Unresolved CAD Drawing",
+                    "units": "mm",
+                    "projection": projection,
+                    "length": 100.0,
+                    "width": 60.0,
+                    "height": 12.0,
+                    "hole_pattern_type": "none",
+                    "hole_pattern_count": 0,
+                    "_assumed_defaults_used": ["length", "width", "height"],
+                }
+                conf_score = 0.25
+            extra_pdf_meta = {
+                "non_geometric_callouts": cad_pdf_res["non_geometric_callouts"],
+                "unclassified_callouts": cad_pdf_res["unclassified_callouts"],
+                "units_converted_from": cad_pdf_res["units_converted_from"],
+                "is_assembly": cad_pdf_res["is_assembly"],
+                "sheet_summary": cad_pdf_res["sheet_summary"],
+                "scale_calibrated": cad_pdf_res["scale_calibrated"],
+                "scale_residual_rel": cad_pdf_res["scale_residual_rel"],
+            }
+        else:
+            extra_pdf_meta = None
+            try:
+                geometry = analyze_raster_drawing(preview_path)
+                warnings_out.extend(geometry.get("parser_warnings", []))
+            except Exception as exc:
+                logger.warning("Vision parser fallback on %s: %s", conversion_id, exc)
+                fallback_flags.append(f"VISION_PARSER_FAILED: {exc}")
+                geometry = {
+                    "image_width_px": prep.get("preview_width_px", 800),
+                    "image_height_px": prep.get("preview_height_px", 600),
+                    "lines": [], "circles": [], "arcs": [], "polylines": [],
+                    "rectangles": [], "polygons": [], "view_regions": [],
+                    "detected_views_hint": [], "bbox": None, "counts": {},
+                }
+                warnings_out.append(f"Vision parser failed ({exc}); manual dimension verification required.")
+            geometry["source_type"] = source_type
+            texts = list(prep.get("texts", []))
+            try:
+                ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
+            except Exception as exc:
+                logger.warning("OCR fallback on %s: %s", conversion_id, exc)
+                fallback_flags.append(f"OCR_FAILED: {exc}")
+                ocr_texts = []
+                warnings_out.append(f"OCR could not read text from this scan ({exc}); verify all dimensions manually.")
+            all_texts = texts + ocr_texts
+            geometry["texts"] = all_texts
+            src = "explicit_vector" if texts else "explicit_ocr"
+            dims = extract_dimensions_from_texts(all_texts, default_unit=units, source=src)
+            mv = analyze_multiview(
+                geometry=geometry,
+                extracted_dims=dims,
+                projection=projection,
+                default_unit=units,
+                image_path=preview_path,
+                strict_blind=True,
+            )
+            suggested_params = dict(mv["suggested_parameters"])
+            detected_views = list(mv.get("detected_views", []))
+            views_present = [v["view_type"] for v in detected_views if v.get("view_type")]
+            vb_map = {v["view_type"]: v["bounds"] for v in detected_views if v.get("view_type") and v.get("bounds")}
+            missing_info = list(mv.get("missing_info", []))
+            warnings_out.extend(mv.get("warnings", []))
+            inconsistencies_out.extend(mv.get("inconsistencies", []))
+            drawing_ir = mv.get("drawing_ir")
+            conf_score = float(mv["confidence_score"])
+            projection_label = mv["projection_label"]
+
+            # Phase 3: Measure exact hole center coordinates & tight Top/Front view bounds from vector PDF
+            # or sub-pixel raster contour calibration (ZERO `hole_margin` proportion placement!).
+            assumed_defaults = set(suggested_params.get("_assumed_defaults_used") or [])
+            if (
+                suggested_params.get("part_type") == "plate_with_holes"
+                and "length" not in assumed_defaults
+                and "width" not in assumed_defaults
+                and "height" not in assumed_defaults
+            ):
+                from app.services.hole_position_extractor import extract_plate_holes_and_views
+
+                exp_hd = float(suggested_params.get("hole_pattern_diameter") or 0.0) or None
+                exp_hc = int(suggested_params.get("hole_pattern_count") or 0) or None
+                hole_res = extract_plate_holes_and_views(
+                    image_path=preview_path,
+                    length_mm=float(suggested_params["length"]),
+                    width_mm=float(suggested_params["width"]),
+                    height_mm=float(suggested_params["height"]),
+                    expected_hole_diameter_mm=exp_hd,
+                    expected_hole_count=exp_hc,
+                    pdf_vector_rects=prep.get("pdf_vector_rects") if prep.get("is_vector_pdf") else None,
+                    pdf_vector_circles=prep.get("pdf_vector_circles") if prep.get("is_vector_pdf") else None,
+                )
+                if hole_res["view_bounds_map"]:
+                    vb_map = dict(hole_res["view_bounds_map"])
+                    detected_views = [
+                        {
+                            "view_type": vt,
+                            "detection_source": "pdf_vector_rect" if prep.get("is_vector_pdf") else "raster_ortho_rect",
+                            "bounds": b,
+                            "confidence": 0.96 if prep.get("is_vector_pdf") else 0.90,
+                        }
+                        for vt, b in vb_map.items()
+                    ]
+                    views_present = list(vb_map.keys())
+                    if "top" in vb_map and "front" in vb_map:
+                        # Drop stale single-view complaints once BOTH clean orthographic views are paired!
+                        missing_info = [
+                            m for m in missing_info
+                            if "Single orthographic view" not in m
+                            and "Height / thickness (3rd dimension)" not in m
+                            and "Missing Top and Side orthographic projections" not in m
+                            and "No hatched sectional view detected" not in m
+                            and "differ by" not in m
+                        ]
+                        inconsistencies_out = [
+                            inc for inc in inconsistencies_out
+                            if "differ by" not in inc
+                        ]
+                if hole_res["calibrated"] and not hole_res["issues"] and hole_res["holes"]:
+                    suggested_params["holes"] = hole_res["holes"]
+                    suggested_params["hole_pattern_type"] = "none"
+                    suggested_params["hole_pattern_count"] = 0
+                    suggested_params["_hole_calibration"] = {
+                        "calibrated": True,
+                        "scale_residual_rel": hole_res["scale_residual_rel"],
+                        "scale_x_mm_per_px": hole_res["scale_x_mm_per_px"],
+                        "scale_y_mm_per_px": hole_res["scale_y_mm_per_px"],
+                        "source": hole_res["holes"][0]["position_source"],
+                    }
+                else:
+                    # Never fall back to `hole_margin` proportion guessing when calibration/count fails!
+                    suggested_params["holes"] = []
+                    suggested_params["hole_pattern_type"] = "none"
+                    suggested_params["hole_pattern_count"] = 0
+                    for iss in hole_res["issues"]:
+                        if iss not in missing_info:
+                            missing_info.append(iss)
+                    if exp_hc and not hole_res["issues"]:
+                        missing_info.append(
+                            f"Could not measure {exp_hc}× hole center positions from the drawing — confirm positions manually."
+                        )
 
     if fdg is None:
         seed_feats: List[Dict[str, Any]] = [{
@@ -1199,6 +1262,8 @@ def analyze_drawing_blind(
     }
     if drawing_ir:
         analysis_payload["drawing_ir"] = drawing_ir
+    if locals().get("extra_pdf_meta"):
+        analysis_payload.update(extra_pdf_meta)
     if prop_res is not None:
         analysis_payload["unrecognised_annotations"] = unrec_list
         analysis_payload["propagation_result"] = {
