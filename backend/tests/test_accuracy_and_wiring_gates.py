@@ -263,3 +263,20 @@ def test_rc1_deterministic_verified_gate(tmp_path: Path):
     v_warn = verify_cad_against_drawing(part, cad_ok, None, [], None, tmp_path / "rc1_warn.png", "warn", critic_verdict=None, view_bounds_map={}, feature_dim_graph=fdg)
     assert v_warn["deterministic_verified"] is False
     assert v_warn["verification_status"] != "VERIFIED"
+
+
+def test_rc2_thickness_never_maps_to_wall_thickness_with_pockets():
+    # Exact HB_04 / HB_08 regression: OCR tags 'FRONT VIEW 22 mm THICKNESS' with kind='wall_thickness'
+    features = [
+        {"id": "outer_envelope", "feature_type": "outer_envelope", "params": {"length_mm": 120.0, "width_mm": 90.0, "height_mm": 22.0}},
+        {"id": "pocket_2", "feature_type": "pocket", "params": {"width_mm": 56.0, "height_mm": 38.0, "depth_mm": 10.0}},
+    ]
+    dims = [
+        {"id": "d_thk", "label": "FRONT VIEW  22 mm THICKNESS", "raw_text": "FRONT VIEW  22 mm THICKNESS", "kind": "wall_thickness", "value": 22.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.98},
+        {"id": "d_wall", "label": "WALL 4 mm", "raw_text": "WALL 4 mm", "kind": "wall_thickness", "value": 4.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.98},
+    ]
+    fdg = build_feature_dim_graph(features, dims, views_present=["top", "front"])
+    env_roles = [a["role"] for f in fdg["features"] if f["id"] == "outer_envelope" for a in f["associated_dimensions"]]
+    assert "thickness" in env_roles, fdg
+    # Plate thickness must NOT produce a false Low-confidence wall_thickness ambiguity against pocket_2!
+    assert not any("22" in a and "wall_thickness" in a for a in fdg["ambiguities"]), fdg["ambiguities"]

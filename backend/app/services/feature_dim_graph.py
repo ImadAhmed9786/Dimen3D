@@ -24,12 +24,24 @@ def _to_mm(val: float, unit: str = "mm") -> float:
 
 
 def _norm_role(label: str, kind: str) -> str:
-    txt = f"{label} {kind}".lower()
+    label_low = (label or "").lower()
+    kind_low = (kind or "").lower()
+    txt = f"{label_low} {kind_low}"
     if any(k in txt for k in ("overall width", "total width", "base width", "width")):
         return "width"
     if any(k in txt for k in ("overall height", "total height", "height")):
         return "height"
-    if any(k in txt for k in ("thickness", "thk", "plate thick", "depth", "dp")):
+    # Check raw label BEFORE kind so OCR kind='wall_thickness' never overrides plate 'THICKNESS'
+    # and 'POCKET DEPTH' never gets poisoned by kind='hole_depth'.
+    if "wall" in label_low:
+        return "wall_thickness"
+    if any(k in label_low for k in ("pocket", "recess")) and any(k in txt for k in ("depth", "dp", "deep", "thickness", "thk")):
+        return "pocket_depth"
+    if any(k in label_low for k in ("hole", "blind", "bore")) and any(k in txt for k in ("depth", "dp", "deep")):
+        return "hole_depth"
+    if any(k in label_low for k in ("thickness", "thk", "plate thick")):
+        return "thickness"
+    if any(k in txt for k in ("depth", "dp")):
         if "pocket" in txt or "recess" in txt:
             return "pocket_depth"
         if "hole" in txt or "blind" in txt or "bore" in txt:
@@ -37,8 +49,10 @@ def _norm_role(label: str, kind: str) -> str:
         if "wall" in txt:
             return "wall_thickness"
         return "thickness"
-    if any(k in txt for k in ("wall",)):
+    if "wall" in txt or kind_low == "wall_thickness":
         return "wall_thickness"
+    if any(k in txt for k in ("thickness", "thk", "plate thick")):
+        return "thickness"
     if any(k in txt for k in ("pcd", "bolt circle", "pitch circle", "spacing")):
         return "hole_spacing"
     if any(k in txt for k in ("bore", "inner", "id ", "i.d")):
