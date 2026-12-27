@@ -1,0 +1,7 @@
+{
+  "status": "NO_REAL_DRAWINGS_STAGED",
+  "manifest": "D:\\Models\\Dimen3D\\benchmark\\real\\manifest.json",
+  "staged_count": 0,
+  "network_note": "Created in an offline sandbox with no outbound network access. Zero synthetic drawings are placed here \u2014 only real third-party/scanned/ISO/textbook drawings may be added.",
+  "instructions": "Drop real engineering drawings (DXF, PDF, PNG, JPG, TIFF, BMP, SVG, DWG) into benchmark/real/drawings/ and optional reference CAD solids into benchmark/real/reference/. Document provenance and license per entry below. Run: backend\\.venv\\Scripts\\python.exe backend\\scripts\\run_real_benchmark.py"
+}
