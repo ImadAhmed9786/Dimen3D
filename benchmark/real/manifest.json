@@ -1,0 +1,20 @@
+{
+  "schema_version": "1.0",
+  "instructions": "Drop real engineering drawings (DXF, PDF, PNG, JPG, TIFF, BMP, SVG, DWG) into benchmark/real/drawings/ and optional reference CAD solids into benchmark/real/reference/. Document provenance and license per entry below. Run: backend\\.venv\\Scripts\\python.exe backend\\scripts\\run_real_benchmark.py",
+  "network_status_note": "Created in an offline sandbox with no outbound network access. Zero synthetic drawings are placed here — only real third-party/scanned/ISO/textbook drawings may be added.",
+  "minimum_target_count": 15,
+  "drawings": [
+    {
+      "id": "REAL_TEMPLATE_01",
+      "file": "drawings/REPLACE_WITH_REAL_DRAWING.pdf",
+      "format": "pdf",
+      "units": "mm",
+      "projection": "third_angle",
+      "source_url_or_ref": "REPLACE with original URL, textbook citation, or internal part number",
+      "license": "REPLACE (e.g. CC-BY-4.0, public domain ISO sample, proprietary internal)",
+      "provenance_type": "real_external_or_scanned",
+      "reference_step": null,
+      "notes": "Example entry — skipped automatically while placeholder file does not exist."
+    }
+  ]
+}
