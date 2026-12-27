@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import {
   LayoutDashboard,
@@ -8,7 +8,12 @@ import {
   History,
   Settings,
   Cpu,
+  Coins,
+  UserCheck,
 } from 'lucide-react';
+import { api } from '../api/client';
+import type { SystemCapabilities } from '../types';
+import { useAuth } from '../context/AuthContext';
 
 const NAV = [
   { to: '/', label: 'Dashboard', icon: LayoutDashboard },
@@ -20,6 +25,26 @@ const NAV = [
 ];
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user, openAuthModal } = useAuth();
+  const [caps, setCaps] = useState<SystemCapabilities | null>(null);
+
+  useEffect(() => {
+    api.getCapabilities().then(setCaps).catch(() => {});
+  }, []);
+
+  const overall = caps?.summary?.overall_status;
+  const dotColor =
+    overall === 'healthy'
+      ? 'bg-emerald-400'
+      : overall === 'degraded'
+      ? 'bg-amber-400'
+      : overall === 'unhealthy'
+      ? 'bg-red-400'
+      : 'bg-slate-500';
+  const statusTitle = caps?.summary
+    ? `OCR: ${caps.summary.ocr ? 'Active' : 'Offline'} · DWG: ${caps.summary.dwg_conversion ? 'Active' : 'Needs LibreDWG/ODA'} · B-Rep: ${caps.summary.brep_export ? 'Active' : 'Offline'}`
+    : 'Checking backend engines...';
+
   return (
     <div className="h-screen w-screen flex bg-obsidian text-slate-100 overflow-hidden">
       {/* Sidebar */}
@@ -56,12 +81,42 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           ))}
         </nav>
 
-        <div className="px-4 py-3.5 border-t border-border bg-obsidian/40">
-          <div className="flex items-center gap-2 text-[11px] text-slate-400">
-            <Cpu className="w-3.5 h-3.5 text-electric" />
-            <span>OpenCASCADE B-Rep Kernel</span>
+        <div className="px-4 py-3 border-t border-border bg-obsidian/40 space-y-2.5">
+          {/* Account & Export Credits Pill */}
+          <button
+            type="button"
+            onClick={() => openAuthModal(user ? 'credits' : 'signup')}
+            className="w-full px-2.5 py-2 rounded border border-border bg-surface hover:border-electric/60 transition-colors flex items-center justify-between gap-2 text-left"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              {user ? (
+                <UserCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+              ) : (
+                <Coins className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              )}
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-white truncate">
+                  {user ? user.email : 'Sign in / Free Beta'}
+                </div>
+                <div className="text-[10px] text-slate-400">
+                  {user ? `${user.credits} export credit${user.credits === 1 ? '' : 's'}` : '3 free CAD exports'}
+                </div>
+              </div>
+            </div>
+            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-obsidian border border-border text-amber-300 shrink-0">
+              {user ? user.credits : '3'}
+            </span>
+          </button>
+
+          {/* Subtle Engine Health Indicator */}
+          <div className="flex items-center justify-between gap-2 text-[10px] text-slate-400" title={statusTitle}>
+            <div className="flex items-center gap-1.5">
+              <Cpu className="w-3 h-3 text-electric" />
+              <span>OpenCASCADE · {caps?.summary?.ocr ? 'OCR' : 'No OCR'} · {caps?.summary?.dwg_conversion ? 'DWG' : 'DXF'}</span>
+            </div>
+            <span className={`w-2 h-2 rounded-full ${dotColor}`} />
           </div>
-          <div className="mt-1 text-[10px] text-slate-500 italic">
+          <div className="text-[10px] text-slate-500 italic">
             "From Dimensions to Dimensions in 3D."
           </div>
         </div>

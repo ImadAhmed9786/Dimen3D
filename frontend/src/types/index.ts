@@ -281,10 +281,133 @@ export interface CadMesh {
   topology?: CadTopology;
 }
 
+export interface MassProperties {
+  volume_cm3: number;
+  aluminum_6061_kg: number;
+  mild_steel_kg: number;
+  densities_g_cm3?: { aluminum_6061: number; mild_steel: number };
+}
+
+export interface OverlayAnnotation {
+  id: string;
+  raw_text: string;
+  value: number | null;
+  unit: string;
+  kind: string;
+  origin_status: 'explicit' | 'inferred' | 'assumed' | 'user_supplied' | 'needs_input';
+  confidence: number;
+  feature_id: string | null;
+  feature_type: string | null;
+  feature_location: number[] | null;
+  view: string;
+  bbox_px: { x: number; y: number; w: number; h: number } | null;
+  x?: number | null;
+  y?: number | null;
+  group_id: string | null;
+  propagated_from_id: string | null;
+  note: string;
+  needs_input: boolean;
+}
+
+export interface EqualityGroup {
+  group_id: string;
+  feature_type: string;
+  pattern_type: string;
+  member_ids: string[];
+  member_count: number;
+  confidence: number;
+  has_conflict: boolean;
+  propagated_roles: Array<{
+    role: string;
+    value_mm: number;
+    source_feature_id: string;
+    propagated_to: string[];
+    shared_callout_matched: boolean;
+    confidence: number;
+  }>;
+}
+
+export interface DimensionOverlay {
+  image_width_px: number | null;
+  image_height_px: number | null;
+  annotations: OverlayAnnotation[];
+  available_features: Array<{ id: string; feature_type: string; source_view: string }>;
+  groups: EqualityGroup[];
+  conflicts: Array<{
+    group_id: string;
+    feature_type: string;
+    role: string;
+    severity: string;
+    values_mm: number[];
+    message: string;
+  }>;
+  missing_dimensions: Array<{
+    feature_id: string;
+    feature_type: string;
+    missing_role: string;
+    prompt: string;
+    source_view: string;
+  }>;
+  needs_confirmation: Array<{
+    feature_id: string;
+    candidate_group_anchor: string;
+    feature_type: string;
+    rel_size_diff_pct: number;
+    reason: string;
+  }>;
+  summary: {
+    total: number;
+    explicit: number;
+    inferred: number;
+    assumed: number;
+    user_supplied: number;
+    needs_input: number;
+    conflicts: number;
+    missing: number;
+  };
+}
+
+export interface DetectedDimensionItem {
+  key: string;
+  scope: 'param' | 'hole_diameter' | 'hole_depth' | 'slot_depth';
+  index?: number;
+  label: string;
+  category: string;
+  value: number;
+  unit: string;
+  source: 'parsed' | 'estimated';
+  confidence: number;
+  warning?: string | null;
+}
+
+export interface UserProfile {
+  id: string;
+  email: string;
+  full_name: string;
+  tier: string;
+  credits: number;
+  lifetime_used: number;
+  created_at: string;
+  recent_transactions: Array<{
+    id: string;
+    delta: number;
+    reason: string;
+    export_id: string | null;
+    created_at: string | null;
+  }>;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  token_type: string;
+  user: UserProfile;
+}
+
 export interface SolidProperties {
   is_valid_solid: boolean;
   volume_mm3: number;
   surface_area_mm2: number;
+  mass_properties?: MassProperties;
   bounding_box: {
     min_x: number;
     min_y: number;
@@ -320,6 +443,7 @@ export interface ExportRecord {
   validated: boolean;
   created_at: string;
   download_url: string;
+  credits_remaining?: number | null;
 }
 
 export interface ValidationReport {
@@ -421,6 +545,8 @@ export interface ConversionDetail extends ConversionSummary {
     };
   } | null;
   dimensions: ExtractedDimension[];
+  detected_dimensions?: DetectedDimensionItem[];
+  dimension_overlay?: DimensionOverlay | null;
   parameters: ParametricModelSpec | null;
   cad_result: CadResult | null;
   report: ValidationReport | null;
@@ -469,6 +595,12 @@ export interface SystemCapabilities {
   solidworks: { available: boolean; reason: string; path: string | null };
   freecad: { available: boolean; path: string | null };
   export_formats: { step: boolean; iges: boolean; stl: boolean; sldprt: boolean };
+  summary?: {
+    ocr: boolean;
+    dwg_conversion: boolean;
+    brep_export: boolean;
+    overall_status: 'healthy' | 'degraded' | 'unhealthy';
+  };
 }
 
 export interface PdfPageInfo {
