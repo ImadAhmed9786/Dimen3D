@@ -334,6 +334,8 @@ def generate_validation_report(
         "accuracy_status": accuracy_status,
         "verification_status": verification_status,
         "confidence_score": round(base_conf, 2),
+        "evidence_level": "High" if (verification_status == "VERIFIED" and base_conf >= 0.80) else ("Moderate" if (verification_status == "PARTIALLY VERIFIED" and base_conf >= 0.55) else "Low"),
+        "confidence_note": "Uncalibrated heuristic evidence index — rely on verification_status and dimensional checks, not this score as a percentage.",
         "extracted_dimension_count": len(dimensions),
         "recognised_features": [f["name"] for f in cad_result.get("feature_tree", [])],
         "missing_information": missing_info,

@@ -144,7 +144,8 @@ export const Dashboard: React.FC = () => {
                       <div className="text-sm font-medium text-white truncate">{c.original_filename}</div>
                       <div className="text-[11px] text-slate-400 font-mono">
                         {c.file_extension.toUpperCase()}
-                        {c.confidence_score != null && ` · Conf ${Math.round(c.confidence_score * 100)}%`}
+                        {c.confidence_score != null &&
+                          ` · Evidence: ${c.confidence_score >= 0.78 ? 'High' : c.confidence_score >= 0.55 ? 'Moderate' : 'Low'}`}
                       </div>
                     </div>
                   </div>

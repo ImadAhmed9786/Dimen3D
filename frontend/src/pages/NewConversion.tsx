@@ -21,6 +21,7 @@ import type {
   Units,
 } from '../types';
 import { DimensionTable } from '../components/DimensionTable';
+import { DimensionOverlayViewer } from '../components/DimensionOverlayViewer';
 import { MissingDimensionPanel } from '../components/MissingDimensionPanel';
 import { ParameterPanel } from '../components/ParameterPanel';
 import { PdfBreakdownPanel } from '../components/PdfBreakdownPanel';
@@ -388,13 +389,36 @@ export const NewConversion: React.FC = () => {
                   </span>
                 </div>
               </div>
-              <div className="bg-obsidian p-4 flex items-center justify-center min-h-[340px]">
-                {conversion.preview_url ? (
+              <div className="bg-obsidian p-4 min-h-[340px]">
+                {conversion.preview_url && conversion.dimension_overlay && conversion.dimension_overlay.annotations.length > 0 ? (
+                  <DimensionOverlayViewer
+                    previewUrl={`${conversion.preview_url}?v=${previewNonce}`}
+                    filename={conversion.original_filename}
+                    overlay={conversion.dimension_overlay}
+                    busy={Boolean(busy)}
+                    onUpdateAnnotation={async (payload) => {
+                      setBusy('Synchronizing dimension annotation & rebuilding CAD...');
+                      setError(null);
+                      try {
+                        const updated = await api.updateAnnotation(conversion.id, payload);
+                        setConversion(updated);
+                        setDimensions(updated.dimensions || []);
+                        setSpec(updated.parameters || null);
+                      } catch (e) {
+                        setError((e as Error).message);
+                      } finally {
+                        setBusy(null);
+                      }
+                    }}
+                  />
+                ) : conversion.preview_url ? (
+                  <div className="flex items-center justify-center min-h-[308px]">
                   <img
                     src={`${conversion.preview_url}?v=${previewNonce}`}
                     alt={conversion.original_filename}
                     className="max-h-[420px] w-auto object-contain rounded border border-border"
                   />
+                  </div>
                 ) : (
                   <span className="text-xs text-slate-500">Preview unavailable</span>
                 )}
@@ -405,8 +429,16 @@ export const NewConversion: React.FC = () => {
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold text-white">Pipeline Control</h2>
                 {conversion.confidence_score != null && (
-                  <span className="text-xs font-mono text-emerald-300">
-                    Conf: {Math.round(conversion.confidence_score * 100)}%
+                  <span
+                    className="text-xs font-mono text-slate-300"
+                    title="Qualitative evidence completeness (not a calibrated accuracy probability)"
+                  >
+                    Evidence:{' '}
+                    {conversion.confidence_score >= 0.78
+                      ? 'High'
+                      : conversion.confidence_score >= 0.55
+                      ? 'Moderate'
+                      : 'Low'}
                   </span>
                 )}
               </div>

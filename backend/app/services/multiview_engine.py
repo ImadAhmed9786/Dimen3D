@@ -356,7 +356,7 @@ def analyze_multiview(
             "Verify missing dimensions to refine the multi-view solid."
         )
 
-    # Compute honest analysis confidence
+    # Uncalibrated qualitative evidence completeness index (NOT a probability of CAD accuracy!).
     conf = 0.50
     if source_type in ("vector_dxf", "vector_svg"):
         conf += 0.25
@@ -369,6 +369,7 @@ def analyze_multiview(
     if missing_info:
         conf -= min(0.20, 0.05 * len(missing_info))
     conf = round(max(0.20, min(0.96, conf)), 2)
+    evidence_level = "High" if (conf >= 0.78 and not missing_info) else ("Moderate" if conf >= 0.55 else "Low")
 
     # Build Universal DrawingIR BEFORE returning parameters (explicit evidence gates & strategy reason!)
     from app.services.drawing_ir import (
@@ -458,6 +459,8 @@ def analyze_multiview(
         "inconsistencies": inconsistencies,
         "missing_info": missing_info,
         "confidence_score": conf,
+        "evidence_level": evidence_level,
+        "confidence_note": "Uncalibrated heuristic evidence completeness score (not an accuracy probability).",
         "suggested_parameters": suggested,
         "section_profile": section_profile,
         "circular_features": circular_info,

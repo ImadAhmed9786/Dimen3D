@@ -45,7 +45,7 @@ export const History: React.FC = () => {
                 <th className="py-3 px-4">Units</th>
                 <th className="py-3 px-4">Status</th>
                 <th className="py-3 px-4">Solid Valid</th>
-                <th className="py-3 px-4">Confidence</th>
+                <th className="py-3 px-4">Evidence</th>
                 <th className="py-3 px-4 text-right">Actions</th>
               </tr>
             </thead>
@@ -70,8 +70,14 @@ export const History: React.FC = () => {
                         <span className="text-slate-500">—</span>
                       )}
                     </td>
-                    <td className="py-3 px-4 font-mono tabular-nums text-slate-300">
-                      {r.confidence_score != null ? `${Math.round(r.confidence_score * 100)}%` : '—'}
+                    <td className="py-3 px-4 font-mono tabular-nums text-slate-300" title="Qualitative evidence completeness (not a calibrated accuracy percentage)">
+                      {r.confidence_score != null
+                        ? r.confidence_score >= 0.78
+                          ? 'High'
+                          : r.confidence_score >= 0.55
+                          ? 'Moderate'
+                          : 'Low'
+                        : '—'}
                     </td>
                     <td className="py-3 px-4 text-right space-x-3">
                       <Link
