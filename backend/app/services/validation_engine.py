@@ -287,6 +287,8 @@ def generate_validation_report(
             verification_status = "NEEDS CLARIFICATION"
         elif fallback_flags and verification_status == "VERIFIED":
             verification_status = "PARTIALLY VERIFIED"
+        elif verification_status == "VERIFIED" and (unconsumed_callouts or orphan_features or missing_info):
+            verification_status = "NEEDS CLARIFICATION" if missing_info else "PARTIALLY VERIFIED"
 
     else:
         failed_features = [

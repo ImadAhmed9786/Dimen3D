@@ -1011,11 +1011,45 @@ def verify_cad_against_drawing(
                     "note": "No feature-level binding verified.",
                 })
 
+    check_a_status = front_cmp["status"] if front_cmp["available"] else (
+        "PASS" if (contour.get("aspect_deviation_pct") is not None and contour["aspect_deviation_pct"] <= 15) else "WARN"
+    )
+    fdg_ambiguities = list((feature_dim_graph or {}).get("ambiguities") or [])
+    dim_checks_list = list(dim_check.get("checks") or [])
+    all_deltas_within_01 = bool(dim_checks_list) and all(
+        c.get("status") == "PASS" and float(c.get("delta_mm", 999.0)) <= 0.1
+        for c in dim_checks_list
+    )
+    check_b_ok = (side_cmp.get("status") == "PASS") if side_cmp.get("available") else True
+    check_c_ok = (top_cmp.get("status") == "PASS") if top_cmp.get("available") else True
+    deterministic_verified = (
+        critic_verdict is None
+        and check_a_status == "PASS"
+        and check_b_ok
+        and check_c_ok
+        and section["status"] == "PASS"
+        and dim_check.get("status") == "PASS"
+        and int(dim_check.get("failed_count", 0)) == 0
+        and int(dim_check.get("unverified_count", 0)) == 0
+        and int(dim_check.get("checked_count", 0)) > 0
+        and integrity["status"] == "PASS"
+        and len(unconsumed_callouts) == 0
+        and len(orphan_features) == 0
+        and len(fdg_ambiguities) == 0
+        and len(missing_list) == 0
+        and len(fallback_flags) == 0
+        and len(failed_features) == 0
+        and not has_critical_mismatch
+        and all_deltas_within_01
+    )
+
     # Strict honest status gate: NEVER report VERIFIED just because solid is watertight!
     if integrity["status"] != "PASS" or dim_check["failed_count"] > 0 or has_critical_mismatch or failed_features:
         accuracy_status = "NEEDS_CORRECTION"
     elif fallback_flags:
         accuracy_status = "NEEDS_CORRECTION"
+    elif deterministic_verified:
+        accuracy_status = "VERIFIED"
     elif critic_verdict == "VERIFIED" and section["status"] == "PASS" and not missing_list:
         accuracy_status = "VERIFIED"
     elif critic_verdict == "INSUFFICIENT_INFO" or (not explicit_dims and not critic_verdict):
@@ -1049,10 +1083,11 @@ def verify_cad_against_drawing(
     return {
         "accuracy_status": accuracy_status,
         "verification_status": verification_status,
+        "deterministic_verified": deterministic_verified,
         "verification_image_path": str(out_image_path),
         "checks": {
             "CHECK_A_FRONT_PROJECTION": {
-                "status": front_cmp["status"] if front_cmp["available"] else ("PASS" if contour.get("aspect_deviation_pct") is not None and contour["aspect_deviation_pct"] <= 15 else "WARN"),
+                "status": check_a_status,
                 "model_extents_mm": front_cmp["model_extents_mm"],
                 "contour_metrics": contour,
                 "aligned_comparison": front_cmp,

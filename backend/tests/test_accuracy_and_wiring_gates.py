@@ -187,3 +187,79 @@ def test_no_silent_wrongness_four_cases(tmp_path: Path):
         assert ana.json()["analysis"]["multiview"]["missing_info"], "Noisy unannotated scan must report missing_info."
     finally:
         client.delete(f"/api/conversions/{cid}")
+
+
+def test_rc1_deterministic_verified_gate(tmp_path: Path):
+    # Render matching clean front view PNG so CHECK_A actually computes PASS
+    img = np.full((300, 500, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img, (100, 120), (400, 156), (0, 0, 0), 2)
+    img_path = tmp_path / "front_exact.png"
+    cv2.imwrite(str(img_path), img)
+
+    part = bd.Box(100.0, 60.0, 12.0) - bd.Cylinder(5.0, 16.0)
+    tess = tessellate_solid(part)
+    fdg = {
+        "views_present": ["top", "front"],
+        "features": [
+            {
+                "id": "outer_envelope",
+                "feature_type": "outer_envelope",
+                "position_mm": [0, 0, 0],
+                "orientation": [0, 0, 1],
+                "explicit_or_inferred": "explicit",
+                "params": {"length_mm": 100.0, "width_mm": 60.0, "height_mm": 12.0},
+                "associated_dimensions": [
+                    {"dim_id": "d1", "role": "length", "value_mm": 100.0, "explicit": True},
+                    {"dim_id": "d2", "role": "width", "value_mm": 60.0, "explicit": True},
+                    {"dim_id": "d3", "role": "thickness", "value_mm": 12.0, "explicit": True},
+                ],
+            },
+            {
+                "id": "hole_1",
+                "feature_type": "through_hole",
+                "position_mm": [0, 0, 0],
+                "orientation": [0, 0, 1],
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": 10.0},
+                "associated_dimensions": [
+                    {"dim_id": "d4", "role": "diameter", "value_mm": 10.0, "explicit": True},
+                ],
+            },
+        ],
+        "unassigned_dimensions": [],
+        "ambiguities": [],
+    }
+    cad_ok = {"properties": tess["properties"], "mesh": tess["mesh"], "feature_tree": [{"id": "base", "name": "base", "type": "extrude", "status": "ok"}]}
+    vb = {"front": {"x": 80, "y": 100, "w": 340, "h": 80}}
+
+    # Exact match with critic_verdict=None -> DETERMINISTIC VERIFIED!
+    v_ok = verify_cad_against_drawing(part, cad_ok, img_path, [], vb["front"], tmp_path / "rc1_ok.png", "ok", critic_verdict=None, view_bounds_map=vb, feature_dim_graph=fdg)
+    assert v_ok["deterministic_verified"] is True, v_ok
+    assert v_ok["verification_status"] == "VERIFIED", v_ok
+
+    # Delta = 0.25 mm (> 0.1 mm!) -> MUST NOT grant deterministic VERIFIED!
+    fdg_025 = {
+        **fdg,
+        "features": [
+            {**fdg["features"][0], "associated_dimensions": [
+                {"dim_id": "d1", "role": "length", "value_mm": 100.25, "explicit": True},
+                {"dim_id": "d2", "role": "width", "value_mm": 60.0, "explicit": True},
+                {"dim_id": "d3", "role": "thickness", "value_mm": 12.0, "explicit": True},
+            ]},
+            fdg["features"][1],
+        ],
+    }
+    v_025 = verify_cad_against_drawing(part, cad_ok, img_path, [], vb["front"], tmp_path / "rc1_025.png", "d025", critic_verdict=None, view_bounds_map=vb, feature_dim_graph=fdg_025)
+    assert v_025["deterministic_verified"] is False
+    assert v_025["verification_status"] != "VERIFIED"
+
+    # Unconsumed callout -> MUST NOT grant deterministic VERIFIED!
+    fdg_unc = {**fdg, "unassigned_dimensions": [{"dim_id": "u1", "raw_text": "R3", "role": "fillet_radius", "value_mm": 3.0}]}
+    v_unc = verify_cad_against_drawing(part, cad_ok, img_path, [], vb["front"], tmp_path / "rc1_unc.png", "unc", critic_verdict=None, view_bounds_map=vb, feature_dim_graph=fdg_unc)
+    assert v_unc["deterministic_verified"] is False
+    assert v_unc["verification_status"] != "VERIFIED"
+
+    # CHECK_A = WARN (no view bounds) -> MUST NOT grant deterministic VERIFIED!
+    v_warn = verify_cad_against_drawing(part, cad_ok, None, [], None, tmp_path / "rc1_warn.png", "warn", critic_verdict=None, view_bounds_map={}, feature_dim_graph=fdg)
+    assert v_warn["deterministic_verified"] is False
+    assert v_warn["verification_status"] != "VERIFIED"
