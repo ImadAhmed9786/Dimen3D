@@ -345,3 +345,29 @@ def test_rc4_dxf_view_bounds_map_enables_deterministic_verified(tmp_path: Path):
     assert chk_a["aligned_comparison"]["available"] is True, chk_a
     assert chk_a["status"] == "PASS", chk_a
     assert rec["verification_status"] == "VERIFIED", rec["report"]
+
+
+def test_rc6_dedup_bare_number_vector_pdf_tokens():
+    from app.services.ocr_engine import extract_dimensions_from_texts
+
+    dims = extract_dimensions_from_texts(
+        [
+            {"text": "120", "confidence": 0.98},
+            {"text": "70", "confidence": 0.98},
+            {"text": "10", "confidence": 0.98},
+            {"text": "120 mm LENGTH", "confidence": 0.98},
+            {"text": "70mmWIDTH", "confidence": 0.98},
+            {"text": "10 mmTHICKNESS", "confidence": 0.98},
+            {"text": "45", "confidence": 0.98},  # genuinely standalone -> MUST be kept!
+        ],
+        default_unit="mm",
+        source="explicit_vector",
+    )
+    vals_kinds = {(d["value"], d["kind"]) for d in dims}
+    assert (120.0, "unknown") not in vals_kinds
+    assert (70.0, "unknown") not in vals_kinds
+    assert (10.0, "unknown") not in vals_kinds
+    assert (120.0, "length") in vals_kinds
+    assert (70.0, "width") in vals_kinds
+    assert (10.0, "thickness") in vals_kinds
+    assert (45.0, "unknown") in vals_kinds

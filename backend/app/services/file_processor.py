@@ -560,7 +560,6 @@ def process_pdf(
         "preview_path": str(preview_path),
         "preview_width_px": pw,
         "preview_height_px": ph,
-        "dxf_render_transform": render_tx if render_tx else None,
         "texts": texts,
     }
 

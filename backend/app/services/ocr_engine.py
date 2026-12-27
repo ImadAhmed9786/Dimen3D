@@ -607,6 +607,23 @@ def extract_dimensions_from_texts(
                     "Verify or delete before reconstruction."
                 )
 
+    # RC-6: Drop duplicate standalone bare-number 'unknown' tokens (e.g. '120') when a labeled
+    # dimension with the exact same value & unit (e.g. '120 mm LENGTH') was already extracted.
+    labeled_vals = {
+        (round(float(d["value"]), 2), d.get("unit", default_unit))
+        for d in dims
+        if d.get("kind") != "unknown"
+    }
+    if labeled_vals:
+        dims = [
+            d for d in dims
+            if not (
+                d.get("kind") == "unknown"
+                and re.fullmatch(r"\d+(?:\.\d+)?", str(d.get("raw_text") or "").strip())
+                and (round(float(d["value"]), 2), d.get("unit", default_unit)) in labeled_vals
+            )
+        ]
+
     return dims
 
 
