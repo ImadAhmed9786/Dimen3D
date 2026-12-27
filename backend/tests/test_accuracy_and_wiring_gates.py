@@ -493,14 +493,17 @@ def test_phase3_hole_position_vector_raster_callout_and_uncalibratable(tmp_path:
     assert rv["calibrated"] is True and not rv["issues"]
     assert len(rv["holes"]) == 2
     assert rv["holes"][0]["position_source"] == "vector"
-    assert abs(rv["holes"][0]["x"] - (-40.0)) < 0.05 and abs(rv["holes"][0]["y"] - (-20.0)) < 0.05
+    # PDF Y grows downward: (ox + 40*s, oy + 20*s) -> (+40, -20) sorts first by (cy_mm, cx_mm)
+    coords = sorted((round(h["x"], 2), round(h["y"], 2)) for h in rv["holes"])
+    assert abs(coords[0][0] - (-40.0)) < 0.05 and abs(coords[0][1] - 20.0) < 0.05, coords
+    assert abs(coords[1][0] - 40.0) < 0.05 and abs(coords[1][1] - (-20.0)) < 0.05, coords
 
     # 2. Callout disagreement > 0.1 mm -> MUST flag issue naming hole and both values!
     r_dis = extract_plate_holes_and_views(
         Path(prep["preview_path"]), L, W, H, 10.0, 2,
         pdf_vector_rects=prep["pdf_vector_rects"],
         pdf_vector_circles=prep["pdf_vector_circles"],
-        callout_positions=[{"x": -38.5, "y": -20.0}, {"x": 40.0, "y": 20.0}],
+        callout_positions=[{"x": 41.5, "y": -20.0}, {"x": -40.0, "y": 20.0}],
     )
     assert any("hole_1" in iss and "disagrees" in iss for iss in r_dis["issues"]), r_dis["issues"]
 
