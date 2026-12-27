@@ -188,6 +188,23 @@ def build_feature_dim_graph(
     def _find_by_type(*ftypes: str) -> List[Dict[str, Any]]:
         return [f for f in feat_list if f["feature_type"] in ftypes]
 
+    def _extract_callout_qty(dim: Dict[str, Any]) -> Optional[int]:
+        """Extract explicit quantity prefix (e.g., '4xØ10', '6× Hole Ø11', 'Count: 4')."""
+        notes = str(dim.get("notes") or "")
+        m_note = re.search(r"count\s*:\s*(\d+)", notes, re.IGNORECASE)
+        if m_note:
+            q = int(m_note.group(1))
+            if q >= 2:
+                return q
+        for field in (dim.get("raw_text"), dim.get("label")):
+            s = str(field or "")
+            m = re.search(r"\b(\d+)\s*[x×\-]\s*(?:holes?\s*)?(?:Ø|ø|∅|Φ|φ|dia\.?)\s*\d", s, re.IGNORECASE)
+            if m:
+                q = int(m.group(1))
+                if q >= 2:
+                    return q
+        return None
+
     def _try_scored_link(
         d: Dict[str, Any],
         role: str,
@@ -264,7 +281,7 @@ def build_feature_dim_graph(
                 match_score = 0.0
                 note = f"Bound axis role '{role}' to {matched['id']}."
 
-        # 2. Inner/outer diameters -> strictly scored match against circular/bore/stepped features
+        # 2. Inner/outer diameters -> strictly scored match (with shared Nx group binding for quantity prefixes!)
         elif role in ("inner_diameter", "outer_diameter", "diameter", "counterbore_diameter"):
             cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body")
             if role == "inner_diameter":
@@ -273,6 +290,43 @@ def build_feature_dim_graph(
                 cands = _find_by_type("revolved_body", "stepped_segment") or cands
             elif role == "counterbore_diameter":
                 cands = _find_by_type("counterbore") or cands
+
+            qty = _extract_callout_qty(d) if role == "diameter" else None
+            if qty is not None and cands:
+                hole_cands = [c for c in cands if c["feature_type"] in ("through_hole", "blind_hole", "counterbore", "central_bore")]
+                matching_grp: List[Tuple[float, Dict[str, Any]]] = []
+                for hc in hole_cands:
+                    cp = hc.get("params", {}) or {}
+                    cd = float(cp.get("diameter_mm") or 0.0)
+                    if cd > 0.0:
+                        dv = abs(cd - val_mm) / max(val_mm, cd, 1.0)
+                        if dv <= MATCH_SCORE_THRESHOLD:
+                            matching_grp.append((dv, hc))
+                if len(matching_grp) == qty:
+                    grp_note = f"Shared {qty}× callout Ø{val_mm:g} mm bound to equal-diameter hole group ({', '.join(hc['id'] for _, hc in matching_grp)})."
+                    for dv, hc in matching_grp:
+                        hc["associated_dimensions"].append(
+                            _make_dim_link(d, role, explicit=is_explicit, note=grp_note, match_score=dv)
+                        )
+                        if is_explicit:
+                            hc["explicit_or_inferred"] = "explicit"
+                    continue
+                else:
+                    amb_list.append(
+                        f"Quantity mismatch for '{d.get('raw_text') or d.get('label')}': callout specifies {qty}× Ø{val_mm:g} mm, found {len(matching_grp)} matching hole(s)."
+                    )
+                    unassigned_dims.append(
+                        _make_dim_link(
+                            d, role, explicit=is_explicit,
+                            note=f"Unassigned — quantity prefix {qty}× does not match {len(matching_grp)} hole(s) within threshold {MATCH_SCORE_THRESHOLD:.2f}.",
+                            candidates=[
+                                {"feature_id": hc["id"], "feature_type": hc["feature_type"], "score": round(dv, 4), "feature_value_mm": round(float(hc["params"].get("diameter_mm", 0.0)), 3)}
+                                for dv, hc in matching_grp[:6]
+                            ],
+                        )
+                    )
+                    continue
+
             matched, match_score, cand_list, note = _try_scored_link(
                 d, role, val_mm, cands,
                 param_keys=("diameter_mm", "outer_diameter_mm"),

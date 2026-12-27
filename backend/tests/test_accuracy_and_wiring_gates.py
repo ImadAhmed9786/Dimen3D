@@ -280,3 +280,27 @@ def test_rc2_thickness_never_maps_to_wall_thickness_with_pockets():
     assert "thickness" in env_roles, fdg
     # Plate thickness must NOT produce a false Low-confidence wall_thickness ambiguity against pocket_2!
     assert not any("22" in a and "wall_thickness" in a for a in fdg["ambiguities"]), fdg["ambiguities"]
+
+
+def test_rc5_quantity_prefix_binds_equal_group_and_flags_count_mismatch():
+    four_holes = [
+        {"id": f"hole_{i}", "feature_type": "through_hole", "params": {"diameter_mm": 10.0}, "view_xy": [x, y]}
+        for i, (x, y) in enumerate([(-30, -20), (30, -20), (-30, 20), (30, 20)], start=1)
+    ]
+    # Exact match: 4xØ10 binds to all 4 holes with ZERO ambiguity!
+    fdg_ok = build_feature_dim_graph(
+        four_holes,
+        [{"id": "d_qty", "label": "4× Hole Ø10", "raw_text": "4xØ10", "kind": "diameter", "value": 10.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.98, "notes": "Count: 4"}],
+    )
+    assert fdg_ok["summary"]["ambiguity_count"] == 0, fdg_ok["ambiguities"]
+    assert fdg_ok["summary"]["unassigned_dim_count"] == 0
+    assert fdg_ok["summary"]["explicit_associated_dim_count"] == 4
+
+    # Count mismatch: 6xØ10 with only 4 matching holes -> MUST leave unassigned & flag ambiguity!
+    fdg_bad = build_feature_dim_graph(
+        four_holes,
+        [{"id": "d_qty6", "label": "6× Hole Ø10", "raw_text": "6xØ10", "kind": "diameter", "value": 10.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.98, "notes": "Count: 6"}],
+    )
+    assert fdg_bad["summary"]["explicit_associated_dim_count"] == 0
+    assert fdg_bad["summary"]["unassigned_dim_count"] == 1
+    assert any("mismatch" in a.lower() for a in fdg_bad["ambiguities"]), fdg_bad["ambiguities"]
