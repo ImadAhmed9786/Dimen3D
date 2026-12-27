@@ -1,23 +1,12 @@
-"""Genuine End-to-End BLIND 2D-to-3D CAD Reconstruction Benchmark (ZERO ground-truth leakage!).
+"""End-to-End BLIND 2D-to-3D CAD Reconstruction Benchmark (DXF synthetic + denominator-safe aggregation).
 
-Architecture:
-1. Generates 27 reference CAD solids (build123d / OpenCASCADE B-Rep) across 9 mechanical component families:
-     - shaft, flange, bearing_housing, l_bracket, mounting_plate,
-       stepped_component, cavity_housing, holes_and_slots, multi_feature_part
-   Split strictly into: development (9) / validation (9) / blind_test (9).
-2. Saves reference .step solids + ground-truth metadata in `reference/` (NEVER read by DIMEN3D!).
-3. Exports multi-view engineering drawings (DXF with Front/Top/Side/Section views, hidden lines,
-   centerlines, and real annotations + 3 raster PNG multi-view/section drawings) into `drawings/`.
-4. Adds 2 deliberate incomplete drawings (missing thickness/scale) to verify honest NEEDS CLARIFICATION.
-5. Feeds ONLY each drawing file path into `reconstruct_blind_from_drawing()` (zero ground-truth parameters!).
-6. Evaluates every reconstructed B-Rep solid against its hidden reference .step using OpenCASCADE:
-   - B-Rep validity & solid count
-   - BBox error (X/Y/Z sorted & axis-aligned, mm)
-   - Volume error (%) & Surface area error (%)
-   - True 3D Boolean IoU: vol(ref ∩ rec) / vol(ref ∪ rec)
-   - Bidirectional surface distance (mean, p95, Hausdorff mm)
-   - Analytic cylinder diameter error (mm)
-   - Honest 4-tier verification_status (never lies!)
+NOTE ON HONEST SCOPE:
+  - This script generates 27 synthetic DXF multi-view drawings across 9 mechanical families
+    (development/validation/blind_test splits vary parameters within those 9 families — NOT unseen
+    part families!). Use `honest_multiformat_benchmark.py` for multi-format non-template evaluation.
+  - Only the drawing file path enters `reconstruct_blind_from_drawing()` (strict blind boundary).
+  - Failures/crashes ALWAYS score IoU = 0.0, volume_error_pct = 100.0, bbox_err = 999.0 and STAY
+    in every denominator. Watertightness is reported separately as a sanity check, NEVER accuracy.
 """
 from __future__ import annotations
 
@@ -346,6 +335,7 @@ def main() -> None:
             "id": item["id"],
             "family": item["family"],
             "split": item["split"],
+            "format": Path(item["drawing_path"]).suffix.lstrip(".").lower(),
             "elapsed_s": round(time.perf_counter() - t_item, 2),
             "verification_status": ver_status,
             "iterations": iters,
@@ -376,28 +366,39 @@ def main() -> None:
     }
     print(f"[INC_01] incomplete_drawing -> {incomplete_check['verification_status']} | missing={incomplete_check['missing_info']}")
 
-    # Aggregate per family and per split
+    # Aggregate per family, per split, and per format — FAILURES STAY IN EVERY DENOMINATOR (IoU = 0.0)!
     def _agg(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
-        ious = [r["boolean_iou_3d"] for r in rows if "boolean_iou_3d" in r]
-        verrs = [r["volume_error_pct"] for r in rows if "volume_error_pct" in r]
-        berrs = [r["max_bbox_error_mm"] for r in rows if "max_bbox_error_mm" in r]
-        sdists = [r["mean_surface_dist_mm"] for r in rows if r.get("mean_surface_dist_mm") is not None]
+        if not rows:
+            return {"count": 0}
+        ious = [float(r["boolean_iou_3d"]) if (r.get("error") is None and r.get("boolean_iou_3d") is not None) else 0.0 for r in rows]
+        verrs = [float(r["volume_error_pct"]) if (r.get("error") is None and r.get("volume_error_pct") is not None) else 100.0 for r in rows]
+        berrs = [float(r["max_bbox_error_mm"]) if (r.get("error") is None and r.get("max_bbox_error_mm") is not None) else 999.0 for r in rows]
+        sdists = [float(r["mean_surface_dist_mm"]) if (r.get("error") is None and r.get("mean_surface_dist_mm") is not None) else 999.0 for r in rows]
+        cerrs = [float(r["max_cylinder_diam_error_mm"]) if (r.get("error") is None and r.get("max_cylinder_diam_error_mm") is not None) else 999.0 for r in rows]
         return {
             "count": len(rows),
-            "valid_solids": sum(1 for r in rows if r.get("rec_valid") and r.get("rec_solids") == 1),
+            "VERIFIED": sum(1 for r in rows if r.get("verification_status") == "VERIFIED"),
+            "PARTIALLY VERIFIED": sum(1 for r in rows if r.get("verification_status") == "PARTIALLY VERIFIED"),
+            "NEEDS CLARIFICATION": sum(1 for r in rows if r.get("verification_status") == "NEEDS CLARIFICATION"),
+            "FAILED": sum(1 for r in rows if r.get("verification_status") == "FAILED" or r.get("error") is not None),
+            "watertight_sanity_count": sum(1 for r in rows if r.get("rec_valid") and r.get("rec_solids") == 1),
             "step_roundtrip_ok": sum(1 for r in rows if r.get("step_roundtrip_ok")),
             "high_accuracy_iou_ge_095": sum(1 for x in ious if x >= 0.95),
-            "mean_boolean_iou_3d": round(float(np.mean(ious)), 4) if ious else 0.0,
-            "mean_volume_error_pct": round(float(np.mean(verrs)), 2) if verrs else 100.0,
-            "mean_max_bbox_err_mm": round(float(np.mean(berrs)), 2) if berrs else 999.0,
-            "mean_surface_dist_mm": round(float(np.mean(sdists)), 3) if sdists else 999.0,
+            "mean_boolean_iou_3d": round(float(np.mean(ious)), 4),
+            "mean_volume_error_pct": round(float(np.mean(verrs)), 2),
+            "mean_max_bbox_err_mm": round(float(np.mean(berrs)), 2),
+            "mean_surface_dist_mm": round(float(np.mean(sdists)), 3),
+            "mean_cyl_diam_err_mm": round(float(np.mean(cerrs)), 3),
         }
 
+    formats_seen = sorted({r.get("format", "dxf") for r in results})
     summary = {
         "total_drawings": len(results),
         "elapsed_s": round(time.perf_counter() - t0, 1),
+        "note": "Failures score IoU=0.0, volume_err=100%, bbox_err=999mm and stay in every denominator. watertight_sanity_count is NOT an accuracy metric.",
         "overall": _agg(results),
         "by_split": {sp: _agg([r for r in results if r["split"] == sp]) for sp in splits},
+        "by_format": {fm: _agg([r for r in results if r.get("format") == fm]) for fm in formats_seen},
         "by_family": {fam: _agg([r for r in results if r["family"] == fam]) for fam in families},
         "incomplete_drawing_check": incomplete_check,
     }

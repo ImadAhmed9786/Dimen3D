@@ -1,7 +1,10 @@
-"""Generate & evaluate a real 50-drawing engineering CAD benchmark dataset (30 dev / 10 val / 10 held-out test).
+"""CAD-Generation Smoke Test (50 parametric specs) — NOT a drawing reconstruction benchmark!
 
-Every drawing is a genuine DXF file with explicit dimensions and a ground-truth parametric CAD specification.
-No results are fabricated — every number is measured directly from DIMEN3D's parser, OpenCASCADE kernel, and STEP round-trip.
+HONEST DISCLAIMER:
+  This script passes the ground-truth `ParametricModelSpec` directly into `generate_cad_result()`.
+  It verifies OpenCASCADE B-Rep generation, STEP round-trip, and basic DXF parsing of text labels.
+  It does NOT test blind 2D-drawing-to-3D reconstruction accuracy.
+  For honest end-to-end blind evaluation, run `backend/scripts/honest_multiformat_benchmark.py`.
 """
 from __future__ import annotations
 

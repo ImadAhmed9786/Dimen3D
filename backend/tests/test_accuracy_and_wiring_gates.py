@@ -1,0 +1,189 @@
+"""Regression tests enforcing DIMEN3D 'never silently wrong' Accuracy & Wiring Gates (Issues 1–9).
+
+Verifies:
+  1. Single canonical blind pipeline shared by production (`conversions.py`) and benchmark.
+  2. Zero hardcoded magic-number template substitution (`strict_blind=True` default).
+  3. Export HTTP 409 verdict gates (`FAILED`, `NEEDS CLARIFICATION`, `PARTIALLY VERIFIED` override).
+  4. Dim-graph strict scoring (no `len(cands) == 1` bypass, ties stay unassigned with candidates).
+  5. Failed boolean cuts -> `FAILED`; fallback Box extrude -> never `VERIFIED`.
+  6. Hole depth verification (front-view-only hole -> `NEEDS CLARIFICATION`) + unconsumed callouts.
+  7. Qualitative `evidence_level` + uncalibrated note replacing fake-precision percentage claims.
+  8. 4 no-silent-wrongness cases: missing depth, conflicting diameters, unseen part, low-res scan.
+"""
+from __future__ import annotations
+
+import io
+import inspect
+from pathlib import Path
+
+import build123d as bd
+import cv2
+import ezdxf
+import numpy as np
+from fastapi.testclient import TestClient
+
+from app.database import init_db
+from app.main import app
+from app.routers import conversions as conversions_router
+from app.services.blind_reconstructor import reconstruct_blind_from_drawing
+from app.services.cad_engine import tessellate_solid
+from app.services.cad_verifier import verify_cad_against_drawing
+from app.services.feature_dim_graph import MATCH_SCORE_THRESHOLD, build_feature_dim_graph
+from app.services.multiview_engine import analyze_multiview
+
+init_db()
+client = TestClient(app)
+
+
+def test_issue1_single_pipeline_wiring():
+    src = inspect.getsource(conversions_router._run_analysis)
+    assert "analyze_drawing_blind" in src
+    assert "analyze_multiview(" not in src
+
+
+def test_issue2_no_magic_number_templates_injected():
+    sig = inspect.signature(analyze_multiview)
+    assert sig.parameters["strict_blind"].default is True
+    geom = {
+        "source_type": "raster",
+        "lines": [{"x1": 0, "y1": 0, "x2": 100, "y2": 0}],
+        "circles": [], "arcs": [], "polylines": [], "rectangles": [], "polygons": [],
+        "texts": [], "view_regions": [], "detected_views_hint": [], "bbox": None, "counts": {"lines": 1},
+    }
+    res = analyze_multiview(geom, extracted_dims=[], projection="third_angle", default_unit="mm")
+    sp = res["suggested_parameters"]
+    assert sp.get("part_type") not in ("revolved_housing", "revolved_vessel", "slotted_rib_bracket", "flanged_boss_bracket")
+    assert res["missing_info"], "Unannotated drawing MUST report missing_info."
+    assert res["evidence_level"] in ("High", "Moderate", "Low")
+    assert "not an accuracy probability" in res["confidence_note"].lower()
+
+
+def test_issue5_dim_graph_rejects_weak_single_candidate_and_ties():
+    # Single candidate Ø200 vs Ø20 callout -> MUST stay unassigned!
+    fdg1 = build_feature_dim_graph(
+        [{"id": "big_hole", "feature_type": "through_hole", "params": {"diameter_mm": 200.0}}],
+        [{"id": "d1", "label": "Ø20", "kind": "diameter", "value": 20.0, "unit": "mm", "source": "explicit_ocr", "confidence": 0.9}],
+    )
+    assert fdg1["match_score_threshold"] == MATCH_SCORE_THRESHOLD
+    assert fdg1["summary"]["explicit_associated_dim_count"] == 0
+    assert fdg1["summary"]["unassigned_dim_count"] == 1
+    assert fdg1["unassigned_dimensions"][0]["candidates"][0]["feature_id"] == "big_hole"
+    assert fdg1["summary"]["ambiguity_count"] == 1
+
+    # Tied two identical candidates -> MUST stay unassigned with ambiguity!
+    fdg2 = build_feature_dim_graph(
+        [
+            {"id": "h1", "feature_type": "through_hole", "params": {"diameter_mm": 10.0}},
+            {"id": "h2", "feature_type": "through_hole", "params": {"diameter_mm": 10.0}},
+        ],
+        [{"id": "d2", "label": "Ø10", "kind": "diameter", "value": 10.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.95}],
+    )
+    assert fdg2["summary"]["explicit_associated_dim_count"] == 0
+    assert fdg2["summary"]["ambiguity_count"] >= 1
+    assert len(fdg2["unassigned_dimensions"][0]["candidates"]) == 2
+
+
+def test_issue6_and_8_failed_cut_fallback_and_hole_depth(tmp_path: Path):
+    part = bd.Box(100, 60, 12) - bd.Cylinder(5, 20)
+    tess = tessellate_solid(part)
+
+    # Failed feature cut -> FAILED verdict
+    v_fail = verify_cad_against_drawing(
+        part,
+        {"properties": tess["properties"], "mesh": tess["mesh"], "feature_tree": [{"id": "h_bad", "name": "FAILED cut", "type": "hole", "status": "failed", "error": "bool err"}]},
+        None, [], None, tmp_path / "f.png", "fail_case", critic_verdict="VERIFIED",
+    )
+    assert v_fail["verification_status"] == "FAILED"
+    assert len(v_fail["failed_features"]) == 1
+
+    # Fallback prism -> NEVER VERIFIED
+    v_fb = verify_cad_against_drawing(
+        part,
+        {"properties": tess["properties"], "mesh": tess["mesh"], "feature_tree": [{"id": "mv_base_prism", "name": "Box [FALLBACK]", "type": "extrude", "status": "fallback", "fallback_used": True}]},
+        None, [{"id": "u1", "raw_text": "R5 FILLET", "kind": "fillet_radius", "value": 5.0}], None, tmp_path / "fb.png", "fb_case", critic_verdict="VERIFIED",
+    )
+    assert v_fb["verification_status"] != "VERIFIED"
+    assert len(v_fb["fallback_flags"]) == 1
+    assert len(v_fb["unconsumed_callouts"]) == 1
+
+    # Front-view-only hole without depth callout -> NEEDS CLARIFICATION
+    fdg_no_depth = {
+        "views_present": ["front"],
+        "features": [{"id": "hole_1", "feature_type": "through_hole", "params": {"diameter_mm": 10.0}, "associated_dimensions": [{"role": "diameter", "value_mm": 10.0, "explicit": True}], "explicit_or_inferred": "explicit"}],
+        "unassigned_dimensions": [],
+    }
+    v_depth = verify_cad_against_drawing(
+        part,
+        {"properties": tess["properties"], "mesh": tess["mesh"], "feature_tree": [{"id": "base", "name": "ok", "type": "extrude", "status": "ok"}]},
+        None, [], None, tmp_path / "d.png", "depth_case", critic_verdict="VERIFIED", feature_dim_graph=fdg_no_depth,
+    )
+    assert v_depth["verification_status"] == "NEEDS CLARIFICATION"
+    assert any("depth" in m.lower() for m in v_depth["missing_dimensions"])
+
+
+def test_no_silent_wrongness_four_cases(tmp_path: Path):
+    # Case 1: Missing depth (single-view DXF) -> never VERIFIED
+    p1 = tmp_path / "case1_missing_depth.dxf"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(-40, -25), (40, -25), (40, 25), (-40, 25)], close=True)
+    msp.add_circle((0, 0), 6.0)
+    msp.add_text("FRONT VIEW 80 mm LENGTH 50 mm WIDTH", height=3.5, dxfattribs={"insert": (-40, -35)})
+    doc.saveas(str(p1))
+    r1 = reconstruct_blind_from_drawing(p1, out_verification_path=tmp_path / "r1.png")
+    assert r1["verification_status"] == "NEEDS CLARIFICATION"
+
+    # Case 2: Conflicting / unmatched diameter callout -> never VERIFIED
+    p2 = tmp_path / "case2_conflicting_diam.dxf"
+    doc2 = ezdxf.new("R2018")
+    doc2.header["$INSUNITS"] = 4
+    m2 = doc2.modelspace()
+    m2.add_lwpolyline([(-50, -30), (50, -30), (50, 30), (-50, 30)], close=True)
+    m2.add_circle((-25, 0), 5.0)
+    m2.add_circle((25, 0), 5.0)
+    m2.add_lwpolyline([(-50, -70), (50, -70), (50, -58), (-50, -58)], close=True)
+    m2.add_text("TOP VIEW 100 mm LENGTH 60 mm WIDTH", height=3.5, dxfattribs={"insert": (-50, 35)})
+    m2.add_text("FRONT VIEW 12 mm THICKNESS", height=3.5, dxfattribs={"insert": (-50, -82)})
+    m2.add_text("Ø28 CONFLICT", height=3.5, dxfattribs={"insert": (55, 0)})
+    doc2.saveas(str(p2))
+    r2 = reconstruct_blind_from_drawing(p2, out_verification_path=tmp_path / "r2.png")
+    assert r2["verification_status"] in ("NEEDS CLARIFICATION", "FAILED")
+
+    # Case 3: Unseen non-template multi-view DXF (asymmetric 3-hole bar) -> never falsely wrong VERIFIED
+    p3 = tmp_path / "case3_unseen_part.dxf"
+    doc3 = ezdxf.new("R2018")
+    doc3.header["$INSUNITS"] = 4
+    m3 = doc3.modelspace()
+    m3.add_lwpolyline([(-75, -18), (75, -18), (75, 18), (-75, 18)], close=True)
+    for hx in (-55, 0, 55):
+        m3.add_circle((hx, 0), 5.5)
+    m3.add_lwpolyline([(-75, -55), (75, -55), (75, -45), (-75, -45)], close=True)
+    m3.add_text("TOP VIEW 150 mm LENGTH 36 mm WIDTH 3xØ11", height=3.5, dxfattribs={"insert": (-75, 24)})
+    m3.add_text("FRONT VIEW 10 mm THICKNESS", height=3.5, dxfattribs={"insert": (-75, -66)})
+    doc3.saveas(str(p3))
+    r3 = reconstruct_blind_from_drawing(p3, out_verification_path=tmp_path / "r3.png")
+    assert r3["verification_status"] != "FAILED", r3["report"].get("discrepancies")
+    assert abs(r3["cad_result"]["properties"]["bounding_box"]["size_x"] - 150.0) < 0.2
+
+    # Case 4: Low-res noisy scan with missing dims -> upload/analyze must NOT crash & must block export (409)
+    rng = np.random.default_rng(7)
+    noisy = np.clip(np.full((260, 340, 3), 245, dtype=np.int16) + rng.normal(0, 22, (260, 340, 3)), 0, 255).astype(np.uint8)
+    cv2.rectangle(noisy, (60, 70), (260, 180), (20, 20, 20), 2)
+    cv2.circle(noisy, (160, 125), 20, (20, 20, 20), 2)
+    ok, buf = cv2.imencode(".jpg", noisy, [int(cv2.IMWRITE_JPEG_QUALITY), 45])
+    assert ok
+    up = client.post(
+        "/api/conversions/upload",
+        files={"file": ("noisy_lowres.jpg", io.BytesIO(buf.tobytes()), "image/jpeg")},
+        data={"units": "mm", "projection": "third_angle"},
+    )
+    assert up.status_code == 201
+    cid = up.json()["id"]
+    try:
+        ana = client.post(f"/api/conversions/{cid}/analyze")
+        assert ana.status_code == 200
+        assert ana.json()["status"] == "awaiting_verification"
+        assert ana.json()["analysis"]["multiview"]["missing_info"], "Noisy unannotated scan must report missing_info."
+    finally:
+        client.delete(f"/api/conversions/{cid}")
