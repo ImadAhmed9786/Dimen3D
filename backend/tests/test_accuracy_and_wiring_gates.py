@@ -460,3 +460,78 @@ def test_step4_engineer_one_click_clarification_and_traceability(tmp_path: Path)
         assert eng_log[0]["value_mm"] == 12.0
     finally:
         client.delete(f"/api/conversions/{cid}")
+
+
+def test_phase3_hole_position_vector_raster_callout_and_uncalibratable(tmp_path: Path):
+    import fitz
+    from app.services.file_processor import process_pdf
+    from app.services.hole_position_extractor import extract_plate_holes_and_views
+
+    # 1. Vector PDF exact hole centers (0.00 mm error, source="vector")
+    vpdf = tmp_path / "vec_exact.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=842, height=595)
+    L, W, H, s = 120.0, 80.0, 12.0, 3.0
+    ox, oy = 320.0, 220.0
+    oy_fr = oy + (W * 0.5 + 32.0 + H * 0.5) * s
+    sh = page.new_shape()
+    sh.draw_rect(fitz.Rect(ox - L * 0.5 * s, oy - W * 0.5 * s, ox + L * 0.5 * s, oy + W * 0.5 * s))
+    sh.draw_circle(fitz.Point(ox - 40.0 * s, oy - 20.0 * s), 5.0 * s)
+    sh.draw_circle(fitz.Point(ox + 40.0 * s, oy + 20.0 * s), 5.0 * s)
+    sh.draw_rect(fitz.Rect(ox - L * 0.5 * s, oy_fr - H * 0.5 * s, ox + L * 0.5 * s, oy_fr + H * 0.5 * s))
+    sh.finish(color=(0, 0, 0), width=1.4)
+    sh.commit()
+    doc.save(str(vpdf))
+    doc.close()
+
+    prep = process_pdf(vpdf, "p3_vec.png")
+    rv = extract_plate_holes_and_views(
+        Path(prep["preview_path"]), L, W, H, 10.0, 2,
+        pdf_vector_rects=prep["pdf_vector_rects"],
+        pdf_vector_circles=prep["pdf_vector_circles"],
+    )
+    assert rv["calibrated"] is True and not rv["issues"]
+    assert len(rv["holes"]) == 2
+    assert rv["holes"][0]["position_source"] == "vector"
+    assert abs(rv["holes"][0]["x"] - (-40.0)) < 0.05 and abs(rv["holes"][0]["y"] - (-20.0)) < 0.05
+
+    # 2. Callout disagreement > 0.1 mm -> MUST flag issue naming hole and both values!
+    r_dis = extract_plate_holes_and_views(
+        Path(prep["preview_path"]), L, W, H, 10.0, 2,
+        pdf_vector_rects=prep["pdf_vector_rects"],
+        pdf_vector_circles=prep["pdf_vector_circles"],
+        callout_positions=[{"x": -38.5, "y": -20.0}, {"x": 40.0, "y": 20.0}],
+    )
+    assert any("hole_1" in iss and "disagrees" in iss for iss in r_dis["issues"]), r_dis["issues"]
+
+    # 3. Uncalibratable X/Y scale residual (> 0.5%) -> MUST return calibrated=False + issue!
+    r_bad_scale = extract_plate_holes_and_views(
+        Path(prep["preview_path"]), 125.0, 80.0, H, 10.0, 2,
+        pdf_vector_rects=prep["pdf_vector_rects"],
+        pdf_vector_circles=prep["pdf_vector_circles"],
+    )
+    assert r_bad_scale["calibrated"] is False
+    assert any("residual" in iss.lower() for iss in r_bad_scale["issues"])
+
+    # 4. Raster PNG calibrated sub-pixel center + source="raster-measured"
+    img = np.full((800, 1200, 3), 255, dtype=np.uint8)
+    s_r = 3.0
+    cv2.rectangle(img, (400, 200), (760, 440), (0, 0, 0), 2)  # 360x240 -> 120x80 mm
+    cv2.circle(img, (400 + 60, 200 + 120), 15, (0, 0, 0), 2)  # (-40, 0) mm, Ø10
+    cv2.rectangle(img, (400, 520), (760, 556), (0, 0, 0), 2)  # 12 mm thick Front
+    p_png = tmp_path / "p3_ras.png"
+    cv2.imwrite(str(p_png), img)
+    rr = extract_plate_holes_and_views(p_png, 120.0, 80.0, 12.0, 10.0, 1)
+    assert rr["calibrated"] is True and not rr["issues"], rr["issues"]
+    assert rr["holes"][0]["position_source"] == "raster-measured"
+    assert abs(rr["holes"][0]["x"] - (-40.0)) < 0.35 and abs(rr["holes"][0]["y"]) < 0.35
+
+    # 5. multiview_engine product path must NOT emit proportion hole_margin (> 0)
+    mv = analyze_multiview(
+        {"source_type": "raster", "lines": [{"x1": 0, "y1": 0, "x2": 100, "y2": 0}], "circles": [], "arcs": [], "polylines": [], "rectangles": [], "polygons": [], "texts": [], "view_regions": [], "detected_views_hint": [], "bbox": None, "counts": {"lines": 1}},
+        [],
+        projection="third_angle",
+        default_unit="mm",
+        strict_blind=True,
+    )
+    assert float(mv["suggested_parameters"]["hole_margin"]) == 0.0
