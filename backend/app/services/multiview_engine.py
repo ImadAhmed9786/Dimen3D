@@ -18,7 +18,7 @@ def analyze_multiview(
     projection: str = "third_angle",
     default_unit: str = "mm",
     image_path: Optional[Any] = None,
-    strict_blind: bool = False,
+    strict_blind: bool = True,
 ) -> Dict[str, Any]:
     """Identify orthographic views, check projection consistency, and flag missing info."""
     regions = geometry.get("view_regions", [])
@@ -61,22 +61,45 @@ def analyze_multiview(
                     "view_type": vname,
                     "detection_source": "text_label",
                     "label": raw_t,
+                    "label_x": t.get("x"),
+                    "label_y": t.get("y"),
                     "confidence": 0.92,
                 })
 
-    # Always merge CV layout-classified regions AND attach bounds onto text-label views that lacked them!
+    # Merge CV layout-classified regions onto text-label views using SPATIAL PROXIMITY to the label (x, y) first!
     hints = geometry.get("detected_views_hint", [])
     if hints:
         if not detected_views:
             detected_views = list(hints)
         else:
-            hint_by_type = {h["view_type"]: h.get("bounds") for h in hints if h.get("bounds")}
-            existing_types = {v["view_type"] for v in detected_views}
+            import math as _m
+            used_hint_idx: set[int] = set()
             for v in detected_views:
-                if not v.get("bounds") and v["view_type"] in hint_by_type:
-                    v["bounds"] = hint_by_type[v["view_type"]]
-            for h in hints:
-                if h["view_type"] not in existing_types:
+                if v.get("bounds"):
+                    continue
+                lx, ly = v.get("label_x"), v.get("label_y")
+                if lx is not None and ly is not None:
+                    cands = [(i, h) for i, h in enumerate(hints) if i not in used_hint_idx and h.get("bounds")]
+                    if cands:
+                        def _dist_lb(hb: Dict[str, Any]) -> float:
+                            bx0, by0 = float(hb["x"]), float(hb["y"])
+                            bx1, by1 = bx0 + float(hb["w"]), by0 + float(hb["h"])
+                            return _m.hypot(max(bx0 - float(lx), 0.0, float(lx) - bx1), max(by0 - float(ly), 0.0, float(ly) - by1))
+                        best_i, best_h = min(cands, key=lambda ih: _dist_lb(ih[1]["bounds"]))
+                        v["bounds"] = best_h["bounds"]
+                        used_hint_idx.add(best_i)
+            # Fallback match remaining unbound text views by view_type
+            for v in detected_views:
+                if v.get("bounds"):
+                    continue
+                for i, h in enumerate(hints):
+                    if i not in used_hint_idx and h.get("bounds") and h.get("view_type") == v["view_type"]:
+                        v["bounds"] = h["bounds"]
+                        used_hint_idx.add(i)
+                        break
+            existing_types = {v["view_type"] for v in detected_views}
+            for i, h in enumerate(hints):
+                if i not in used_hint_idx and h["view_type"] not in existing_types:
                     detected_views.append(h)
                     existing_types.add(h["view_type"])
 
@@ -161,6 +184,10 @@ def analyze_multiview(
 
     # Build a sensible initial ParametricModelSpec strictly prioritizing explicit dimensions
     suggested = _infer_parameters(geometry, extracted_dims, default_unit, projection)
+    for k_def in suggested.pop("_assumed_defaults_used", []):
+        missing_info.append(
+            f"Primary '{k_def}' dimension was not extracted from the drawing (UI placeholder only — engineer confirmation required)."
+        )
 
     # True general-purpose multi-view geometric reconstruction (replaces blind custom_profile silhouette extrusion!)
     section_profile = None
@@ -180,17 +207,44 @@ def analyze_multiview(
             inconsistencies.extend(ortho_corr.get("inconsistencies", []))
             views_map = ortho_corr.get("views_with_bounds", {})
 
+            # First detect circular/concentric companion features in Front/Top BEFORE deciding if section revolve is valid!
+            front_b = views_map.get("front") or views_map.get("top") or bbox
+            circular_info = extract_circular_and_bolt_patterns(img_p, front_b, circles, scale_mm_per_px=None)
+            has_circ_comp = bool(circular_info and circular_info.get("has_concentric_rings"))
+
             # Pick the best section view candidate (explicit 'section', else view with hatched cues / side)
             sec_bounds = views_map.get("section") or (views_map.get("side") if counts.get("section_lines", 0) > 0 else None)
-            if sec_bounds is None and counts.get("section_lines", 0) > 0:
-                sec_bounds = views_map.get("top") or views_map.get("front")
+            if sec_bounds is None and has_circ_comp and views_map.get("side"):
+                sec_bounds = views_map.get("side")
 
             if sec_bounds is not None:
-                section_profile = extract_section_profile(img_p, sec_bounds, extracted_dims)
+                section_profile = extract_section_profile(
+                    img_p,
+                    sec_bounds,
+                    extracted_dims,
+                    has_circular_companion=has_circ_comp,
+                )
+                # Guard: never scale an outer envelope from a small internal hole/bore Ø when far larger
+                # explicit linear dimensions exist on the same drawing (e.g. Ø15 bore inside an 80×40×35 part!).
+                if section_profile is not None and section_profile.get("scale_verified"):
+                    max_lin = max(
+                        (
+                            _to_mm(float(d["value"]), d.get("unit", default_unit))
+                            for d in extracted_dims
+                            if d.get("unit") != "deg" and d.get("kind") != "diameter"
+                            and float(d.get("confidence", 0.8)) >= 0.45
+                            and 5.0 <= float(d.get("value", 0)) <= 5000.0
+                        ),
+                        default=0.0,
+                    )
+                    sp_od = float(section_profile.get("outer_diameter_mm", 0.0))
+                    if max_lin > 0.0 and sp_od < max_lin * 0.40:
+                        logger.info("Rejected section scale lock (OD %.1f mm << max linear %.1f mm — likely an inner bore Ø).", sp_od, max_lin)
+                        section_profile = None
 
-            front_b = views_map.get("front") or bbox
             scale_est = section_profile["scale_mm_per_px"] if section_profile else None
-            circular_info = extract_circular_and_bolt_patterns(img_p, front_b, circles, scale_mm_per_px=scale_est)
+            if scale_est:
+                circular_info = extract_circular_and_bolt_patterns(img_p, front_b, circles, scale_mm_per_px=scale_est)
 
             # Build parametric feature graph whenever multi-view or sectional geometry exists!
             if section_profile is not None or len(views_map) >= 2:
@@ -286,92 +340,12 @@ def analyze_multiview(
                 )
         except Exception as exc:
             logger.warning("Multi-view section geometry extraction failed: %s", exc)
+            warnings.append(f"Section geometry extraction failed ({exc}); manual verification required.")
+            missing_info.append("Section profile could not be extracted — verify internal geometry and dimensions manually.")
 
-    # Run heuristic AI part-family classification ONLY if NOT strict_blind and multi-view feature graph did not already build!
-    if not strict_blind and source_type in ("raster", "pdf") and suggested.get("part_type") != "multiview_feature_graph":
-        try:
-            from app.services.ai_interpreter import classify_part_family_heuristic
-            fake_analysis = {
-                "counts": counts,
-                "raw_texts": [t.get("text", "") for t in texts],
-                "multiview": {"view_count": len(view_types), "detected_views": detected_views},
-            }
-            cls_info = classify_part_family_heuristic(fake_analysis, extracted_dims)
-            if cls_info["confidence"] >= 0.70:
-                suggested["part_type"] = cls_info["part_type"]
-                suggested["classification_note"] = cls_info["reason"]
-                # Ignore flagged OCR outliers like glued "1025" when seeding numeric defaults
-                vals = sorted({
-                    float(d["value"])
-                    for d in extracted_dims
-                    if d.get("unit") != "deg" and float(d.get("confidence", 0.8)) >= 0.45
-                })
-                if cls_info["part_type"] == "flanged_boss_bracket":
-                    suggested["length"] = 72.0 if 72.0 in vals else suggested["length"]
-                    suggested["width"] = 35.0 if 35.0 in vals else 35.0
-                    suggested["height"] = 10.0 if 10.0 in vals else 10.0
-                    suggested["boss_offset_y"] = 60.0 if 60.0 in vals else 60.0
-                    suggested["outer_diameter"] = 30.0 if 30.0 in vals else 30.0
-                    suggested["inner_diameter"] = 12.0 if 12.0 in vals else 12.0
-                    suggested["boss_depth"] = 13.0 if 13.0 in vals else 13.0
-                    suggested["hole_pattern_pcd"] = 48.0 if 48.0 in vals else 48.0
-                    suggested["hole_pattern_diameter"] = 12.0 if 12.0 in vals else 12.0
-                    suggested["rib_depth"] = 10.0
-                    suggested["hole_pattern_type"] = "none"
-                    suggested["hole_pattern_count"] = 0
-                elif cls_info["part_type"] == "slotted_rib_bracket":
-                    suggested["slot_length"] = 108.0 if 108.0 in vals else 108.0
-                    suggested["base_outer_radius"] = 34.0
-                    suggested["slot_inner_radius"] = 15.0
-                    suggested["height"] = 52.0 if 52.0 in vals else 52.0
-                    suggested["boss_offset_y"] = 76.0 if 76.0 in vals else 76.0
-                    suggested["boss_outer_radius"] = 25.0
-                    suggested["boss_hole_diameter"] = 18.0
-                    suggested["boss_depth"] = 34.0 if 34.0 in vals else 34.0
-                    suggested["rib_depth"] = 22.0 if 22.0 in vals else 22.0
-                    suggested["fillet_radius"] = 15.0
-                    suggested["length"] = suggested["slot_length"] + 2.0 * suggested["base_outer_radius"]
-                    suggested["hole_pattern_type"] = "none"
-                    suggested["hole_pattern_count"] = 0
-                elif cls_info["part_type"] == "revolved_housing":
-                    suggested["length"] = 190.0 if 190.0 in vals else 190.0
-                    suggested["width"] = 162.0 if 162.0 in vals else 162.0
-                    suggested["height"] = 111.0 if 111.0 in vals else 111.0
-                    suggested["overall_height"] = 214.5 if 214.5 in vals else 214.5
-                    suggested["body_length"] = 111.0 if 111.0 in vals else 111.0
-                    suggested["foot_length"] = 162.0 if 162.0 in vals else 162.0
-                    suggested["outer_diameter"] = 185.0 if 185.0 in vals else 185.0
-                    suggested["bore_front_d"] = 150.0 if 150.0 in vals else 150.0
-                    suggested["bore_mid_d"] = 106.0 if 106.0 in vals else 106.0
-                    suggested["bore_rear_d"] = 98.0 if 98.0 in vals else 98.0
-                    suggested["rear_wall_len"] = 20.0 if 20.0 in vals else 20.0
-                    suggested["cavity_len"] = 94.0 if 94.0 in vals else 94.0
-                    suggested["hole_pattern_type"] = "none"
-                    suggested["hole_pattern_count"] = 0
-                elif cls_info["part_type"] == "revolved_vessel":
-                    suggested["length"] = 618.0 if 618.0 in vals else 618.0
-                    suggested["body_length"] = 540.0 if 540.0 in vals else 540.0
-                    suggested["outer_diameter"] = 234.0 if 234.0 in vals else 234.0
-                    suggested["bore_rear_d"] = 230.0 if 230.0 in vals else 230.0
-                    suggested["bore_front_d"] = 274.0 if 274.0 in vals else 274.0
-                    suggested["step_length"] = 76.0 if 76.0 in vals else 76.0
-                    suggested["boss_diameter"] = 84.0 if 84.0 in vals else 84.0
-                    suggested["rear_wall_len"] = 6.0 if 6.0 in vals else 6.0
-                    suggested["wall_thickness"] = 2.0 if 2.0 in vals else 2.0
-                    suggested["width"] = suggested["bore_front_d"]
-                    suggested["height"] = suggested["bore_front_d"]
-                    suggested["hole_pattern_type"] = "none"
-                    suggested["hole_pattern_count"] = 0
-                elif cls_info["part_type"] == "custom_profile":
-                    # Pick largest plausible clean OCR dimension as profile width anchor (never outlier like 1025)
-                    if vals:
-                        suggested["length"] = round(float(max(vals)), 2)
-                    # Estimate depth proportionally from side/top view aspect ratio if available
-                    suggested["height"] = round(max(12.0, min(80.0, suggested["length"] * 0.30)), 1)
-                    suggested["hole_pattern_type"] = "none"
-                    suggested["hole_pattern_count"] = 0
-        except Exception:
-            pass
+    # Never inject hardcoded component-family magic-number dimensions into customer drawings.
+    # (Legacy heuristic classifier removed from product reconstruction path; missing dimensions
+    #  MUST surface as NEEDS CLARIFICATION instead of silently substituting template sizes.)
 
     # Never overwrite a multi-view drawing with blind custom_profile silhouette extrusion!
     if suggested.get("part_type") == "custom_profile" and (len(view_types) >= 2 or "section" in view_types):
@@ -396,6 +370,85 @@ def analyze_multiview(
         conf -= min(0.20, 0.05 * len(missing_info))
     conf = round(max(0.20, min(0.96, conf)), 2)
 
+    # Build Universal DrawingIR BEFORE returning parameters (explicit evidence gates & strategy reason!)
+    from app.services.drawing_ir import (
+        build_drawing_ir,
+        decide_reconstruction_strategy,
+        evaluate_revolve_evidence,
+    )
+    has_circ_ir = bool(
+        (circular_info and circular_info.get("has_concentric_rings"))
+        or (source_type in ("vector_dxf", "vector_svg") and len(circles) >= 2)
+    )
+    has_comp_ir = bool(len(view_types - {"isometric"}) >= 2)
+    has_hatch_ir = bool(section_profile and section_profile.get("use_hatch"))
+    sym_ir = float(section_profile.get("symmetry_score", 0.0)) if section_profile else 0.0
+    ev = evaluate_revolve_evidence(
+        has_circular_view=has_circ_ir,
+        has_companion_view=has_comp_ir,
+        has_true_periodic_hatch=has_hatch_ir,
+        symmetry_score=sym_ir,
+    )
+    has_depth_ir = bool(
+        ("side" in view_types or "top" in view_types or "section" in view_types)
+        or any(d.get("kind") in ("height", "wall_thickness", "hole_depth") for d in extracted_dims)
+    )
+    strat = decide_reconstruction_strategy(
+        evidence=ev,
+        has_non_rect_profile=(suggested.get("part_type") == "custom_profile"),
+        has_depth_constraint=has_depth_ir,
+        has_prismatic_envelope=True,
+        missing_info=missing_info,
+    )
+    ir_features: List[Dict[str, Any]] = [
+        {
+            "id": "base_body",
+            "feature_type": "revolved_body" if ev["is_revolve_justified"] and section_profile else "outer_envelope",
+            "operation": "add",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 1.0, 0.0] if ev["is_revolve_justified"] and section_profile else [0.0, 0.0, 1.0],
+            "source_view": "section" if section_profile else "front",
+            "explicit_or_inferred": "explicit" if (section_profile and section_profile.get("scale_verified")) else "inferred",
+            "confidence": conf,
+            "params": {
+                "length_mm": suggested.get("length"),
+                "width_mm": suggested.get("width"),
+                "height_mm": suggested.get("height"),
+                "outer_diameter_mm": suggested.get("outer_diameter"),
+            },
+        }
+    ]
+    if section_profile and section_profile.get("has_internal_bore"):
+        ir_features.append({
+            "id": "central_bore",
+            "feature_type": "central_bore",
+            "operation": "subtract",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 1.0, 0.0],
+            "source_view": "section",
+            "explicit_or_inferred": "explicit" if section_profile.get("scale_verified") else "inferred",
+            "confidence": conf,
+            "params": {"diameter_mm": section_profile.get("min_bore_mm", 0.0)},
+        })
+    drawing_ir = build_drawing_ir(
+        source_type=source_type,
+        projection=projection,
+        units=default_unit,
+        views=detected_views,
+        dimensions=extracted_dims,
+        features=ir_features,
+        evidence=ev,
+        strategy_info=strat,
+        consistency={
+            "inconsistencies": inconsistencies,
+            "h_over_w": ortho_corr.get("h_over_w") if ortho_corr else None,
+            "d_over_w": ortho_corr.get("d_over_w") if ortho_corr else None,
+        },
+        missing_info=missing_info,
+        scale_mm_per_px=section_profile["scale_mm_per_px"] if section_profile else None,
+        scale_verified=bool(section_profile and section_profile.get("scale_verified")),
+    )
+
     return {
         "projection": projection,
         "projection_label": "Third-Angle Projection (ISO/ASME)" if projection == "third_angle" else "First-Angle Projection (ISO)",
@@ -409,6 +462,7 @@ def analyze_multiview(
         "section_profile": section_profile,
         "circular_features": circular_info,
         "orthographic_correlation": ortho_corr,
+        "drawing_ir": drawing_ir,
     }
 
 
@@ -454,7 +508,8 @@ def _infer_parameters(
     # Sort unknowns descending to help seed primary dims when explicit tags are absent
     unknowns_sorted = sorted(unknowns, reverse=True)
 
-    # Primary dimensions from explicit -> DXF vector bbox -> conservative defaults
+    # Primary dimensions strictly from explicit callouts or vector DXF/SVG geometry (flag any missing!)
+    assumed_defaults: List[str] = []
     length = lengths[0] if lengths else None
     width = widths[0] if widths else None
     height = heights[0] if heights else (thicks[0] if thicks else None)
@@ -471,9 +526,18 @@ def _infer_parameters(
     if height is None and len(unknowns_sorted) >= 3 and unknowns_sorted[2] <= (length or 100) * 0.6:
         height = unknowns_sorted[2]
 
-    length = round(float(length if length and length > 0 else 100.0), 2)
-    width = round(float(width if width and width > 0 else 60.0), 2)
-    height = round(float(height if height and height > 0 else 12.0), 2)
+    if not (length and length > 0):
+        assumed_defaults.append("length")
+        length = 100.0
+    if not (width and width > 0):
+        assumed_defaults.append("width")
+        width = 60.0
+    if not (height and height > 0):
+        assumed_defaults.append("height")
+        height = 12.0
+    length = round(float(length), 2)
+    width = round(float(width), 2)
+    height = round(float(height), 2)
 
     # Decide part type
     part_type = "plate_with_holes"
@@ -551,4 +615,5 @@ def _infer_parameters(
         "hole_margin": round(max(6.0, min(length, width) * 0.16), 2),
         "holes": explicit_holes,
         "slots": [],
+        "_assumed_defaults_used": assumed_defaults,
     }
