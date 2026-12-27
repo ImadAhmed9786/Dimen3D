@@ -62,6 +62,9 @@ class HoleFeature(BaseModel):
     depth: Optional[float] = None  # None = through-hole
     pattern: Optional[str] = None  # none | linear | circular
     count: int = 1
+    position_source: Optional[str] = None  # vector | raster-measured | pattern-inferred | engineer-confirmed
+    pattern_symmetric: Optional[bool] = None
+    callout_delta_mm: Optional[float] = None
 
 
 class SlotFeature(BaseModel):
@@ -200,7 +203,7 @@ class ParametricModelSpec(BaseModel):
     hole_pattern_count: int = Field(default=4, ge=0, le=64)
     hole_pattern_diameter: float = Field(default=8.0, gt=0.1, le=5000.0)
     hole_pattern_pcd: float = Field(default=58.0, gt=0.1, le=10000.0)
-    hole_margin: float = Field(default=12.0, ge=0.5, le=1000.0)
+    hole_margin: float = Field(default=0.0, ge=0.0, le=1000.0)
 
     # Explicit features
     holes: List[HoleFeature] = Field(default_factory=list)

@@ -317,11 +317,18 @@ def analyze_multiview(
                     fw_mm = float(suggested.get("length", 100.0))
                     h_ratio = float(ortho_corr["h_over_w"]) if ortho_corr.get("h_over_w") else 0.75
                     d_ratio = float(ortho_corr["d_over_w"]) if ortho_corr.get("d_over_w") else 0.50
-                    if suggested.get("height", 12.0) <= 12.0 and h_ratio > 0.2:
+                    # Only estimate height/width from view proportions when NOT explicitly extracted!
+                    assumed_set = set(suggested.get("_assumed_defaults_used") or [])
+                    if "height" in assumed_set and h_ratio > 0.2:
                         suggested["height"] = round(max(10.0, fw_mm * h_ratio), 2)
-                    if suggested.get("width", 60.0) <= 60.0 and d_ratio > 0.15:
+                    if "width" in assumed_set and d_ratio > 0.15:
                         suggested["width"] = round(max(10.0, fw_mm * d_ratio), 2)
-                    missing_info.append("No hatched sectional view detected — internal bores/cavities require manual confirmation or section view.")
+                    if not (
+                        suggested.get("part_type") == "plate_with_holes"
+                        and (suggested.get("holes") or int(suggested.get("hole_pattern_count") or 0) > 0)
+                        and not counts.get("hidden_lines")
+                    ):
+                        missing_info.append("No hatched sectional view detected — internal bores/cavities require manual confirmation or section view.")
 
                 if circular_info and circular_info.get("bolt_patterns"):
                     fg["bolt_patterns"] = circular_info["bolt_patterns"]
@@ -669,7 +676,7 @@ def _infer_parameters(
         "hole_pattern_count": hole_pattern_count,
         "hole_pattern_diameter": hole_pattern_diameter,
         "hole_pattern_pcd": round(outer_d * 0.72, 2),
-        "hole_margin": round(max(6.0, min(length, width) * 0.16), 2),
+        "hole_margin": 0.0,  # Phase 3: proportion hole placement deleted from product path!
         "holes": explicit_holes,
         "slots": [],
         "_assumed_defaults_used": assumed_defaults,

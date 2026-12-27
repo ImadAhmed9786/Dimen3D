@@ -1027,6 +1027,79 @@ def analyze_drawing_blind(
         conf_score = float(mv["confidence_score"])
         projection_label = mv["projection_label"]
 
+        # Phase 3: Measure exact hole center coordinates & tight Top/Front view bounds from vector PDF
+        # or sub-pixel raster contour calibration (ZERO `hole_margin` proportion placement!).
+        assumed_defaults = set(suggested_params.get("_assumed_defaults_used") or [])
+        if (
+            suggested_params.get("part_type") == "plate_with_holes"
+            and "length" not in assumed_defaults
+            and "width" not in assumed_defaults
+            and "height" not in assumed_defaults
+        ):
+            from app.services.hole_position_extractor import extract_plate_holes_and_views
+
+            exp_hd = float(suggested_params.get("hole_pattern_diameter") or 0.0) or None
+            exp_hc = int(suggested_params.get("hole_pattern_count") or 0) or None
+            hole_res = extract_plate_holes_and_views(
+                image_path=preview_path,
+                length_mm=float(suggested_params["length"]),
+                width_mm=float(suggested_params["width"]),
+                height_mm=float(suggested_params["height"]),
+                expected_hole_diameter_mm=exp_hd,
+                expected_hole_count=exp_hc,
+                pdf_vector_rects=prep.get("pdf_vector_rects") if prep.get("is_vector_pdf") else None,
+                pdf_vector_circles=prep.get("pdf_vector_circles") if prep.get("is_vector_pdf") else None,
+            )
+            if hole_res["view_bounds_map"]:
+                vb_map = dict(hole_res["view_bounds_map"])
+                detected_views = [
+                    {
+                        "view_type": vt,
+                        "detection_source": "pdf_vector_rect" if prep.get("is_vector_pdf") else "raster_ortho_rect",
+                        "bounds": b,
+                        "confidence": 0.96 if prep.get("is_vector_pdf") else 0.90,
+                    }
+                    for vt, b in vb_map.items()
+                ]
+                views_present = list(vb_map.keys())
+                if "top" in vb_map and "front" in vb_map:
+                    # Drop stale single-view complaints once BOTH clean orthographic views are paired!
+                    missing_info = [
+                        m for m in missing_info
+                        if "Single orthographic view" not in m
+                        and "Height / thickness (3rd dimension)" not in m
+                        and "Missing Top and Side orthographic projections" not in m
+                        and "No hatched sectional view detected" not in m
+                        and "differ by" not in m
+                    ]
+                    inconsistencies_out = [
+                        inc for inc in inconsistencies_out
+                        if "differ by" not in inc
+                    ]
+            if hole_res["calibrated"] and not hole_res["issues"] and hole_res["holes"]:
+                suggested_params["holes"] = hole_res["holes"]
+                suggested_params["hole_pattern_type"] = "none"
+                suggested_params["hole_pattern_count"] = 0
+                suggested_params["_hole_calibration"] = {
+                    "calibrated": True,
+                    "scale_residual_rel": hole_res["scale_residual_rel"],
+                    "scale_x_mm_per_px": hole_res["scale_x_mm_per_px"],
+                    "scale_y_mm_per_px": hole_res["scale_y_mm_per_px"],
+                    "source": hole_res["holes"][0]["position_source"],
+                }
+            else:
+                # Never fall back to `hole_margin` proportion guessing when calibration/count fails!
+                suggested_params["holes"] = []
+                suggested_params["hole_pattern_type"] = "none"
+                suggested_params["hole_pattern_count"] = 0
+                for iss in hole_res["issues"]:
+                    if iss not in missing_info:
+                        missing_info.append(iss)
+                if exp_hc and not hole_res["issues"]:
+                    missing_info.append(
+                        f"Could not measure {exp_hc}× hole center positions from the drawing — confirm positions manually."
+                    )
+
     if fdg is None:
         seed_feats: List[Dict[str, Any]] = [{
             "id": "outer_envelope",
@@ -1041,26 +1114,6 @@ def analyze_drawing_blind(
             },
         }]
         seed_holes = list(suggested_params.get("holes") or [])
-        if not seed_holes and suggested_params.get("hole_pattern_type") not in (None, "none") and int(suggested_params.get("hole_pattern_count") or 0) > 0:
-            pt = str(suggested_params.get("hole_pattern_type"))
-            cnt = int(suggested_params.get("hole_pattern_count"))
-            hd = float(suggested_params.get("hole_pattern_diameter") or 0.0)
-            L_sp = float(suggested_params.get("length") or 0.0)
-            W_sp = float(suggested_params.get("width") or 0.0)
-            mg = float(suggested_params.get("hole_margin") or max(6.0, min(L_sp, W_sp) * 0.16))
-            pts_seed: List[Tuple[float, float]] = []
-            if pt == "corners":
-                mx = min(mg, L_sp * 0.35)
-                my = min(mg, W_sp * 0.35)
-                pts_seed = [(-L_sp / 2 + mx, -W_sp / 2 + my), (L_sp / 2 - mx, -W_sp / 2 + my), (L_sp / 2 - mx, W_sp / 2 - my), (-L_sp / 2 + mx, W_sp / 2 - my)]
-            elif pt == "linear":
-                span = max(0.0, L_sp - 2 * mg)
-                pts_seed = [(0.0, 0.0)] if cnt == 1 else [(-span / 2 + span * i / (cnt - 1), 0.0) for i in range(cnt)]
-            elif pt == "circular":
-                r_pcd = float(suggested_params.get("hole_pattern_pcd") or 0.0) / 2.0
-                pts_seed = [(r_pcd * math.cos(2.0 * math.pi * i / cnt), r_pcd * math.sin(2.0 * math.pi * i / cnt)) for i in range(cnt)]
-            for idx_p, (px, py) in enumerate(pts_seed):
-                seed_holes.append({"id": f"hole_{idx_p + 1}", "x": round(px, 3), "y": round(py, 3), "diameter": hd, "depth": None})
         for idx_h, h in enumerate(seed_holes):
             seed_feats.append({
                 "id": str(h.get("id") or f"hole_{idx_h + 1}"),
@@ -1068,6 +1121,7 @@ def analyze_drawing_blind(
                 "position_mm": [float(h.get("x", 0.0)), float(h.get("y", 0.0)), 0.0],
                 "orientation": [0.0, 0.0, 1.0],
                 "source_view": "top",
+                "position_source": h.get("position_source") or ("vector" if source_type in ("vector_dxf", "vector_svg") else "engineer-confirmed"),
                 "params": {"diameter_mm": float(h.get("diameter", 0.0) or 0.0), "depth_mm": h.get("depth")},
             })
         for idx_s, s in enumerate(suggested_params.get("slots") or []):
