@@ -68,13 +68,24 @@ def _norm_role(label: str, kind: str) -> str:
     return kind or "unknown"
 
 
+# Documented feature-to-dimension matching thresholds (lower score = better match).
+# Score = relative numeric error |candidate - callout| / max(candidate, callout, 1.0)
+#       + optional spatial proximity penalty in [0.0, 0.5].
+# Any best score > MATCH_SCORE_THRESHOLD, or any tie within AMBIGUITY_MARGIN between the top two
+# candidates, leaves the dimension UNASSIGNED with its candidate list -> NEEDS CLARIFICATION.
+MATCH_SCORE_THRESHOLD = 0.25
+AMBIGUITY_MARGIN = 0.05
+
+
 def _make_dim_link(
     dim: Dict[str, Any],
     role: str,
     explicit: bool = True,
     note: str = "",
+    match_score: Optional[float] = None,
+    candidates: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    return {
+    link: Dict[str, Any] = {
         "dim_id": str(dim.get("id") or ""),
         "role": role,
         "value_mm": round(_to_mm(float(dim.get("value", 0.0)), dim.get("unit", "mm")), 4),
@@ -85,6 +96,46 @@ def _make_dim_link(
         "confidence": round(float(dim.get("confidence", 0.85 if explicit else 0.5)), 2),
         "note": note,
     }
+    if match_score is not None:
+        link["match_score"] = round(float(match_score), 4)
+    if candidates:
+        link["candidates"] = candidates
+    return link
+
+
+def _score_candidates(
+    cands: List[Dict[str, Any]],
+    val_mm: float,
+    param_keys: Tuple[str, ...],
+    dx: Any = None,
+    dy: Any = None,
+    double_keys: Tuple[str, ...] = ("r_out",),
+) -> List[Tuple[float, float, Dict[str, Any]]]:
+    """Return sorted list of (total_score, feature_val_mm, candidate_node). Lower score = better."""
+    scored: List[Tuple[float, float, Dict[str, Any]]] = []
+    for c in cands:
+        cp = c.get("params", {}) or {}
+        cv = 0.0
+        for pk in param_keys:
+            raw = cp.get(pk)
+            if raw is not None and float(raw) > 0.0:
+                cv = float(raw)
+                break
+        if cv <= 0.0:
+            for dk in double_keys:
+                raw = cp.get(dk)
+                if raw is not None and float(raw) > 0.0:
+                    cv = float(raw) * 2.0
+                    break
+        # Unpopulated feature parameter cannot be silently forced — score above threshold (0.60)
+        dv = abs(cv - val_mm) / max(val_mm, cv, 1.0) if cv > 0.0 else 0.60
+        dist_pen = 0.0
+        if dx is not None and dy is not None and c.get("view_xy") is not None:
+            vx, vy = c["view_xy"]
+            dist_pen = min(0.5, math.hypot(float(dx) - float(vx), float(dy) - float(vy)) / 200.0)
+        scored.append((dv + dist_pen, cv, c))
+    scored.sort(key=lambda t: t[0])
+    return scored
 
 
 def build_feature_dim_graph(
@@ -99,6 +150,10 @@ def build_feature_dim_graph(
     Returns a JSON-serializable feature-and-dimension graph storing per-feature:
       id, feature_type, associated_dimensions, position_mm, orientation,
       relationships, confidence, source_view, explicit_or_inferred, params.
+
+    NO forced links (`len(cands) == 1` bypass removed): every non-envelope role is scored
+    against `MATCH_SCORE_THRESHOLD` (0.25); weak or ambiguous matches stay unassigned with
+    `candidates` and emit an entry in `ambiguities` -> NEEDS CLARIFICATION.
     """
     feat_list: List[Dict[str, Any]] = []
     for f in features:
@@ -119,7 +174,51 @@ def build_feature_dim_graph(
     def _find_by_type(*ftypes: str) -> List[Dict[str, Any]]:
         return [f for f in feat_list if f["feature_type"] in ftypes]
 
-    # Track already-linked dim IDs so we don't duplicate
+    def _try_scored_link(
+        d: Dict[str, Any],
+        role: str,
+        val_mm: float,
+        cands: List[Dict[str, Any]],
+        param_keys: Tuple[str, ...],
+        dx: Any,
+        dy: Any,
+        double_keys: Tuple[str, ...] = (),
+        allow_tie_when_explicit_role: bool = False,
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[float], List[Dict[str, Any]], str]:
+        if not cands:
+            return None, None, [], f"Unassigned — no candidate feature for role '{role}'."
+        scored = _score_candidates(cands, val_mm, param_keys, dx=dx, dy=dy, double_keys=double_keys)
+        cand_summary = [
+            {
+                "feature_id": c["id"],
+                "feature_type": c["feature_type"],
+                "score": round(float(sc), 4),
+                "feature_value_mm": round(float(cv), 3) if cv > 0.0 else None,
+            }
+            for sc, cv, c in scored[:5]
+        ]
+        best_score, _, best_c = scored[0]
+        is_ambiguous = (
+            len(scored) >= 2
+            and abs(scored[1][0] - best_score) < AMBIGUITY_MARGIN
+            and not allow_tie_when_explicit_role
+        )
+        if is_ambiguous:
+            amb_list.append(
+                f"Ambiguous {role} {val_mm:g} mm callout matches both '{best_c['id']}' "
+                f"(score={best_score:.3f}) and '{scored[1][2]['id']}' (score={scored[1][0]:.3f})."
+            )
+            return None, best_score, cand_summary, "Unassigned — ambiguous tie between multiple candidate features."
+        if best_score > MATCH_SCORE_THRESHOLD:
+            amb_list.append(
+                f"Low-confidence {role} {val_mm:g} mm callout could not be safely linked "
+                f"(best candidate '{best_c['id']}', score={best_score:.3f} > {MATCH_SCORE_THRESHOLD:.2f})."
+            )
+            return None, best_score, cand_summary, (
+                f"Unassigned — best match score {best_score:.3f} exceeds threshold {MATCH_SCORE_THRESHOLD:.2f}."
+            )
+        return best_c, best_score, cand_summary, f"Linked {role} {val_mm:g} mm (score={best_score:.3f} <= {MATCH_SCORE_THRESHOLD:.2f})."
+
     for d in extracted_dims:
         if d.get("unit") == "deg":
             continue
@@ -139,6 +238,8 @@ def build_feature_dim_graph(
         dx = d.get("x")
         dy = d.get("y")
         matched: Optional[Dict[str, Any]] = None
+        match_score: Optional[float] = None
+        cand_list: List[Dict[str, Any]] = []
         note = ""
 
         # 1. Outer envelope dimensions (explicit axis role)
@@ -146,9 +247,10 @@ def build_feature_dim_graph(
             envs = _find_by_type("outer_envelope", "revolved_body")
             if envs:
                 matched = envs[0]
+                match_score = 0.0
                 note = f"Bound axis role '{role}' to {matched['id']}."
 
-        # 2. Inner/outer diameters -> link to nearest matching circular/bore/stepped feature
+        # 2. Inner/outer diameters -> strictly scored match against circular/bore/stepped features
         elif role in ("inner_diameter", "outer_diameter", "diameter", "counterbore_diameter"):
             cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body")
             if role == "inner_diameter":
@@ -157,77 +259,68 @@ def build_feature_dim_graph(
                 cands = _find_by_type("revolved_body", "stepped_segment") or cands
             elif role == "counterbore_diameter":
                 cands = _find_by_type("counterbore") or cands
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, cands,
+                param_keys=("diameter_mm", "outer_diameter_mm"),
+                dx=dx, dy=dy,
+                double_keys=("r_out",),
+                allow_tie_when_explicit_role=(role in ("inner_diameter", "outer_diameter", "counterbore_diameter") and len(cands) > 1),
+            )
 
-            if cands:
-                # Prefer candidates with matching diameter within 12% AND spatial proximity if coords present
-                scored: List[Tuple[float, Dict[str, Any]]] = []
-                for c in cands:
-                    cp = c.get("params", {})
-                    cd = float(cp.get("diameter_mm") or cp.get("outer_diameter_mm") or cp.get("r_out", 0) * 2.0 or 0.0)
-                    dv = abs(cd - val_mm) / max(val_mm, cd, 1.0) if cd > 0 else 0.5
-                    dist_pen = 0.0
-                    if dx is not None and dy is not None and c.get("view_xy") is not None:
-                        vx, vy = c["view_xy"]
-                        dist_pen = min(0.5, math.hypot(float(dx) - float(vx), float(dy) - float(vy)) / 200.0)
-                    scored.append((dv + dist_pen, c))
-                scored.sort(key=lambda t: t[0])
-                best_score, best_c = scored[0]
-                if len(scored) >= 2 and abs(scored[1][0] - best_score) < 0.02 and role == "diameter":
-                    amb_list.append(
-                        f"Ambiguous Ø{val_mm:g} mm callout matches both '{best_c['id']}' and '{scored[1][1]['id']}'."
-                    )
-                if best_score <= 0.35 or len(cands) == 1:
-                    matched = best_c
-                    note = f"Linked Ø{val_mm:g} mm by role/diameter/proximity (score={best_score:.3f})."
-
-        # 3. Pocket / hole depth
+        # 3. ALL non-diameter roles get scored matching — ZERO first-of-type blind assignment!
         elif role == "pocket_depth":
-            pk = _find_by_type("pocket")
-            if pk:
-                matched = pk[0]
-                note = "Linked pocket depth."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("pocket"), ("depth_mm",), dx, dy
+            )
         elif role == "hole_depth":
-            hs = _find_by_type("blind_hole", "counterbore", "central_bore")
-            if hs:
-                matched = hs[0]
-                note = "Linked hole depth."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("blind_hole", "counterbore", "central_bore"), ("depth_mm",), dx, dy
+            )
         elif role == "wall_thickness":
-            sh = _find_by_type("shell_cavity", "pocket", "l_bracket_body", "revolved_body")
-            if sh:
-                matched = sh[0]
-                note = "Linked wall thickness."
-        elif role == "slot_length" or role == "slot_width":
-            sl = _find_by_type("slot")
-            if sl:
-                matched = sl[0]
-                note = f"Linked {role}."
-        elif role in ("step_length", "step_height"):
-            st = _find_by_type("step", "stepped_segment")
-            if st:
-                matched = st[0]
-                note = f"Linked {role}."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("shell_cavity", "pocket", "l_bracket_body", "revolved_body"), ("wall_mm", "thickness_mm"), dx, dy
+            )
+        elif role == "slot_length":
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("slot"), ("length_mm",), dx, dy
+            )
+        elif role == "slot_width":
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("slot"), ("width_mm",), dx, dy
+            )
+        elif role == "step_length":
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("step", "stepped_segment"), ("length_mm", "len_mm"), dx, dy
+            )
+        elif role == "step_height":
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("step", "stepped_segment"), ("height_mm",), dx, dy
+            )
         elif role == "fillet_radius":
-            fl = _find_by_type("fillet")
-            if fl:
-                matched = fl[0]
-                note = "Linked fillet radius."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("fillet"), ("radius_mm",), dx, dy
+            )
         elif role == "chamfer":
-            ch = _find_by_type("chamfer")
-            if ch:
-                matched = ch[0]
-                note = "Linked chamfer size."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("chamfer"), ("size_mm",), dx, dy
+            )
         elif role == "hole_spacing":
-            pats = _find_by_type("bolt_circle", "hole_pattern")
-            if pats:
-                matched = pats[0]
-                note = "Linked spacing / PCD."
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm, _find_by_type("bolt_circle", "hole_pattern"), ("pcd_mm", "spacing_mm"), dx, dy
+            )
+        else:
+            note = f"Unassigned — role '{role}' has no feature-binding rule."
 
         if matched is not None:
-            matched["associated_dimensions"].append(_make_dim_link(d, role, explicit=is_explicit, note=note))
+            matched["associated_dimensions"].append(
+                _make_dim_link(d, role, explicit=is_explicit, note=note, match_score=match_score)
+            )
             if is_explicit:
                 matched["explicit_or_inferred"] = "explicit"
         else:
-            unassigned_dims.append(_make_dim_link(d, role, explicit=is_explicit, note="Unassigned — no matching feature node yet."))
+            unassigned_dims.append(
+                _make_dim_link(d, role, explicit=is_explicit, note=note, match_score=match_score, candidates=cand_list)
+            )
 
     explicit_count = sum(
         1 for f in feat_list for a in f["associated_dimensions"] if a.get("explicit")
@@ -238,6 +331,8 @@ def build_feature_dim_graph(
         "features": feat_list,
         "unassigned_dimensions": unassigned_dims,
         "ambiguities": amb_list,
+        "match_score_threshold": MATCH_SCORE_THRESHOLD,
+        "ambiguity_margin": AMBIGUITY_MARGIN,
         "views_present": list(views_present or []),
         "summary": {
             "feature_count": len(feat_list),
