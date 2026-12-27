@@ -1,35 +1,45 @@
 {
   "summary": {
     "total_parts": 32,
-    "elapsed_s": 195.1,
+    "elapsed_s": 217.3,
     "provenance_note": "All 32 parts are synthetic_non_template_procedural drawings (sandbox has no outbound network access for external GrabCAD/public STEP downloads). None reuse DIMEN3D's 9 legacy template generators.",
     "denominator_policy": "Failures/crashes score IoU=0.0, volume_err=100%, bbox_err=999mm and remain in EVERY denominator. watertight_sanity_count is a sanity check, NOT an accuracy metric.",
     "overall": {
       "count": 32,
-      "VERIFIED": 10,
-      "PARTIALLY VERIFIED": 0,
-      "NEEDS CLARIFICATION": 22,
+      "VERIFIED": 25,
+      "PARTIALLY VERIFIED": 2,
+      "NEEDS CLARIFICATION": 5,
       "FAILED": 0,
+      "CHECK_A_PASS": 27,
+      "CHECK_A_WARN": 5,
+      "CHECK_A_FAIL": 0,
       "watertight_sanity_count": 27,
       "silent_wrong_verified_count": 0,
-      "mean_boolean_iou_3d": 0.978,
+      "mean_boolean_iou_3d": 0.9995,
       "mean_volume_error_pct": 0.0,
       "mean_max_bbox_err_mm": 0.0,
-      "mean_cyl_diam_err_mm": 0.0
+      "mean_cyl_diam_err_mm": 0.0,
+      "mean_hole_pos_err_mm": 0.0771,
+      "max_hole_pos_err_mm": 0.284
     },
     "by_split": {
       "complete": {
         "count": 27,
-        "VERIFIED": 10,
-        "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 17,
+        "VERIFIED": 25,
+        "PARTIALLY VERIFIED": 2,
+        "NEEDS CLARIFICATION": 0,
         "FAILED": 0,
+        "CHECK_A_PASS": 25,
+        "CHECK_A_WARN": 2,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 27,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.978,
+        "mean_boolean_iou_3d": 0.9995,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.0771,
+        "max_hole_pos_err_mm": 0.284
       },
       "incomplete_ambiguous": {
         "count": 5,
@@ -37,12 +47,17 @@
         "PARTIALLY VERIFIED": 0,
         "NEEDS CLARIFICATION": 5,
         "FAILED": 0,
+        "CHECK_A_PASS": 2,
+        "CHECK_A_WARN": 3,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 0,
         "silent_wrong_verified_count": 0,
         "mean_boolean_iou_3d": null,
         "mean_volume_error_pct": null,
         "mean_max_bbox_err_mm": null,
-        "mean_cyl_diam_err_mm": null
+        "mean_cyl_diam_err_mm": null,
+        "mean_hole_pos_err_mm": null,
+        "max_hole_pos_err_mm": null
       }
     },
     "by_format": {
@@ -52,64 +67,89 @@
         "PARTIALLY VERIFIED": 0,
         "NEEDS CLARIFICATION": 3,
         "FAILED": 0,
+        "CHECK_A_PASS": 11,
+        "CHECK_A_WARN": 2,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 10,
         "silent_wrong_verified_count": 0,
         "mean_boolean_iou_3d": 1.0,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.0,
+        "max_hole_pos_err_mm": 0.0
       },
       "vector_pdf": {
         "count": 5,
-        "VERIFIED": 0,
-        "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 5,
+        "VERIFIED": 4,
+        "PARTIALLY VERIFIED": 1,
+        "NEEDS CLARIFICATION": 0,
         "FAILED": 0,
+        "CHECK_A_PASS": 4,
+        "CHECK_A_WARN": 1,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 5,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.9644,
+        "mean_boolean_iou_3d": 1.0,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.0,
+        "max_hole_pos_err_mm": 0.0
       },
       "raster_pdf": {
         "count": 5,
-        "VERIFIED": 0,
-        "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 5,
+        "VERIFIED": 4,
+        "PARTIALLY VERIFIED": 1,
+        "NEEDS CLARIFICATION": 0,
         "FAILED": 0,
+        "CHECK_A_PASS": 4,
+        "CHECK_A_WARN": 1,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 5,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.9655,
+        "mean_boolean_iou_3d": 0.9992,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.143,
+        "max_hole_pos_err_mm": 0.238
       },
       "png": {
         "count": 5,
-        "VERIFIED": 0,
+        "VERIFIED": 4,
         "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 5,
+        "NEEDS CLARIFICATION": 1,
         "FAILED": 0,
+        "CHECK_A_PASS": 5,
+        "CHECK_A_WARN": 0,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 4,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.9709,
+        "mean_boolean_iou_3d": 0.9988,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.1963,
+        "max_hole_pos_err_mm": 0.284
       },
       "jpg": {
         "count": 4,
-        "VERIFIED": 0,
+        "VERIFIED": 3,
         "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 4,
+        "NEEDS CLARIFICATION": 1,
         "FAILED": 0,
+        "CHECK_A_PASS": 3,
+        "CHECK_A_WARN": 1,
+        "CHECK_A_FAIL": 0,
         "watertight_sanity_count": 3,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.958,
+        "mean_boolean_iou_3d": 0.9988,
         "mean_volume_error_pct": 0.0,
         "mean_max_bbox_err_mm": 0.0,
-        "mean_cyl_diam_err_mm": 0.0
+        "mean_cyl_diam_err_mm": 0.0,
+        "mean_hole_pos_err_mm": 0.1943,
+        "max_hole_pos_err_mm": 0.274
       }
     }
   },
@@ -120,7 +160,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.77,
+      "elapsed_s": 4.39,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -166,7 +206,12 @@
       "rec_diameters_mm": [
         9.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_02",
@@ -174,7 +219,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.56,
+      "elapsed_s": 4.19,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -220,7 +265,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 6,
+      "rec_hole_count": 6,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_03",
@@ -228,7 +278,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.38,
+      "elapsed_s": 4.32,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -274,7 +324,12 @@
       "rec_diameters_mm": [
         11.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 6,
+      "rec_hole_count": 6,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_04",
@@ -282,7 +337,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.31,
+      "elapsed_s": 3.79,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -328,7 +383,12 @@
       "rec_diameters_mm": [
         8.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_05",
@@ -336,7 +396,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.18,
+      "elapsed_s": 3.66,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -382,7 +442,12 @@
       "rec_diameters_mm": [
         12.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 3,
+      "rec_hole_count": 3,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_06",
@@ -390,7 +455,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.13,
+      "elapsed_s": 3.56,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -436,7 +501,12 @@
       "rec_diameters_mm": [
         22.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_07",
@@ -444,7 +514,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.54,
+      "elapsed_s": 4.05,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -492,7 +562,12 @@
         12.0,
         8.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 6,
+      "rec_hole_count": 6,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_08",
@@ -500,7 +575,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.44,
+      "elapsed_s": 3.96,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -546,7 +621,12 @@
       "rec_diameters_mm": [
         14.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_09",
@@ -554,7 +634,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.06,
+      "elapsed_s": 3.63,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -600,7 +680,12 @@
       "rec_diameters_mm": [
         6.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_10",
@@ -608,7 +693,7 @@
       "format": "dxf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 3.68,
+      "elapsed_s": 4.52,
       "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
@@ -656,7 +741,12 @@
         10.0,
         9.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 6,
+      "rec_hole_count": 6,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_11",
@@ -664,8 +754,8 @@
       "format": "vector_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 10.41,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 11.0,
+      "verification_status": "PARTIALLY VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -697,11 +787,11 @@
       "rec_volume_mm3": 82429.2,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9702,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.241,
-      "p95_surface_dist_mm": 6.517,
-      "hausdorff_dist_mm": 6.8,
+      "mean_surface_dist_mm": 0.0,
+      "p95_surface_dist_mm": 0.0,
+      "hausdorff_dist_mm": 0.0,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -710,7 +800,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "WARN"
     },
     {
       "id": "HB_12",
@@ -718,8 +813,8 @@
       "format": "vector_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 9.15,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.69,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -751,11 +846,11 @@
       "rec_volume_mm3": 161825.1,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9658,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.313,
-      "p95_surface_dist_mm": 7.731,
-      "hausdorff_dist_mm": 7.989,
+      "mean_surface_dist_mm": 0.0,
+      "p95_surface_dist_mm": 0.0,
+      "hausdorff_dist_mm": 0.0,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -764,7 +859,12 @@
       "rec_diameters_mm": [
         8.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_13",
@@ -772,8 +872,8 @@
       "format": "vector_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.28,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.09,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -805,11 +905,11 @@
       "rec_volume_mm3": 81765.7,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9357,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 4.457,
-      "p95_surface_dist_mm": 14.535,
-      "hausdorff_dist_mm": 14.96,
+      "mean_surface_dist_mm": 0.0,
+      "p95_surface_dist_mm": 0.0,
+      "hausdorff_dist_mm": 0.0,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -818,7 +918,12 @@
       "rec_diameters_mm": [
         12.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_14",
@@ -826,8 +931,8 @@
       "format": "vector_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 9.07,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.83,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -859,11 +964,11 @@
       "rec_volume_mm3": 156893.5,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9504,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 1.897,
-      "p95_surface_dist_mm": 6.215,
-      "hausdorff_dist_mm": 6.797,
+      "mean_surface_dist_mm": 0.0,
+      "p95_surface_dist_mm": 0.0,
+      "hausdorff_dist_mm": 0.0,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -872,7 +977,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_15",
@@ -880,8 +990,8 @@
       "format": "vector_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.16,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.69,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -926,7 +1036,12 @@
       "rec_diameters_mm": [
         18.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 1,
+      "rec_hole_count": 1,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_16",
@@ -934,8 +1049,8 @@
       "format": "raster_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.87,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.45,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -967,11 +1082,11 @@
       "rec_volume_mm3": 112499.3,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.958,
+      "boolean_iou_3d": 0.9996,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.457,
-      "p95_surface_dist_mm": 8.115,
-      "hausdorff_dist_mm": 8.973,
+      "mean_surface_dist_mm": 0.026,
+      "p95_surface_dist_mm": 0.068,
+      "hausdorff_dist_mm": 0.071,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -980,7 +1095,12 @@
       "rec_diameters_mm": [
         8.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.057,
+      "hole_pos_err_max_mm": 0.071,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_17",
@@ -988,8 +1108,8 @@
       "format": "raster_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 9.07,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.31,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1021,11 +1141,11 @@
       "rec_volume_mm3": 101833.3,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9397,
+      "boolean_iou_3d": 0.9993,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 4.548,
-      "p95_surface_dist_mm": 14.575,
-      "hausdorff_dist_mm": 15.0,
+      "mean_surface_dist_mm": 0.057,
+      "p95_surface_dist_mm": 0.133,
+      "hausdorff_dist_mm": 2.775,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1034,7 +1154,12 @@
       "rec_diameters_mm": [
         12.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.102,
+      "hole_pos_err_max_mm": 0.135,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_18",
@@ -1042,8 +1167,8 @@
       "format": "raster_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.93,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.72,
+      "verification_status": "PARTIALLY VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1075,11 +1200,11 @@
       "rec_volume_mm3": 218973.5,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9626,
+      "boolean_iou_3d": 0.9986,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.154,
-      "p95_surface_dist_mm": 6.934,
-      "hausdorff_dist_mm": 7.211,
+      "mean_surface_dist_mm": 0.112,
+      "p95_surface_dist_mm": 0.233,
+      "hausdorff_dist_mm": 0.238,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1088,7 +1213,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.235,
+      "hole_pos_err_max_mm": 0.238,
+      "check_a_status": "WARN"
     },
     {
       "id": "HB_19",
@@ -1096,8 +1226,8 @@
       "format": "raster_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.61,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.7,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1129,11 +1259,11 @@
       "rec_volume_mm3": 153716.8,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 1.0,
+      "boolean_iou_3d": 0.9989,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.0,
-      "p95_surface_dist_mm": 0.0,
-      "hausdorff_dist_mm": 0.0,
+      "mean_surface_dist_mm": 0.095,
+      "p95_surface_dist_mm": 0.208,
+      "hausdorff_dist_mm": 0.209,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1142,7 +1272,12 @@
       "rec_diameters_mm": [
         20.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 1,
+      "rec_hole_count": 1,
+      "hole_pos_err_mean_mm": 0.209,
+      "hole_pos_err_max_mm": 0.209,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_20",
@@ -1150,8 +1285,8 @@
       "format": "raster_pdf",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 8.63,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 9.79,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1183,11 +1318,11 @@
       "rec_volume_mm3": 76007.7,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9671,
+      "boolean_iou_3d": 0.9995,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 5.67,
-      "p95_surface_dist_mm": 16.292,
-      "hausdorff_dist_mm": 16.64,
+      "mean_surface_dist_mm": 0.056,
+      "p95_surface_dist_mm": 0.157,
+      "hausdorff_dist_mm": 2.373,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1196,7 +1331,12 @@
       "rec_diameters_mm": [
         9.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.112,
+      "hole_pos_err_max_mm": 0.16,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_21",
@@ -1204,8 +1344,8 @@
       "format": "png",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 7.53,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.39,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1237,11 +1377,11 @@
       "rec_volume_mm3": 142037.4,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9512,
+      "boolean_iou_3d": 0.9986,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.341,
-      "p95_surface_dist_mm": 8.174,
-      "hausdorff_dist_mm": 8.881,
+      "mean_surface_dist_mm": 0.096,
+      "p95_surface_dist_mm": 0.218,
+      "hausdorff_dist_mm": 0.224,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1250,7 +1390,12 @@
       "rec_diameters_mm": [
         9.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.202,
+      "hole_pos_err_max_mm": 0.224,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_22",
@@ -1258,8 +1403,8 @@
       "format": "png",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 6.96,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.06,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1291,11 +1436,11 @@
       "rec_volume_mm3": 84837.7,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.938,
+      "boolean_iou_3d": 0.9991,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 5.051,
-      "p95_surface_dist_mm": 15.886,
-      "hausdorff_dist_mm": 16.32,
+      "mean_surface_dist_mm": 0.069,
+      "p95_surface_dist_mm": 0.249,
+      "hausdorff_dist_mm": 2.656,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1304,7 +1449,12 @@
       "rec_diameters_mm": [
         12.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.136,
+      "hole_pos_err_max_mm": 0.254,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_23",
@@ -1312,8 +1462,8 @@
       "format": "png",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 7.49,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.28,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1345,11 +1495,11 @@
       "rec_volume_mm3": 188573.5,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9943,
+      "boolean_iou_3d": 0.9981,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.331,
-      "p95_surface_dist_mm": 0.841,
-      "hausdorff_dist_mm": 0.849,
+      "mean_surface_dist_mm": 0.117,
+      "p95_surface_dist_mm": 0.275,
+      "hausdorff_dist_mm": 0.284,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1358,7 +1508,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.278,
+      "hole_pos_err_max_mm": 0.284,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_24",
@@ -1366,8 +1521,8 @@
       "format": "png",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 6.65,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 7.34,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1399,11 +1554,11 @@
       "rec_volume_mm3": 177189.6,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 1.0,
+      "boolean_iou_3d": 0.9992,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.0,
-      "p95_surface_dist_mm": 0.0,
-      "hausdorff_dist_mm": 0.0,
+      "mean_surface_dist_mm": 0.077,
+      "p95_surface_dist_mm": 0.168,
+      "hausdorff_dist_mm": 0.169,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1412,7 +1567,12 @@
       "rec_diameters_mm": [
         22.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 1,
+      "rec_hole_count": 1,
+      "hole_pos_err_mean_mm": 0.169,
+      "hole_pos_err_max_mm": 0.169,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_25",
@@ -1420,8 +1580,8 @@
       "format": "jpg",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 7.71,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.65,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1453,11 +1613,11 @@
       "rec_volume_mm3": 162567.6,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9498,
+      "boolean_iou_3d": 0.9987,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 2.228,
-      "p95_surface_dist_mm": 7.573,
-      "hausdorff_dist_mm": 7.899,
+      "mean_surface_dist_mm": 0.078,
+      "p95_surface_dist_mm": 0.173,
+      "hausdorff_dist_mm": 1.619,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1466,7 +1626,12 @@
       "rec_diameters_mm": [
         10.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 4,
+      "rec_hole_count": 4,
+      "hole_pos_err_mean_mm": 0.174,
+      "hole_pos_err_max_mm": 0.176,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_26",
@@ -1474,8 +1639,8 @@
       "format": "jpg",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 6.54,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 8.14,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1507,11 +1672,11 @@
       "rec_volume_mm3": 93649.5,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 0.9241,
+      "boolean_iou_3d": 0.999,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 3.987,
-      "p95_surface_dist_mm": 14.207,
-      "hausdorff_dist_mm": 14.68,
+      "mean_surface_dist_mm": 0.069,
+      "p95_surface_dist_mm": 0.244,
+      "hausdorff_dist_mm": 2.728,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1520,7 +1685,12 @@
       "rec_diameters_mm": [
         14.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 2,
+      "rec_hole_count": 2,
+      "hole_pos_err_mean_mm": 0.135,
+      "hole_pos_err_max_mm": 0.249,
+      "check_a_status": "PASS"
     },
     {
       "id": "HB_27",
@@ -1528,8 +1698,8 @@
       "format": "jpg",
       "split": "complete",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 7.09,
-      "verification_status": "NEEDS CLARIFICATION",
+      "elapsed_s": 7.72,
+      "verification_status": "VERIFIED",
       "iterations": 1,
       "error": null,
       "ref_valid": true,
@@ -1561,11 +1731,11 @@
       "rec_volume_mm3": 197424.5,
       "volume_error_pct": 0.0,
       "surface_area_error_pct": 0.0,
-      "boolean_iou_3d": 1.0,
+      "boolean_iou_3d": 0.9988,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.0,
-      "p95_surface_dist_mm": 0.0,
-      "hausdorff_dist_mm": 0.0,
+      "mean_surface_dist_mm": 0.13,
+      "p95_surface_dist_mm": 0.273,
+      "hausdorff_dist_mm": 0.274,
       "ref_cylinder_count": 1,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1574,7 +1744,12 @@
       "rec_diameters_mm": [
         20.0
       ],
-      "max_cylinder_diam_error_mm": 0.0
+      "max_cylinder_diam_error_mm": 0.0,
+      "ref_hole_count": 1,
+      "rec_hole_count": 1,
+      "hole_pos_err_mean_mm": 0.274,
+      "hole_pos_err_max_mm": 0.274,
+      "check_a_status": "PASS"
     },
     {
       "id": "INC_01",
@@ -1582,10 +1757,11 @@
       "format": "dxf",
       "split": "incomplete_ambiguous",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 2.27,
+      "elapsed_s": 2.48,
       "verification_status": "NEEDS CLARIFICATION",
       "iterations": 1,
-      "error": null
+      "error": null,
+      "check_a_status": "WARN"
     },
     {
       "id": "INC_02",
@@ -1593,10 +1769,11 @@
       "format": "dxf",
       "split": "incomplete_ambiguous",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 2.11,
+      "elapsed_s": 2.45,
       "verification_status": "NEEDS CLARIFICATION",
       "iterations": 1,
-      "error": null
+      "error": null,
+      "check_a_status": "WARN"
     },
     {
       "id": "INC_03",
@@ -1604,10 +1781,11 @@
       "format": "dxf",
       "split": "incomplete_ambiguous",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 4.67,
+      "elapsed_s": 5.36,
       "verification_status": "NEEDS CLARIFICATION",
       "iterations": 2,
-      "error": null
+      "error": null,
+      "check_a_status": "PASS"
     },
     {
       "id": "INC_04",
@@ -1615,10 +1793,11 @@
       "format": "png",
       "split": "incomplete_ambiguous",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 6.61,
+      "elapsed_s": 7.03,
       "verification_status": "NEEDS CLARIFICATION",
       "iterations": 1,
-      "error": null
+      "error": null,
+      "check_a_status": "PASS"
     },
     {
       "id": "INC_05",
@@ -1626,10 +1805,11 @@
       "format": "jpg",
       "split": "incomplete_ambiguous",
       "provenance": "synthetic_non_template_procedural",
-      "elapsed_s": 4.35,
+      "elapsed_s": 4.8,
       "verification_status": "NEEDS CLARIFICATION",
       "iterations": 1,
-      "error": null
+      "error": null,
+      "check_a_status": "WARN"
     }
   ]
 }

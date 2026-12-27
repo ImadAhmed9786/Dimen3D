@@ -307,6 +307,49 @@ def _build_dataset() -> List[Dict[str, Any]]:
     return items
 
 
+def _extract_ocp_hole_centers_xy(part: Any) -> List[Tuple[float, float, float]]:
+    """Extract deduplicated cylindrical hole (x, y, diameter) relative to part XY centroid."""
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder
+    from OCP.TopAbs import TopAbs_FACE
+    from OCP.TopExp import TopExp_Explorer
+    from OCP.TopoDS import TopoDS
+
+    bb = part.bounding_box()
+    cx0 = 0.5 * (bb.min.X + bb.max.X)
+    cy0 = 0.5 * (bb.min.Y + bb.max.Y)
+    pts: List[Tuple[float, float, float]] = []
+    exp = TopExp_Explorer(part.wrapped, TopAbs_FACE)
+    while exp.More():
+        surf = BRepAdaptor_Surface(TopoDS.Face_s(exp.Current()))
+        if surf.GetType() == GeomAbs_Cylinder:
+            c = surf.Cylinder()
+            p = (float(c.Location().X()) - cx0, float(c.Location().Y()) - cy0, float(c.Radius()) * 2.0)
+            if not any(math.hypot(p[0] - q[0], p[1] - q[1]) < 0.2 for q in pts):
+                pts.append(p)
+        exp.Next()
+    return pts
+
+
+def _hole_position_errors_mm(ref_solid: Any, rec_solid: Any) -> Dict[str, Any]:
+    """Compare reconstructed vs reference hole (x, y) center positions (mm). Missing hole penalizes 999 mm."""
+    ref_h = _extract_ocp_hole_centers_xy(ref_solid)
+    rec_h = _extract_ocp_hole_centers_xy(rec_solid)
+    if not ref_h:
+        return {"ref_hole_count": 0, "rec_hole_count": len(rec_h), "hole_pos_err_mean_mm": 0.0, "hole_pos_err_max_mm": 0.0}
+    if not rec_h:
+        return {"ref_hole_count": len(ref_h), "rec_hole_count": 0, "hole_pos_err_mean_mm": 999.0, "hole_pos_err_max_mm": 999.0}
+    errs: List[float] = []
+    for rx, ry, _ in ref_h:
+        errs.append(min(math.hypot(rx - mx, ry - my) for mx, my, _ in rec_h))
+    return {
+        "ref_hole_count": len(ref_h),
+        "rec_hole_count": len(rec_h),
+        "hole_pos_err_mean_mm": round(float(np.mean(errs)), 3),
+        "hole_pos_err_max_mm": round(float(np.max(errs)), 3),
+    }
+
+
 def _agg(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
     if not rows:
         return {"count": 0}
@@ -320,12 +363,24 @@ def _agg(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         ]
         return round(float(np.mean(vals)), 4)
 
+    def _max(key: str, default: float) -> Optional[float]:
+        if not has_ref:
+            return None
+        vals = [
+            float(r[key]) if (r.get("error") is None and r.get(key) is not None) else default
+            for r in has_ref
+        ]
+        return round(float(np.max(vals)), 4)
+
     return {
         "count": len(rows),
         "VERIFIED": sum(1 for r in rows if r.get("verification_status") == "VERIFIED"),
         "PARTIALLY VERIFIED": sum(1 for r in rows if r.get("verification_status") == "PARTIALLY VERIFIED"),
         "NEEDS CLARIFICATION": sum(1 for r in rows if r.get("verification_status") == "NEEDS CLARIFICATION"),
         "FAILED": sum(1 for r in rows if r.get("verification_status") == "FAILED" or r.get("error") is not None),
+        "CHECK_A_PASS": sum(1 for r in rows if r.get("check_a_status") == "PASS"),
+        "CHECK_A_WARN": sum(1 for r in rows if r.get("check_a_status") == "WARN"),
+        "CHECK_A_FAIL": sum(1 for r in rows if r.get("check_a_status") == "FAIL"),
         "watertight_sanity_count": sum(1 for r in rows if r.get("rec_valid") and r.get("rec_solids") == 1),
         "silent_wrong_verified_count": sum(
             1 for r in rows
@@ -336,6 +391,8 @@ def _agg(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
         "mean_volume_error_pct": _mean("volume_error_pct", 100.0),
         "mean_max_bbox_err_mm": _mean("max_bbox_error_mm", 999.0),
         "mean_cyl_diam_err_mm": _mean("max_cylinder_diam_error_mm", 999.0),
+        "mean_hole_pos_err_mm": _mean("hole_pos_err_mean_mm", 999.0),
+        "max_hole_pos_err_mm": _max("hole_pos_err_max_mm", 999.0),
     }
 
 
@@ -360,9 +417,12 @@ def main() -> None:
             )
             ver_status = rec["verification_status"]
             iters = len(rec["iteration_history"])
+            chk_a_st = (rec.get("report") or {}).get("checks", {}).get("CHECK_A_FRONT_PROJECTION", {}).get("status")
             if item["reference_step"]:
                 ref_solid = bd.import_step(item["reference_step"])
                 cmp_metrics = compare_solids_ocp(ref_solid, rec["part"], sample_pts=400)
+                cmp_metrics.update(_hole_position_errors_mm(ref_solid, rec["part"]))
+            cmp_metrics["check_a_status"] = chk_a_st
         except Exception as exc:
             err_msg = str(exc)
 
@@ -422,25 +482,27 @@ def main() -> None:
         "",
         "## Summary by Input Format",
         "",
-        "| Format | N | VERIFIED | PARTIALLY VERIFIED | NEEDS CLARIFICATION | FAILED | Silent Wrong VERIFIED | Watertight (sanity) | Mean IoU (complete only) | Mean Vol Err % | Mean BBox Err (mm) | Mean Cyl Ø Err (mm) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Format | N | VERIFIED | PARTIALLY VERIFIED | NEEDS CLARIFICATION | FAILED | Silent Wrong VERIFIED | CHECK_A (P/W/F) | Watertight (sanity) | Mean IoU (complete only) | Mean Vol Err % | Mean BBox Err (mm) | Mean Cyl Ø Err (mm) | Hole Pos Mean / Max (mm) |",
+        "|---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|",
     ]
     for fm in formats:
         a = summary["by_format"][fm]
+        hp_s = f"{a['mean_hole_pos_err_mm']} / {a['max_hole_pos_err_mm']}" if a["mean_hole_pos_err_mm"] is not None else "—"
         md_lines.append(
-            f"| `{fm}` | {a['count']} | {a['VERIFIED']} | {a['PARTIALLY VERIFIED']} | {a['NEEDS CLARIFICATION']} | {a['FAILED']} | {a['silent_wrong_verified_count']} | {a['watertight_sanity_count']} | {a['mean_boolean_iou_3d'] if a['mean_boolean_iou_3d'] is not None else '—'} | {a['mean_volume_error_pct'] if a['mean_volume_error_pct'] is not None else '—'} | {a['mean_max_bbox_err_mm'] if a['mean_max_bbox_err_mm'] is not None else '—'} | {a['mean_cyl_diam_err_mm'] if a['mean_cyl_diam_err_mm'] is not None else '—'} |"
+            f"| `{fm}` | {a['count']} | {a['VERIFIED']} | {a['PARTIALLY VERIFIED']} | {a['NEEDS CLARIFICATION']} | {a['FAILED']} | {a['silent_wrong_verified_count']} | {a['CHECK_A_PASS']}/{a['CHECK_A_WARN']}/{a['CHECK_A_FAIL']} | {a['watertight_sanity_count']} | {a['mean_boolean_iou_3d'] if a['mean_boolean_iou_3d'] is not None else '—'} | {a['mean_volume_error_pct'] if a['mean_volume_error_pct'] is not None else '—'} | {a['mean_max_bbox_err_mm'] if a['mean_max_bbox_err_mm'] is not None else '—'} | {a['mean_cyl_diam_err_mm'] if a['mean_cyl_diam_err_mm'] is not None else '—'} | {hp_s} |"
         )
     md_lines += [
         "",
         "## Per-Part Results",
         "",
-        "| ID | Format | Split | Name | Verdict | IoU | Vol Err % | BBox Err (mm) | Cyl Ø Err (mm) | Error |",
-        "|---|---|---|---|---|---:|---:|---:|---:|---|",
+        "| ID | Format | Split | Name | Verdict | CHECK_A | IoU | Vol Err % | BBox Err (mm) | Cyl Ø Err (mm) | Hole Pos Mean/Max (mm) | Error |",
+        "|---|---|---|---|---|---|---:|---:|---:|---:|---:|---|",
     ]
     for r in results:
+        hp_r = f"{r['hole_pos_err_mean_mm']} / {r['hole_pos_err_max_mm']}" if "hole_pos_err_mean_mm" in r else "—"
         md_lines.append(
-            f"| `{r['id']}` | `{r['format']}` | `{r['split']}` | `{r['name']}` | `{r['verification_status']}` | "
-            f"{r.get('boolean_iou_3d', '—')} | {r.get('volume_error_pct', '—')} | {r.get('max_bbox_error_mm', '—')} | {r.get('max_cylinder_diam_error_mm', '—')} | {r.get('error') or ''} |"
+            f"| `{r['id']}` | `{r['format']}` | `{r['split']}` | `{r['name']}` | `{r['verification_status']}` | `{r.get('check_a_status', '—')}` | "
+            f"{r.get('boolean_iou_3d', '—')} | {r.get('volume_error_pct', '—')} | {r.get('max_bbox_error_mm', '—')} | {r.get('max_cylinder_diam_error_mm', '—')} | {hp_r} | {r.get('error') or ''} |"
         )
 
     md_path = ROOT / "docs" / "BENCHMARK_REPORT.md"
