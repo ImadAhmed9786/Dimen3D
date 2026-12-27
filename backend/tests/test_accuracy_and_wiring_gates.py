@@ -396,3 +396,25 @@ def test_rc8_single_hole_callout_never_creates_4_corner_pattern():
     from app.services.cad_engine import build_solid_part
     part, _ = build_solid_part(ParametricModelSpec(**sp))
     assert len(part.solids()) == 1
+
+
+def test_rc3_raster_hough_filter_rejects_noise_circles_and_keeps_thin_front(tmp_path: Path):
+    from app.services.vision_engine import analyze_raster_drawing
+
+    img = np.full((860, 1200, 3), 255, dtype=np.uint8)
+    # Top view: 130x80 plate with 1 real Ø20 hole
+    cv2.rectangle(img, (330, 170), (720, 410), (10, 10, 10), 2)
+    cv2.circle(img, (525, 290), 30, (10, 10, 10), 2)
+    # Thin Front view: 130x14 plate (~42 px tall = 4.9% of image height!)
+    cv2.rectangle(img, (330, 505), (720, 547), (10, 10, 10), 2)
+    rng = np.random.default_rng(42)
+    noisy = np.clip(img.astype(np.int16) + rng.normal(0, 12, img.shape), 0, 255).astype(np.uint8)
+    p = tmp_path / "rc3_noisy_plate.jpg"
+    cv2.imwrite(str(p), noisy, [int(cv2.IMWRITE_JPEG_QUALITY), 78])
+
+    res = analyze_raster_drawing(p)
+    # Should NOT emit 40 fake 300px Hough circles on a plate with 1 hole!
+    assert len(res["circles"]) <= 4, f"Too many spurious circles: {res['circles']}"
+    # Should detect BOTH top and thin front views instead of labeling top as sole front view!
+    vtypes = {v["view_type"] for v in res["view_regions"] if "view_type" in v} or {v["view_type"] for v in res["detected_views_hint"]}
+    assert "top" in vtypes and "front" in vtypes, res["detected_views_hint"]

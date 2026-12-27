@@ -96,7 +96,7 @@ def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, 
     grouped = cv2.dilate(cleaned, kernel, iterations=1)
 
     contours, _ = cv2.findContours(grouped, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    min_area = (w * h) * 0.014
+    min_area = (w * h) * 0.008
     raw_regions: List[Dict[str, Any]] = []
 
     for cnt in sorted(contours, key=cv2.contourArea, reverse=True)[:18]:
@@ -106,11 +106,11 @@ def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, 
         x, y, bw, bh = cv2.boundingRect(cnt)
         if bw > w * 0.85 and bh < h * 0.16:
             continue
-        if bh < h * 0.06:
+        if bh < h * 0.032:
             continue
         if y > h * 0.88:
             continue
-        if y + bh < h * 0.08:
+        if y + bh < h * 0.06:
             continue
         rec = {
             "x": int(x),
@@ -128,12 +128,12 @@ def _detect_view_regions(cleaned: np.ndarray, w: int, h: int) -> List[Dict[str, 
         else:
             raw_regions.append(rec)
 
-    # Filter tiny empty or title-block-only splits & sort largest first
+    # Filter tiny empty or title-block-only splits — keep thin horizontal Front plate views!
     regions = [
         r for r in raw_regions
-        if r["w"] > w * 0.10 and r["h"] > h * 0.10 and r["y"] < h * 0.86
-        and not (r["y"] > h * 0.62 and (r["w"] / max(float(r["h"]), 1.0)) > 2.4)
-        and int(np.count_nonzero(cleaned[r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]])) > 120
+        if r["w"] > w * 0.10 and r["h"] > h * 0.032 and r["y"] < h * 0.84
+        and not (r["y"] > h * 0.80 and r["w"] > w * 0.72)
+        and int(np.count_nonzero(cleaned[r["y"]:r["y"] + r["h"], r["x"]:r["x"] + r["w"]])) > 80
     ]
     # Merge vertically adjacent hatched halves that a whitespace valley split across a hollow section bore!
     try:
@@ -399,11 +399,28 @@ def analyze_raster_drawing(image_path: Path) -> Dict[str, Any]:
         maxRadius=int(min(w, h) * 0.20),
     )
 
+    def _circle_edge_coverage(cx_f: float, cy_f: float, r_f: float) -> float:
+        """Fraction of 24 perimeter points landing on/near denoised Canny edges (rejects JPEG noise dots)."""
+        tol = max(2, int(round(min(3.0, r_f * 0.08))))
+        hits = 0
+        for k in range(24):
+            ang = 2.0 * np.pi * k / 24.0
+            px = int(round(cx_f + r_f * np.cos(ang)))
+            py = int(round(cy_f + r_f * np.sin(ang)))
+            x0, x1 = max(0, px - tol), min(w, px + tol + 1)
+            y0, y1 = max(0, py - tol), min(h, py + tol + 1)
+            if x1 > x0 and y1 > y0 and np.any(edges[y0:y1, x0:x1] > 0):
+                hits += 1
+        return hits / 24.0
+
     circles: List[Dict[str, Any]] = []
     if raw_circles is not None:
         for c in np.round(np.asarray(raw_circles).reshape(-1, 3)).astype("int")[:40]:
             cx, cy, r = int(c[0]), int(c[1]), int(c[2])
             if cy > h * 0.90:
+                continue
+            # Reject false Hough voting circles from text/noise/straight rectangle sides!
+            if _circle_edge_coverage(float(cx), float(cy), float(r)) < 0.72:
                 continue
             rs = _sx(r)
             circles.append({

@@ -1040,7 +1040,28 @@ def analyze_drawing_blind(
                 "height_mm": float(suggested_params.get("height", 0.0) or 0.0),
             },
         }]
-        for idx_h, h in enumerate(suggested_params.get("holes") or []):
+        seed_holes = list(suggested_params.get("holes") or [])
+        if not seed_holes and suggested_params.get("hole_pattern_type") not in (None, "none") and int(suggested_params.get("hole_pattern_count") or 0) > 0:
+            pt = str(suggested_params.get("hole_pattern_type"))
+            cnt = int(suggested_params.get("hole_pattern_count"))
+            hd = float(suggested_params.get("hole_pattern_diameter") or 0.0)
+            L_sp = float(suggested_params.get("length") or 0.0)
+            W_sp = float(suggested_params.get("width") or 0.0)
+            mg = float(suggested_params.get("hole_margin") or max(6.0, min(L_sp, W_sp) * 0.16))
+            pts_seed: List[Tuple[float, float]] = []
+            if pt == "corners":
+                mx = min(mg, L_sp * 0.35)
+                my = min(mg, W_sp * 0.35)
+                pts_seed = [(-L_sp / 2 + mx, -W_sp / 2 + my), (L_sp / 2 - mx, -W_sp / 2 + my), (L_sp / 2 - mx, W_sp / 2 - my), (-L_sp / 2 + mx, W_sp / 2 - my)]
+            elif pt == "linear":
+                span = max(0.0, L_sp - 2 * mg)
+                pts_seed = [(0.0, 0.0)] if cnt == 1 else [(-span / 2 + span * i / (cnt - 1), 0.0) for i in range(cnt)]
+            elif pt == "circular":
+                r_pcd = float(suggested_params.get("hole_pattern_pcd") or 0.0) / 2.0
+                pts_seed = [(r_pcd * math.cos(2.0 * math.pi * i / cnt), r_pcd * math.sin(2.0 * math.pi * i / cnt)) for i in range(cnt)]
+            for idx_p, (px, py) in enumerate(pts_seed):
+                seed_holes.append({"id": f"hole_{idx_p + 1}", "x": round(px, 3), "y": round(py, 3), "diameter": hd, "depth": None})
+        for idx_h, h in enumerate(seed_holes):
             seed_feats.append({
                 "id": str(h.get("id") or f"hole_{idx_h + 1}"),
                 "feature_type": "blind_hole" if h.get("depth") else "through_hole",
