@@ -45,14 +45,11 @@ from app.services.file_processor import (
     rotate_preview_image,
     validate_extension,
 )
-from app.services.multiview_engine import analyze_multiview
-from app.services.ocr_engine import extract_dimensions_from_texts, run_ocr_on_image
 from app.services.sample_generator import create_mounting_plate_dxf
 from app.services.validation_engine import (
     generate_validation_report,
     reconstruct_and_revalidate_multiview,
 )
-from app.services.vision_engine import analyze_raster_drawing
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/conversions", tags=["Conversions"])
@@ -286,7 +283,9 @@ def _get_gemini_key(db: Session) -> Optional[str]:
 
 
 def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: bool = False) -> None:
-    """Internal helper to run vector/CV parsing, OCR, multiview, and silhouette extraction."""
+    """Single canonical analysis pipeline — delegates directly to blind_reconstructor.analyze_drawing_blind()."""
+    from app.services.blind_reconstructor import analyze_drawing_blind
+
     stored_path = UPLOAD_DIR / c.stored_filename
     if not stored_path.exists():
         raise HTTPException(status_code=404, detail="Original drawing file not found.")
@@ -295,89 +294,24 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
     rotate_deg = int(existing_analysis.get("rotate_deg", 0) or 0)
     saved_pdf_info = existing_analysis.get("pdf_info")
 
-    prep = prepare_drawing(stored_path, c.file_extension, c.id, page_index=page_index, rotate_deg=rotate_deg)
-    source_type = prep.get("source_type", "raster")
-    preview_path = PREVIEW_DIR / prep["preview_filename"]
-
-    if source_type in ("vector_dxf", "vector_svg"):
-        geometry = prep
-        texts = prep.get("texts", [])
-        dims = extract_dimensions_from_texts(texts, default_unit=c.units, source="explicit_vector")
-        for d in prep.get("dxf_dimensions", []):
-            if d.get("measurement") is not None:
-                dims.append({
-                    "id": uuid.uuid4().hex[:8],
-                    "label": d.get("text") or "DXF Dimension",
-                    "kind": "unknown",
-                    "value": float(d["measurement"]),
-                    "unit": prep.get("detected_unit", c.units),
-                    "raw_text": d.get("text") or str(d["measurement"]),
-                    "source": "explicit_vector",
-                    "confidence": 0.98,
-                    "tolerance": None,
-                    "verified": False,
-                    "notes": "Extracted from native DXF DIMENSION entity.",
-                })
-    else:
-        parser_warnings_extra: list[str] = []
-        try:
-            geometry = analyze_raster_drawing(preview_path)
-            parser_warnings_extra.extend(geometry.get("parser_warnings", []))
-        except Exception as exc:
-            logger.warning("Vision parser fallback on %s: %s", c.id, exc)
-            geometry = {
-                "image_width_px": prep.get("preview_width_px", 800),
-                "image_height_px": prep.get("preview_height_px", 600),
-                "lines": [], "circles": [], "arcs": [], "polylines": [],
-                "rectangles": [], "polygons": [], "view_regions": [],
-                "detected_views_hint": [], "bbox": None, "counts": {},
-            }
-            parser_warnings_extra.append(f"Noisy/unreadable drawing fallback applied ({exc}); review dimensions before export.")
-        geometry["source_type"] = source_type
-        texts = list(prep.get("texts", []))
-        try:
-            ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
-        except Exception as exc:
-            logger.warning("OCR fallback on %s: %s", c.id, exc)
-            ocr_texts = []
-            parser_warnings_extra.append("OCR could not read text from this scan; using safe default dimensions until confirmed.")
-        all_texts = texts + ocr_texts
-        geometry["texts"] = all_texts
-        src = "explicit_vector" if texts else "explicit_ocr"
-        dims = extract_dimensions_from_texts(all_texts, default_unit=c.units, source=src)
-        geometry["parser_warnings"] = parser_warnings_extra
-
-    mv = analyze_multiview(
-        geometry=geometry,
-        extracted_dims=dims,
+    ana = analyze_drawing_blind(
+        drawing_path=stored_path,
+        file_extension=c.file_extension,
+        conversion_id=c.id,
+        units=c.units,
         projection=c.projection,
-        default_unit=c.units,
-        image_path=preview_path if source_type in ("raster", "pdf") else None,
-        strict_blind=True,  # Zero hardcoded component-family magic-number templates in production!
+        page_index=page_index,
+        rotate_deg=rotate_deg,
+        fast_ocr=fast_ocr,
     )
-    if geometry.get("parser_warnings"):
-        mv["warnings"] = list(mv.get("warnings", [])) + list(geometry["parser_warnings"])
+    prep = ana["prep"]
+    source_type = ana["source_type"]
+    preview_path = ana["preview_path"]
+    geometry = ana["geometry"]
+    dims = ana["dims"]
+    suggested_params = dict(ana["suggested_params"])
+    analysis_payload = dict(ana["analysis_payload"])
 
-    analysis_payload: dict = {
-        "source_type": source_type,
-        "rotate_deg": rotate_deg,
-        "layers": geometry.get("layers", []),
-        "bbox": geometry.get("bbox"),
-        "counts": geometry.get("counts", {}),
-        "circle_count": len(geometry.get("circles", [])),
-        "circles_preview": geometry.get("circles", [])[:24],
-        "text_count": len(geometry.get("texts", [])),
-        "raw_texts": [t.get("text", "") for t in geometry.get("texts", [])[:120]],
-        "multiview": {
-            "projection": mv["projection"],
-            "projection_label": mv["projection_label"],
-            "detected_views": mv["detected_views"],
-            "view_count": mv["view_count"],
-            "warnings": mv["warnings"],
-            "inconsistencies": mv["inconsistencies"],
-            "missing_info": mv["missing_info"],
-        },
-    }
     if source_type == "pdf":
         analysis_payload["pdf_info"] = saved_pdf_info or {
             "page_count": prep.get("page_count", 1),
@@ -385,128 +319,15 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
             "auto_rotated": prep.get("auto_rotated", False),
         }
 
-    suggested_params = dict(mv["suggested_parameters"])
-    drawing_ir = mv.get("drawing_ir")
-    fdg_built = None
-
-    # For multi-view / stepped / slotted vector DXF drawings, use the general-purpose zero-hardcode
-    # vector multi-view IR engine so production DXF uploads reconstruct shafts, flanges, housings,
-    # L-brackets, cavities, blind holes, slots & pockets instead of only flat plates!
-    if source_type == "vector_dxf":
-        try:
-            from app.services.blind_reconstructor import _reconstruct_from_vector_dxf
-            dx_built = _reconstruct_from_vector_dxf(prep, dims, prep.get("detected_unit", c.units), c.projection)
-            dx_spec = dx_built["spec"]
-            # Only adopt DXF multi-view result when it produced a real valid multi-feature model
-            if dx_spec and not dx_built.get("missing_info"):
-                suggested_params = dx_spec.model_dump()
-                fdg_built = dx_built.get("feature_dim_graph")
-                if dx_built.get("drawing_ir"):
-                    drawing_ir = dx_built["drawing_ir"]
-                if dx_built.get("views_present"):
-                    analysis_payload["multiview"]["detected_views"] = [
-                        {"view_type": vt, "detection_source": "vector_dxf_cluster", "confidence": 0.92}
-                        for vt in dx_built["views_present"]
-                    ]
-                    analysis_payload["multiview"]["view_count"] = len(dx_built["views_present"])
-                # Replace stale legacy missing_info when vector DXF multi-view IR resolved geometry cleanly!
-                analysis_payload["multiview"]["missing_info"] = list(dx_built.get("missing_info", []))
-            elif dx_spec and dx_built.get("missing_info"):
-                # Incomplete DXF: still preserve the truthful DXF DrawingIR & missing_info (never lie!)
-                if dx_built.get("drawing_ir"):
-                    drawing_ir = dx_built["drawing_ir"]
-                analysis_payload["multiview"]["missing_info"] = list(dx_built["missing_info"])
-                if dx_built.get("views_present"):
-                    analysis_payload["multiview"]["detected_views"] = [
-                        {"view_type": vt, "detection_source": "vector_dxf_cluster", "confidence": 0.92}
-                        for vt in dx_built["views_present"]
-                    ]
-                    analysis_payload["multiview"]["view_count"] = len(dx_built["views_present"])
-        except Exception as exc:
-            logger.warning("DXF DrawingIR builder fallback on %s: %s", c.id, exc)
-
-    if drawing_ir:
-        analysis_payload["drawing_ir"] = drawing_ir
-    if fdg_built:
-        analysis_payload["feature_dim_graph"] = fdg_built
-
-    # Run general-purpose Feature Equality, Intelligent Dimension Propagation & Consistency Check
-    try:
-        from app.services.dimension_propagation import (
-            apply_propagated_dimensions_to_spec,
-            build_dimension_overlay_payload,
-            propagate_dimensions_and_check_consistency,
-        )
-        from app.services.feature_dim_graph import build_feature_dim_graph
-        from app.services.ocr_engine import detect_unrecognised_annotations
-
-        if fdg_built is None:
-            seed_feats = [{
-                "id": "outer_envelope",
-                "feature_type": "outer_envelope",
-                "position_mm": [0.0, 0.0, 0.0],
-                "orientation": [0.0, 0.0, 1.0],
-                "source_view": "front",
-                "params": {
-                    "length_mm": float(suggested_params.get("length", 100.0)),
-                    "width_mm": float(suggested_params.get("width", 60.0)),
-                    "height_mm": float(suggested_params.get("height", 12.0)),
-                },
-            }]
-            for idx_h, h in enumerate(suggested_params.get("holes") or []):
-                seed_feats.append({
-                    "id": str(h.get("id") or f"hole_{idx_h + 1}"),
-                    "feature_type": "blind_hole" if h.get("depth") else "through_hole",
-                    "position_mm": [float(h.get("x", 0.0)), float(h.get("y", 0.0)), 0.0],
-                    "orientation": [0.0, 0.0, 1.0],
-                    "source_view": "top",
-                    "params": {"diameter_mm": float(h.get("diameter", 10.0)), "depth_mm": h.get("depth")},
-                })
-            for idx_s, s in enumerate(suggested_params.get("slots") or []):
-                seed_feats.append({
-                    "id": str(s.get("id") or f"slot_{idx_s + 1}"),
-                    "feature_type": "slot",
-                    "position_mm": [float(s.get("x", 0.0)), float(s.get("y", 0.0)), 0.0],
-                    "orientation": [0.0, 0.0, 1.0],
-                    "source_view": "top",
-                    "params": {"length_mm": float(s.get("length", 20.0)), "width_mm": float(s.get("width", 8.0)), "depth_mm": s.get("depth")},
-                })
-            fdg_built = build_feature_dim_graph(seed_feats, dims, default_unit=c.units)
-            analysis_payload["feature_dim_graph"] = fdg_built
-
-        prop_res = propagate_dimensions_and_check_consistency(fdg_built.get("features", []))
-        fdg_built["features"] = prop_res["features"]
-        suggested_params = apply_propagated_dimensions_to_spec(suggested_params, prop_res)
-        unrec_list = detect_unrecognised_annotations(geometry.get("texts", []), dims) if source_type in ("raster", "pdf") else []
-        analysis_payload["unrecognised_annotations"] = unrec_list
-        analysis_payload["propagation_result"] = {
-            "groups": prop_res["groups"],
-            "propagated_count": prop_res["propagated_count"],
-            "conflicts": prop_res["conflicts"],
-            "missing_dimensions": prop_res["missing_dimensions"],
-            "needs_confirmation": prop_res["needs_confirmation"],
-        }
-        analysis_payload["dimension_overlay"] = build_dimension_overlay_payload(
-            dims=dims,
-            fdg=fdg_built,
-            prop_result=prop_res,
-            unrecognised=unrec_list,
-            image_width_px=prep.get("preview_width_px"),
-            image_height_px=prep.get("preview_height_px"),
-        )
-        for cf in prop_res.get("conflicts", []):
-            analysis_payload["multiview"]["inconsistencies"].append(cf["message"])
-    except Exception as exc:
-        logger.warning("Dimension propagation/overlay build skipped on %s: %s", c.id, exc)
-
-    # Extract real front-view silhouette ONLY for single-view / fallback drawings (NOT multi-view feature graphs!)
-    if source_type in ("raster", "pdf") and suggested_params.get("part_type") != "multiview_feature_graph":
-        front_v = next((v for v in mv["detected_views"] if v.get("view_type") == "front"), None)
+    # Extract front-view silhouette metadata ONLY for single-view fallback preview (never multi-view!)
+    if source_type in ("raster", "pdf") and suggested_params.get("part_type") not in ("multiview_feature_graph",):
+        det_views = analysis_payload.get("multiview", {}).get("detected_views", [])
+        front_v = next((v for v in det_views if v.get("view_type") == "front"), None)
         front_bounds = front_v.get("bounds") if front_v else geometry.get("bbox")
         prof = extract_front_view_profile(
             preview_path,
             front_bounds,
-            target_width_mm=float(suggested_params.get("length", 100.0)),
+            target_width_mm=float(suggested_params.get("length", 0.0) or 100.0),
         )
         if prof:
             suggested_params["profile_polygon"] = prof["outer_polygon"]
@@ -521,7 +342,7 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         parameters=suggested_params,
         analysis=analysis_payload,
         dims=dims,
-        anchor_mm=float(suggested_params.get("length", 100.0)),
+        anchor_mm=float(suggested_params.get("length", 0.0) or 100.0),
         anchor_axis="front_w",
         apply_aspect_ratio=False,
     )
@@ -540,7 +361,7 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
     c.analysis_json = json.dumps(analysis_payload)
     c.dimensions_json = json.dumps(dims)
     c.parameters_json = json.dumps(suggested_params)
-    c.confidence_score = mv["confidence_score"]
+    c.confidence_score = ana["confidence_score"]
     c.status = "awaiting_verification"
     db.commit()
     db.refresh(c)
