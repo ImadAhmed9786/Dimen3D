@@ -1,7 +1,1150 @@
 {
-  "status": "NO_REAL_DRAWINGS_STAGED",
-  "manifest": "D:\\Models\\Dimen3D\\benchmark\\real\\manifest.json",
-  "staged_count": 0,
-  "network_note": "Created in an offline sandbox with no outbound network access. Zero synthetic drawings are placed here \u2014 only real third-party/scanned/ISO/textbook drawings may be added.",
-  "instructions": "Drop real engineering drawings (DXF, PDF, PNG, JPG, TIFF, BMP, SVG, DWG) into benchmark/real/drawings/ and optional reference CAD solids into benchmark/real/reference/. Document provenance and license per entry below. Run: backend\\.venv\\Scripts\\python.exe backend\\scripts\\run_real_benchmark.py"
+  "summary": {
+    "staged_count": 23,
+    "elapsed_s": 327.7,
+    "overall": {
+      "count": 23,
+      "VERIFIED": 0,
+      "PARTIALLY VERIFIED": 0,
+      "NEEDS CLARIFICATION": 23,
+      "FAILED": 0,
+      "CHECK_A_PASS": 0,
+      "CHECK_A_WARN": 12,
+      "CHECK_A_FAIL": 11,
+      "watertight_sanity_count": 0,
+      "silent_wrong_verified_count": 0,
+      "mean_boolean_iou_3d": 0.0,
+      "mean_volume_error_pct": 100.0,
+      "mean_max_bbox_err_mm": 28.2,
+      "mean_cyl_diam_err_mm": 18.8,
+      "mean_hole_pos_err_mm": 386.0394,
+      "max_hole_pos_err_mm": 999.0
+    },
+    "by_format": {
+      "jpg": {
+        "count": 1,
+        "VERIFIED": 0,
+        "PARTIALLY VERIFIED": 0,
+        "NEEDS CLARIFICATION": 1,
+        "FAILED": 0,
+        "CHECK_A_PASS": 0,
+        "CHECK_A_WARN": 1,
+        "CHECK_A_FAIL": 0,
+        "watertight_sanity_count": 0,
+        "silent_wrong_verified_count": 0,
+        "mean_boolean_iou_3d": 0.0,
+        "mean_volume_error_pct": 100.0,
+        "mean_max_bbox_err_mm": 24.0,
+        "mean_cyl_diam_err_mm": 24.0,
+        "mean_hole_pos_err_mm": 15.043,
+        "max_hole_pos_err_mm": 51.614
+      },
+      "png": {
+        "count": 2,
+        "VERIFIED": 0,
+        "PARTIALLY VERIFIED": 0,
+        "NEEDS CLARIFICATION": 2,
+        "FAILED": 0,
+        "CHECK_A_PASS": 0,
+        "CHECK_A_WARN": 0,
+        "CHECK_A_FAIL": 2,
+        "watertight_sanity_count": 0,
+        "silent_wrong_verified_count": 0,
+        "mean_boolean_iou_3d": null,
+        "mean_volume_error_pct": null,
+        "mean_max_bbox_err_mm": null,
+        "mean_cyl_diam_err_mm": null,
+        "mean_hole_pos_err_mm": null,
+        "max_hole_pos_err_mm": null
+      },
+      "raster_pdf": {
+        "count": 1,
+        "VERIFIED": 0,
+        "PARTIALLY VERIFIED": 0,
+        "NEEDS CLARIFICATION": 1,
+        "FAILED": 0,
+        "CHECK_A_PASS": 0,
+        "CHECK_A_WARN": 0,
+        "CHECK_A_FAIL": 1,
+        "watertight_sanity_count": 0,
+        "silent_wrong_verified_count": 0,
+        "mean_boolean_iou_3d": null,
+        "mean_volume_error_pct": null,
+        "mean_max_bbox_err_mm": null,
+        "mean_cyl_diam_err_mm": null,
+        "mean_hole_pos_err_mm": null,
+        "max_hole_pos_err_mm": null
+      },
+      "vector_pdf": {
+        "count": 19,
+        "VERIFIED": 0,
+        "PARTIALLY VERIFIED": 0,
+        "NEEDS CLARIFICATION": 19,
+        "FAILED": 0,
+        "CHECK_A_PASS": 0,
+        "CHECK_A_WARN": 11,
+        "CHECK_A_FAIL": 8,
+        "watertight_sanity_count": 0,
+        "silent_wrong_verified_count": 0,
+        "mean_boolean_iou_3d": 0.0,
+        "mean_volume_error_pct": 100.0,
+        "mean_max_bbox_err_mm": 28.8,
+        "mean_cyl_diam_err_mm": 18.0571,
+        "mean_hole_pos_err_mm": 439.0389,
+        "max_hole_pos_err_mm": 999.0
+      }
+    },
+    "blocker_taxonomy": {
+      "MISSING_THICKNESS": 23,
+      "ORPHAN_FEATURE": 23,
+      "UNCONSUMED_CALLOUT": 21,
+      "SECTION_VIEW_MISSING": 19,
+      "CHECK_A_WARN": 12,
+      "HOLE_COUNT_MISMATCH": 11,
+      "SCALE_CALIBRATION_RESIDUAL": 11,
+      "CHECK_A_FAIL": 11,
+      "FALLBACK_USED": 10,
+      "MISSING_OR_AMBIGUOUS_INFO": 9
+    }
+  },
+  "results": [
+    {
+      "id": "REAL_01",
+      "file": "real-drawings/real-drawings/drawings/partwork_flange-plate-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "flange plate, bolt pattern",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 23.08,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "FALLBACK_USED",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 13,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        100.0,
+        100.0,
+        10.0
+      ],
+      "rec_bbox_mm": [
+        100.0,
+        76.0,
+        10.0
+      ],
+      "bbox_error_axis_mm": [
+        0.0,
+        24.0,
+        0.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.0,
+        24.0,
+        0.0
+      ],
+      "max_bbox_error_mm": 24.0,
+      "ref_volume_mm3": 84339.6,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 19.025,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 3,
+      "rec_cylinder_count": 0,
+      "ref_diameters_mm": [
+        40.0,
+        16.0,
+        9.0
+      ],
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 40.0,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
+    },
+    {
+      "id": "REAL_02",
+      "file": "real-drawings/real-drawings/drawings/partwork_l-bracket-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "L-bracket, holes two faces",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://www.partwork.ai/samples/l-bracket-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 15.81,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "Scale calibration residual 23.58% exceeds \u00b10.5% tolerance (sx=0.03207, sy=0.02451 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 19,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        60.0,
+        40.0,
+        50.0
+      ],
+      "rec_bbox_mm": [
+        101.6,
+        60.0,
+        50.0
+      ],
+      "bbox_error_axis_mm": [
+        41.6,
+        20.0,
+        0.0
+      ],
+      "bbox_error_sorted_mm": [
+        41.6,
+        10.0,
+        10.0
+      ],
+      "max_bbox_error_mm": 41.6,
+      "ref_volume_mm3": 20453.1,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 181.807,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 2,
+      "rec_cylinder_count": 1,
+      "ref_diameters_mm": [
+        8.0,
+        6.6
+      ],
+      "rec_diameters_mm": [
+        8.0
+      ],
+      "max_cylinder_diam_error_mm": 1.4,
+      "hole_pos_err_mean_mm": 28.817,
+      "hole_pos_err_max_mm": 35.598
+    },
+    {
+      "id": "REAL_03",
+      "file": "real-drawings/real-drawings/drawings/partwork_stepped-shaft-keyway-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "stepped shaft with keyway (revolved)",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://www.partwork.ai/samples/stepped-shaft-keyway-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 19.05,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 13,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        25.0,
+        25.0,
+        120.0
+      ],
+      "rec_bbox_mm": [
+        120.0,
+        40.0,
+        30.0
+      ],
+      "bbox_error_axis_mm": [
+        95.0,
+        15.0,
+        90.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.0,
+        15.0,
+        5.0
+      ],
+      "max_bbox_error_mm": 15.0,
+      "ref_volume_mm3": 44121.3,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 127.468,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 3,
+      "rec_cylinder_count": 1,
+      "ref_diameters_mm": [
+        25.0,
+        20.0,
+        6.0
+      ],
+      "rec_diameters_mm": [
+        20.0
+      ],
+      "max_cylinder_diam_error_mm": 14.0,
+      "hole_pos_err_mean_mm": 25.098,
+      "hole_pos_err_max_mm": 26.196
+    },
+    {
+      "id": "REAL_04",
+      "file": "real-drawings/real-drawings/drawings/partwork_flanged-bushing-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "flanged bushing (revolved), concentricity note",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://www.partwork.ai/samples/flanged-bushing-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 18.92,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Front width (1150 px) and Top width (391 px) differ by 66% \u2014 check view pairing."
+      ],
+      "unconsumed_callouts_count": 13,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        45.0,
+        45.0,
+        30.0
+      ],
+      "rec_bbox_mm": [
+        69.0,
+        8.0,
+        7.0
+      ],
+      "bbox_error_axis_mm": [
+        24.0,
+        37.0,
+        23.0
+      ],
+      "bbox_error_sorted_mm": [
+        24.0,
+        37.0,
+        23.0
+      ],
+      "max_bbox_error_mm": 37.0,
+      "ref_volume_mm3": 16148.6,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 70.62,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 3,
+      "rec_cylinder_count": 0,
+      "ref_diameters_mm": [
+        45.0,
+        30.0,
+        20.0
+      ],
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 45.0,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
+    },
+    {
+      "id": "REAL_05",
+      "file": "real-drawings/real-drawings/drawings/partwork_electronics-enclosure-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "electronics enclosure, hole depth",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://www.partwork.ai/samples/electronics-enclosure-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 16.35,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Scale calibration residual 3.41% exceeds \u00b10.5% tolerance (sx=0.02525, sy=0.02614 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 18,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        80.0,
+        60.0,
+        30.0
+      ],
+      "rec_bbox_mm": [
+        80.0,
+        64.0,
+        12.0
+      ],
+      "bbox_error_axis_mm": [
+        0.0,
+        4.0,
+        18.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.0,
+        4.0,
+        18.0
+      ],
+      "max_bbox_error_mm": 18.0,
+      "ref_volume_mm3": 26592.6,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 49.43,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 4,
+      "rec_cylinder_count": 1,
+      "ref_diameters_mm": [
+        10.0,
+        7.0,
+        6.0,
+        2.5
+      ],
+      "rec_diameters_mm": [
+        10.0
+      ],
+      "max_cylinder_diam_error_mm": 7.5,
+      "hole_pos_err_mean_mm": 3.915,
+      "hole_pos_err_max_mm": 5.831
+    },
+    {
+      "id": "REAL_06",
+      "file": "real-drawings/real-drawings/drawings/partwork_formed-u-bracket-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "formed sheet-metal U-bracket",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://www.partwork.ai/samples/formed-u-bracket-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 15.6,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Scale calibration residual 21.49% exceeds \u00b10.5% tolerance (sx=0.01604, sy=0.02042 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 17,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        50.0,
+        40.0,
+        30.0
+      ],
+      "rec_bbox_mm": [
+        50.8,
+        50.0,
+        12.0
+      ],
+      "bbox_error_axis_mm": [
+        0.8,
+        10.0,
+        18.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.8,
+        10.0,
+        18.0
+      ],
+      "max_bbox_error_mm": 18.0,
+      "ref_volume_mm3": 7952.0,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 14.371,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 4,
+      "rec_cylinder_count": 1,
+      "ref_diameters_mm": [
+        8.5,
+        8.0,
+        5.5,
+        4.0
+      ],
+      "rec_diameters_mm": [
+        4.0
+      ],
+      "max_cylinder_diam_error_mm": 4.5,
+      "hole_pos_err_mean_mm": 18.442,
+      "hole_pos_err_max_mm": 32.811
+    },
+    {
+      "id": "REAL_07",
+      "file": "real-drawings/real-drawings/drawings/partwork_welded-bracket-drawing.pdf",
+      "format": "vector_pdf",
+      "part_type": "welded bracket, weld symbols",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://www.partwork.ai/samples/welded-bracket-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 16.41,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Scale calibration residual 3.41% exceeds \u00b10.5% tolerance (sx=0.03157, sy=0.03268 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 3 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 17,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        100.0,
+        60.0,
+        80.0
+      ],
+      "rec_bbox_mm": [
+        100.0,
+        80.0,
+        12.0
+      ],
+      "bbox_error_axis_mm": [
+        0.0,
+        20.0,
+        68.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.0,
+        0.0,
+        48.0
+      ],
+      "max_bbox_error_mm": 48.0,
+      "ref_volume_mm3": 84692.7,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 22.975,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 2,
+      "rec_cylinder_count": 0,
+      "ref_diameters_mm": [
+        14.0,
+        9.0
+      ],
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 14.0,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
+    },
+    {
+      "id": "REAL_08",
+      "file": "real-drawings/real-drawings/drawings/planex2d_pillow-block.pdf",
+      "format": "vector_pdf",
+      "part_type": "pillow block bearing housing (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 13.73,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 15,
+      "error": null
+    },
+    {
+      "id": "REAL_09",
+      "file": "real-drawings/real-drawings/drawings/planex2d_angle-bracket.pdf",
+      "format": "vector_pdf",
+      "part_type": "angle bracket (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 11.04,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+      ],
+      "unconsumed_callouts_count": 12,
+      "error": null
+    },
+    {
+      "id": "REAL_10",
+      "file": "real-drawings/real-drawings/drawings/planex2d_step-block.pdf",
+      "format": "vector_pdf",
+      "part_type": "step block (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 10.18,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 93.02% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.08399 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 18,
+      "error": null
+    },
+    {
+      "id": "REAL_11",
+      "file": "real-drawings/real-drawings/drawings/planex2d_column-base.pdf",
+      "format": "vector_pdf",
+      "part_type": "column base (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 12.49,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "FALLBACK_USED",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 16,
+      "error": null
+    },
+    {
+      "id": "REAL_12",
+      "file": "real-drawings/real-drawings/drawings/planex2d_clevis.pdf",
+      "format": "vector_pdf",
+      "part_type": "clevis (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 9.5,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 96.51% exceeds \u00b10.5% tolerance (sx=1.70173, sy=0.05939 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 17,
+      "error": null
+    },
+    {
+      "id": "REAL_13",
+      "file": "real-drawings/real-drawings/drawings/planex2d_stepped-shaft.pdf",
+      "format": "vector_pdf",
+      "part_type": "stepped shaft (revolved) (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 10.33,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 95.81% exceeds \u00b10.5% tolerance (sx=1.70173, sy=0.07127 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 19,
+      "error": null
+    },
+    {
+      "id": "REAL_14",
+      "file": "real-drawings/real-drawings/drawings/planex2d_manifold-block.pdf",
+      "format": "vector_pdf",
+      "part_type": "manifold block (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 10.92,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 93.02% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.08399 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 20,
+      "error": null
+    },
+    {
+      "id": "REAL_15",
+      "file": "real-drawings/real-drawings/drawings/planex2d_pipe-flange.pdf",
+      "format": "vector_pdf",
+      "part_type": "pipe flange (revolved) (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 11.41,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "FALLBACK_USED",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 17,
+      "error": null
+    },
+    {
+      "id": "REAL_16",
+      "file": "real-drawings/real-drawings/drawings/planex2d_gear-pump-housing.pdf",
+      "format": "vector_pdf",
+      "part_type": "gear pump housing (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 14.34,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 90.93% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.10919 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+      ],
+      "unconsumed_callouts_count": 17,
+      "error": null
+    },
+    {
+      "id": "REAL_17",
+      "file": "real-drawings/real-drawings/drawings/planex2d_motor-mount-plate.pdf",
+      "format": "vector_pdf",
+      "part_type": "motor mount plate with holes (single sheet extracted from 54-page exercise set)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 12.65,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+      ],
+      "unconsumed_callouts_count": 19,
+      "error": null
+    },
+    {
+      "id": "REAL_18",
+      "file": "real-drawings/real-drawings/drawings/ligo_D1201528_ir-sensor-subassy.pdf",
+      "format": "vector_pdf",
+      "part_type": "LIGO IR sensor sub-assembly (real production drawing, ASME Y14.5, BOM)",
+      "has_section_or_gdt": true,
+      "source_url_or_ref": "https://dcc-lho.ligo.org/public/0098/D1201528/001/D1201528-v1.PDF",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 21.93,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Primary length or outer diameter not explicitly tagged.",
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 33.63% exceeds \u00b10.5% tolerance (sx=1.56211, sy=1.03673 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 52 hole(s) inside Top view, but callout specifies 4\u00d7."
+      ],
+      "unconsumed_callouts_count": 12,
+      "error": null
+    },
+    {
+      "id": "REAL_19",
+      "file": "real-drawings/real-drawings/drawings/stirling_crankshaft-bearing-mount.pdf",
+      "format": "raster_pdf",
+      "part_type": "crankshaft bearing mount (image-only PDF sheet, inches)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 9.48,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING"
+      ],
+      "missing_information": [
+        "No explicit dimension text was extracted. Verify all primary dimensions manually before generating the CAD solid.",
+        "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 0,
+      "error": null
+    },
+    {
+      "id": "REAL_20",
+      "file": "real-drawings/real-drawings/drawings/stirling_cylinder-block.pdf",
+      "format": "vector_pdf",
+      "part_type": "cylinder block (inches)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 16.78,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "HOLE_COUNT_MISMATCH",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SCALE_CALIBRATION_RESIDUAL",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Primary length or outer diameter not explicitly tagged.",
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Scale calibration residual 47.16% exceeds \u00b10.5% tolerance (sx=3.49624, sy=1.84726 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+        "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+      ],
+      "unconsumed_callouts_count": 14,
+      "error": null
+    },
+    {
+      "id": "REAL_21",
+      "file": "real-drawings/real-drawings/drawings/planex2d_pillow-block_raster.png",
+      "format": "png",
+      "part_type": "pillow block \u2014 200dpi raster render of planex2d sheet (derived)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 13.1,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
+      ],
+      "unconsumed_callouts_count": 9,
+      "error": null
+    },
+    {
+      "id": "REAL_22",
+      "file": "real-drawings/real-drawings/drawings/partwork_flange-plate_raster.jpg",
+      "format": "jpg",
+      "part_type": "flange plate \u2014 200dpi raster render of partwork sheet (derived)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": true,
+      "elapsed_s": 14.89,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "WARN",
+      "blockers": [
+        "CHECK_A_WARN",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING",
+        "UNCONSUMED_CALLOUT"
+      ],
+      "missing_information": [
+        "Primary length or outer diameter not explicitly tagged.",
+        "Part thickness / height not explicitly tagged.",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
+      ],
+      "unconsumed_callouts_count": 4,
+      "error": null,
+      "ref_valid": true,
+      "rec_valid": true,
+      "ref_solids": 1,
+      "rec_solids": 0,
+      "ref_bbox_mm": [
+        100.0,
+        100.0,
+        10.0
+      ],
+      "rec_bbox_mm": [
+        100.0,
+        76.0,
+        10.0
+      ],
+      "bbox_error_axis_mm": [
+        0.0,
+        24.0,
+        0.0
+      ],
+      "bbox_error_sorted_mm": [
+        0.0,
+        24.0,
+        0.0
+      ],
+      "max_bbox_error_mm": 24.0,
+      "ref_volume_mm3": 84339.6,
+      "rec_volume_mm3": 0.0,
+      "volume_error_pct": 100.0,
+      "surface_area_error_pct": 20.094,
+      "boolean_iou_3d": 0.0,
+      "alignment_used": "identity",
+      "mean_surface_dist_mm": null,
+      "p95_surface_dist_mm": null,
+      "hausdorff_dist_mm": null,
+      "ref_cylinder_count": 3,
+      "rec_cylinder_count": 1,
+      "ref_diameters_mm": [
+        40.0,
+        16.0,
+        9.0
+      ],
+      "rec_diameters_mm": [
+        16.0
+      ],
+      "max_cylinder_diam_error_mm": 24.0,
+      "hole_pos_err_mean_mm": 15.043,
+      "hole_pos_err_max_mm": 51.614
+    },
+    {
+      "id": "REAL_23",
+      "file": "real-drawings/real-drawings/drawings/stirling_bearing-mount_raster.png",
+      "format": "png",
+      "part_type": "bearing mount \u2014 200dpi raster render (derived)",
+      "has_section_or_gdt": false,
+      "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
+      "license": "external_sample_see_MANIFEST.md",
+      "has_ref": false,
+      "elapsed_s": 9.64,
+      "verification_status": "NEEDS CLARIFICATION",
+      "check_a_status": "FAIL",
+      "blockers": [
+        "CHECK_A_FAIL",
+        "FALLBACK_USED",
+        "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "ORPHAN_FEATURE",
+        "SECTION_VIEW_MISSING"
+      ],
+      "missing_information": [
+        "No explicit dimension text was extracted. Verify all primary dimensions manually before generating the CAD solid.",
+        "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+      ],
+      "unconsumed_callouts_count": 0,
+      "error": null
+    }
+  ]
 }
