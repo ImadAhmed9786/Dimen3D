@@ -147,6 +147,24 @@ export const api = {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ degrees }),
     }),
+  confirmClarifications: (
+    id: string,
+    payload: {
+      confirmations: Array<{
+        key: string;
+        value_mm: number;
+        feature_id?: string;
+        role?: string;
+        evidence?: string;
+      }>;
+      rebuild_solid?: boolean;
+    },
+  ) =>
+    request<ConversionDetail>(`/api/conversions/${id}/confirm-clarifications`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
   listPdfPages: (id: string, scanTitles = false) =>
     request<PdfPagesResponse>(`/api/conversions/${id}/pdf-pages?scan_titles=${scanTitles ? 'true' : 'false'}`),
   breakdownPdfPage: (

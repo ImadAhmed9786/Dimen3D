@@ -87,6 +87,34 @@ export const MissingDimensionPanel: React.FC<Props> = ({
     onApplySpec({ ...spec, [key]: val } as ParametricModelSpec);
   };
 
+  const confirmRowOneClick = async (row: MissingDimEntry, valueMm: number, evidence: string) => {
+    setBusy(`confirm_${row.key}`);
+    setError(null);
+    try {
+      const updated = await api.confirmClarifications(conversionId, {
+        confirmations: [
+          {
+            key: row.key,
+            value_mm: valueMm,
+            role: row.key === 'height' ? 'thickness' : row.key,
+            evidence,
+          },
+        ],
+        rebuild_solid: true,
+      });
+      if (updated.parameters) {
+        onApplySpec(updated.parameters);
+      }
+      if (onAiDimensionsUpdated) {
+        onAiDimensionsUpdated();
+      }
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const missingRows = result?.resolution.filter((r) => r.status === 'missing') ?? [];
 
   return (
@@ -248,7 +276,43 @@ export const MissingDimensionPanel: React.FC<Props> = ({
                   <td className="py-2 px-3 font-mono text-amber-200">
                     {row.suggested_by_aspect_ratio != null ? `${row.suggested_by_aspect_ratio} mm` : '—'}
                   </td>
-                  <td className="py-2 px-3 text-[11px] text-slate-400">{row.note}</td>
+                  <td className="py-2 px-3 text-[11px] text-slate-400">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span>{row.note}</span>
+                      {row.status === 'missing' && (
+                        <>
+                          {row.suggested_by_aspect_ratio != null && (
+                            <button
+                              type="button"
+                              disabled={Boolean(busy)}
+                              onClick={() =>
+                                confirmRowOneClick(row, row.suggested_by_aspect_ratio!, 'aspect_ratio_candidate')
+                              }
+                              className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 font-mono text-[10px]"
+                              title="One-click confirm aspect-ratio candidate (marked engineer_confirmed)"
+                            >
+                              Use {row.suggested_by_aspect_ratio} mm
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={Boolean(busy)}
+                            onClick={() =>
+                              confirmRowOneClick(
+                                row,
+                                Number((spec as unknown as Record<string, unknown>)[row.key] ?? row.value),
+                                'engineer_manual_confirm',
+                              )
+                            }
+                            className="px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/30 text-[10px] font-medium"
+                            title="One-click confirm entered value (marked engineer_confirmed)"
+                          >
+                            {busy === `confirm_${row.key}` ? 'Saving…' : 'Confirm'}
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               ))}
             </tbody>

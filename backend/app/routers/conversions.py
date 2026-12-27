@@ -1540,6 +1540,115 @@ def update_dimension_annotation(
     return _to_detail(c)
 
 
+@router.post("/{conversion_id}/confirm-clarifications", response_model=ConversionDetail)
+def confirm_clarifications(
+    conversion_id: str,
+    payload: dict,
+    db: Session = Depends(get_db),
+):
+    """Step 4 Engineer Gate: one-click confirm/correct uncertain dimensions with `engineer_confirmed` traceability.
+
+    Accepts:
+      {
+        "confirmations": [{"key": "height", "value_mm": 12.0, "feature_id": "outer_envelope", "role": "thickness", "evidence": "front_view"}],
+        "rebuild_solid": true
+      }
+    """
+    c = _get_or_404(conversion_id, db)
+    items = payload.get("confirmations") or []
+    if not isinstance(items, list) or not items:
+        raise HTTPException(status_code=400, detail="Provide at least one confirmation item.")
+
+    dims = json.loads(c.dimensions_json) if c.dimensions_json else []
+    analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    params = json.loads(c.parameters_json) if c.parameters_json else {}
+    fdg = analysis_data.get("feature_dim_graph") or {"features": [], "unassigned_dimensions": [], "ambiguities": []}
+    mv = analysis_data.get("multiview") or {}
+    confirmed_log = list(analysis_data.get("engineer_confirmed") or [])
+
+    for it in items:
+        key = str(it.get("key") or "").strip()
+        val_mm = float(it.get("value_mm") or 0.0)
+        if val_mm <= 0.0:
+            raise HTTPException(status_code=400, detail=f"Invalid confirmation value for '{key}': must be > 0 mm.")
+        role = str(it.get("role") or ("thickness" if key in ("height", "thickness") else key))
+        fid = str(it.get("feature_id") or ("outer_envelope" if role in ("length", "width", "height", "thickness") else ""))
+        evidence = str(it.get("evidence") or "engineer_panel_confirm")
+
+        if key in params:
+            params[key] = round(val_mm, 3)
+        dim_id = f"eng_{uuid.uuid4().hex[:6]}"
+        dim_entry = {
+            "id": dim_id,
+            "label": f"{role} (engineer confirmed)",
+            "kind": role,
+            "value": round(val_mm, 3),
+            "unit": "mm",
+            "raw_text": f"{val_mm:g} mm {role} [engineer_confirmed]",
+            "source": "engineer_confirmed",
+            "confidence": 1.0,
+            "verified": True,
+            "notes": f"Confirmed from {evidence}",
+        }
+        dims.append(dim_entry)
+
+        # Bind directly to the target feature node and remove matching ambiguity / unassigned entry
+        if fid:
+            for feat in fdg.get("features") or []:
+                if feat.get("id") == fid:
+                    feat.setdefault("associated_dimensions", []).append({
+                        "dim_id": dim_id,
+                        "role": role,
+                        "value_mm": round(val_mm, 3),
+                        "raw_text": dim_entry["raw_text"],
+                        "source": "engineer_confirmed",
+                        "explicit": True,
+                        "confidence": 1.0,
+                        "note": f"Engineer confirmed ({evidence}).",
+                    })
+                    feat["explicit_or_inferred"] = "explicit"
+                    break
+        fdg["unassigned_dimensions"] = [
+            ud for ud in (fdg.get("unassigned_dimensions") or [])
+            if str(ud.get("role") or "") != role
+        ]
+        fdg["ambiguities"] = [
+            a for a in (fdg.get("ambiguities") or [])
+            if role not in a.lower() and (not fid or fid not in a)
+        ]
+        mv["missing_info"] = [
+            m for m in (mv.get("missing_info") or [])
+            if not (role in ("height", "thickness") and ("thickness" in m.lower() or "height" in m.lower()))
+            and not (fid and fid in m)
+        ]
+        confirmed_log.append({
+            "key": key,
+            "role": role,
+            "feature_id": fid or None,
+            "value_mm": round(val_mm, 3),
+            "source": "engineer_confirmed",
+            "evidence": evidence,
+        })
+
+    analysis_data["feature_dim_graph"] = fdg
+    analysis_data["multiview"] = mv
+    analysis_data["engineer_confirmed"] = confirmed_log
+    c.dimensions_json = json.dumps(dims)
+    c.analysis_json = json.dumps(analysis_data)
+    c.parameters_json = json.dumps(params)
+    db.commit()
+
+    if payload.get("rebuild_solid", True) and params:
+        _run_reconstruct(c, ParametricModelSpec(**params), db)
+        # Attach engineer_confirmed entries into report traceability
+        rep = json.loads(c.report_json) if c.report_json else {}
+        rep["engineer_confirmed"] = confirmed_log
+        c.report_json = json.dumps(rep)
+        db.commit()
+    db.refresh(c)
+    return _to_detail(c)
+
+
 @router.post("/{conversion_id}/auto-verify", response_model=ConversionDetail)
 def run_auto_verification(conversion_id: str, db: Session = Depends(get_db)):
     """Run full CHECK A-F projection/section verification & discrepancy report against original drawing."""

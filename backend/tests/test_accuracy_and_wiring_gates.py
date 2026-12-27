@@ -418,3 +418,45 @@ def test_rc3_raster_hough_filter_rejects_noise_circles_and_keeps_thin_front(tmp_
     # Should detect BOTH top and thin front views instead of labeling top as sole front view!
     vtypes = {v["view_type"] for v in res["view_regions"] if "view_type" in v} or {v["view_type"] for v in res["detected_views_hint"]}
     assert "top" in vtypes and "front" in vtypes, res["detected_views_hint"]
+
+
+def test_step4_engineer_one_click_clarification_and_traceability(tmp_path: Path):
+    p = tmp_path / "needs_thk.dxf"
+    doc = ezdxf.new("R2018")
+    doc.header["$INSUNITS"] = 4
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(-50, -30), (50, -30), (50, 30), (-50, 30)], close=True)
+    msp.add_circle((0, 0), 6.0)
+    msp.add_text("TOP VIEW  100 mm LENGTH  60 mm WIDTH", height=3.5, dxfattribs={"insert": (-50, 36)})
+    doc.saveas(str(p))
+
+    with p.open("rb") as fh:
+        up = client.post(
+            "/api/conversions/upload",
+            files={"file": (p.name, fh, "application/dxf")},
+            data={"units": "mm", "projection": "third_angle"},
+        )
+    assert up.status_code == 201
+    cid = up.json()["id"]
+    try:
+        ana = client.post(f"/api/conversions/{cid}/analyze")
+        assert ana.status_code == 200
+        assert any("thickness" in m.lower() for m in ana.json()["analysis"]["multiview"]["missing_info"])
+
+        # Simulate 1-click confirmation in MissingDimensionPanel
+        conf = client.post(
+            f"/api/conversions/{cid}/confirm-clarifications",
+            json={
+                "confirmations": [{"key": "height", "value_mm": 12.0, "feature_id": "outer_envelope", "role": "thickness", "evidence": "engineer_panel_confirm"}],
+                "rebuild_solid": True,
+            },
+        )
+        assert conf.status_code == 200, conf.text
+        rep = conf.json()["report"]
+        assert abs(conf.json()["cad_result"]["properties"]["bounding_box"]["size_z"] - 12.0) < 0.1
+        eng_log = rep.get("engineer_confirmed") or []
+        assert len(eng_log) == 1
+        assert eng_log[0]["source"] == "engineer_confirmed"
+        assert eng_log[0]["value_mm"] == 12.0
+    finally:
+        client.delete(f"/api/conversions/{cid}")
