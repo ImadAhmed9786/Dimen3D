@@ -65,16 +65,60 @@ class Conversion(Base):
     exports = relationship("ExportRecord", back_populates="conversion", cascade="all, delete-orphan")
 
 
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    email = Column(String(255), unique=True, nullable=False, index=True)
+    password_hash = Column(String(255), nullable=False)
+    full_name = Column(String(120), default="")
+    tier = Column(String(30), default="free")  # free | beta_pro
+    created_at = Column(DateTime, default=_utcnow)
+
+    credit_balance = relationship("CreditBalance", back_populates="user", uselist=False, cascade="all, delete-orphan")
+    transactions = relationship("CreditTransaction", back_populates="user", cascade="all, delete-orphan")
+
+
+class CreditBalance(Base):
+    __tablename__ = "credit_balances"
+
+    user_id = Column(String(36), ForeignKey("users.id"), primary_key=True)
+    credits = Column(Integer, nullable=False, default=3)
+    lifetime_used = Column(Integer, nullable=False, default=0)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+    user = relationship("User", back_populates="credit_balance")
+
+
+class CreditTransaction(Base):
+    __tablename__ = "credit_transactions"
+
+    id = Column(String(36), primary_key=True, default=_uuid)
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=False, index=True)
+    delta = Column(Integer, nullable=False)
+    reason = Column(String(120), nullable=False)
+    export_id = Column(String(36), nullable=True)
+    created_at = Column(DateTime, default=_utcnow)
+
+    user = relationship("User", back_populates="transactions")
+
+
 class ExportRecord(Base):
     __tablename__ = "exports"
 
     id = Column(String(36), primary_key=True, default=_uuid)
     conversion_id = Column(String(36), ForeignKey("conversions.id"), nullable=False)
-    format = Column(String(20), nullable=False)  # step | iges | stl | sldprt
+    user_id = Column(String(36), ForeignKey("users.id"), nullable=True, index=True)
+    format = Column(String(20), nullable=False)  # step | iges | stl | dxf | sldprt
     filename = Column(String(255), nullable=False)
     file_size_bytes = Column(Integer, default=0)
     is_native = Column(Boolean, default=False)
     validated = Column(Boolean, default=False)
+    verification_status = Column(String(40), nullable=True)
+    override_used = Column(Boolean, default=False)
+    override_at = Column(DateTime, nullable=True)
+    override_unverified_json = Column(Text, nullable=True)
+    traceability_json = Column(Text, nullable=True)
     created_at = Column(DateTime, default=_utcnow)
 
     conversion = relationship("Conversion", back_populates="exports")

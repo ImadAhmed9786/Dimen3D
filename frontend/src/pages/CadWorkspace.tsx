@@ -9,17 +9,20 @@ import {
   Download,
   FileCheck2,
   GitBranch,
+  Layers,
   Move,
   PenTool,
   Redo2,
   RefreshCw,
+  Ruler,
   Scissors,
   ShieldAlert,
   Sliders,
   Sparkles,
   Undo2,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { api, ApiError, downloadProtectedFile } from '../api/client';
+import { useAuth } from '../context/AuthContext';
 import type {
   CadOperation,
   ConversionDetail,
@@ -32,11 +35,14 @@ import type {
 import { CadViewer, type CadSelection, type SelectionMode } from '../components/CadViewer';
 import { FeatureTree } from '../components/FeatureTree';
 import { ParameterPanel } from '../components/ParameterPanel';
+import { DetectedDimensionsPanel } from '../components/DetectedDimensionsPanel';
+import { DimensionOverlayViewer } from '../components/DimensionOverlayViewer';
 import { SketchEditorModal } from '../components/SketchEditorModal';
 import { FeatureOpModal, type QuickOpKind } from '../components/FeatureOpModal';
 import { StatusBadge } from '../components/StatusBadge';
 
-type RightTab = 'params' | 'report' | 'export';
+type RightTab = 'dims' | 'params' | 'report' | 'export';
+type CompareMode = 'off' | 'split' | 'overlay';
 
 function faceToPlaneRef(face: TopologyFace): SketchPlaneRef {
   return {
@@ -54,14 +60,16 @@ function faceToPlaneRef(face: TopologyFace): SketchPlaneRef {
 export const CadWorkspace: React.FC = () => {
   const { id } = useParams<{ id?: string }>();
   const navigate = useNavigate();
+  const { user, credits, openAuthModal, setCreditsLocal } = useAuth();
 
   const [list, setList] = useState<ConversionSummary[]>([]);
   const [conv, setConv] = useState<ConversionDetail | null>(null);
   const [spec, setSpec] = useState<ParametricModelSpec | null>(null);
   const [caps, setCaps] = useState<SystemCapabilities | null>(null);
 
-  const [rightTab, setRightTab] = useState<RightTab>('params');
-  const [compareMode, setCompareMode] = useState(false);
+  const [rightTab, setRightTab] = useState<RightTab>('dims');
+  const [compareMode, setCompareMode] = useState<CompareMode>('off');
+  const [overlayOpacity, setOverlayOpacity] = useState<number>(0.42);
   const [busy, setBusy] = useState(false);
   const [exportBusy, setExportBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -287,19 +295,84 @@ export const CadWorkspace: React.FC = () => {
     }
   };
 
-  const handleExport = async (fmt: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt') => {
+  const handleExport = async (
+    fmt: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt',
+    override = false,
+  ) => {
     if (!conv) return;
+    if (!user) {
+      openAuthModal('signup', 'Create a free account to claim 3 CAD export credits (previewing 3D is always free).');
+      return;
+    }
     setExportBusy(fmt);
     setError(null);
     setNotice(null);
     try {
-      const rec = await api.exportModel(conv.id, fmt);
+      const rec = await api.exportModel(conv.id, fmt, override ? { override: true, override_reason: 'Engineer confirmed partial verification in UI' } : undefined);
       setConv((prev) => (prev ? { ...prev, exports: [rec, ...prev.exports] } : prev));
-      setNotice(`Exported validated ${rec.format.toUpperCase()} (${rec.filename}).`);
+      if (typeof rec.credits_remaining === 'number') {
+        setCreditsLocal(rec.credits_remaining);
+      }
+      setNotice(
+        `Exported validated ${rec.format.toUpperCase()} (${rec.filename}).` +
+          (override ? ' (Logged override on PARTIALLY VERIFIED solid.)' : '') +
+          (typeof rec.credits_remaining === 'number' ? ` ${rec.credits_remaining} credit(s) left.` : ''),
+      );
+      await downloadProtectedFile(rec.download_url, rec.filename);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        openAuthModal('login', 'Please sign in to export clean CAD files.');
+      } else if (e instanceof ApiError && e.status === 402) {
+        openAuthModal('credits', 'You have 0 export credits left. Add credits or upgrade to download CAD files.');
+      } else if (e instanceof ApiError && e.status === 409 && e.message.includes('EXPORT_REQUIRES_OVERRIDE') && !override) {
+        if (window.confirm('This solid is PARTIALLY VERIFIED (some checks remain unverified). Log an explicit override and export anyway?')) {
+          setExportBusy(null);
+          await handleExport(fmt, true);
+          return;
+        }
+        setError('Export canceled: solid is PARTIALLY VERIFIED.');
+      } else {
+        setError((e as Error).message);
+      }
+    } finally {
+      setExportBusy(null);
+    }
+  };
+
+  const handleDownloadExisting = async (url: string, filename: string) => {
+    setError(null);
+    try {
+      await downloadProtectedFile(url, filename);
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 401) {
+        openAuthModal('login', 'Sign in to download your exported CAD files.');
+      } else {
+        setError((e as Error).message);
+      }
+    }
+  };
+
+  const handleUpdateAnnotation = async (payload: {
+    annotation_id: string;
+    action: 'update' | 'confirm' | 'reject_inference' | 'add_missing';
+    value?: number;
+    unit?: 'mm' | 'in' | 'deg';
+    kind?: string;
+    feature_id?: string | null;
+    raw_text?: string;
+    rebuild_solid?: boolean;
+  }) => {
+    if (!conv) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const updated = await api.updateAnnotation(conv.id, payload);
+      applyUpdated(updated, 'Dimension annotation synchronized with feature graph & CAD solid.');
     } catch (e) {
       setError((e as Error).message);
     } finally {
-      setExportBusy(null);
+      setBusy(false);
     }
   };
 
@@ -352,18 +425,30 @@ export const CadWorkspace: React.FC = () => {
         </div>
 
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
-            onClick={() => setCompareMode((m) => !m)}
-            className={`px-2.5 py-1 rounded text-[11px] font-medium border flex items-center gap-1.5 transition-colors ${
-              compareMode
-                ? 'bg-electric/15 border-electric/50 text-blue-200'
-                : 'border-border text-slate-300 hover:bg-panel'
-            }`}
-          >
-            <Columns2 className="w-3.5 h-3.5" />
-            Compare 2D/3D
-          </button>
+          <div className="flex items-center rounded border border-border overflow-hidden text-[11px]">
+            <button
+              type="button"
+              onClick={() => setCompareMode((m) => (m === 'split' ? 'off' : 'split'))}
+              className={`px-2 py-1 flex items-center gap-1 transition-colors ${
+                compareMode === 'split' ? 'bg-electric/20 text-blue-200' : 'text-slate-300 hover:bg-panel'
+              }`}
+              title="Side-by-side 2D drawing vs 3D solid"
+            >
+              <Columns2 className="w-3.5 h-3.5" />
+              Split
+            </button>
+            <button
+              type="button"
+              onClick={() => setCompareMode((m) => (m === 'overlay' ? 'off' : 'overlay'))}
+              className={`px-2 py-1 border-l border-border flex items-center gap-1 transition-colors ${
+                compareMode === 'overlay' ? 'bg-electric/20 text-blue-200' : 'text-slate-300 hover:bg-panel'
+              }`}
+              title="Overlay original 2D blueprint over live 3D solid"
+            >
+              <Layers className="w-3.5 h-3.5" />
+              Overlay
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setRightTab('export')}
@@ -557,24 +642,34 @@ export const CadWorkspace: React.FC = () => {
           </div>
         </aside>
 
-        {/* CENTER: 3D CAD Viewport / Side-by-Side 2D Compare */}
-        <main className="flex-1 min-w-0 flex overflow-hidden">
-          {compareMode && conv?.preview_url && (
-            <div className="w-1/2 border-r border-border bg-obsidian flex flex-col">
-              <div className="px-3 py-1.5 bg-navy/80 border-b border-border text-[11px] font-medium text-slate-300 flex justify-between">
-                <span>Original 2D Drawing</span>
+        {/* CENTER: 3D CAD Viewport / Side-by-Side Split / Opacity Overlay */}
+        <main className="flex-1 min-w-0 flex overflow-hidden relative">
+          {compareMode === 'split' && conv?.preview_url && (
+            <div className="w-1/2 border-r border-border bg-obsidian flex flex-col overflow-hidden">
+              <div className="px-3 py-1.5 bg-navy/80 border-b border-border text-[11px] font-medium text-slate-300 flex justify-between shrink-0">
+                <span>Original 2D Drawing &amp; Recognised Dimensions</span>
                 <span className="font-mono text-slate-500 truncate ml-2">{conv.original_filename}</span>
               </div>
-              <div className="flex-1 p-3 flex items-center justify-center overflow-auto">
-                <img
-                  src={conv.preview_url}
-                  alt={conv.original_filename}
-                  className="max-w-full max-h-full object-contain rounded border border-border"
-                />
+              <div className="flex-1 p-3 overflow-y-auto">
+                {conv.dimension_overlay ? (
+                  <DimensionOverlayViewer
+                    previewUrl={conv.preview_url}
+                    filename={conv.original_filename}
+                    overlay={conv.dimension_overlay}
+                    busy={busy}
+                    onUpdateAnnotation={handleUpdateAnnotation}
+                  />
+                ) : (
+                  <img
+                    src={conv.preview_url}
+                    alt={conv.original_filename}
+                    className="max-w-full max-h-full object-contain rounded border border-border mx-auto"
+                  />
+                )}
               </div>
             </div>
           )}
-          <div className={compareMode && conv?.preview_url ? 'w-1/2 h-full' : 'w-full h-full'}>
+          <div className={`${compareMode === 'split' && conv?.preview_url ? 'w-1/2' : 'w-full'} h-full relative`}>
             <CadViewer
               cad={conv?.cad_result || null}
               selectionMode={selectionMode}
@@ -594,14 +689,40 @@ export const CadWorkspace: React.FC = () => {
                 setOpModal({ open: true, kind: 'chamfer', edgeIds, initialOp: null })
               }
             />
+            {compareMode === 'overlay' && conv?.preview_url && (
+              <>
+                <img
+                  src={conv.preview_url}
+                  alt="2D blueprint overlay"
+                  style={{ opacity: overlayOpacity }}
+                  className="pointer-events-none absolute inset-0 w-full h-full object-contain p-8 mix-blend-screen"
+                />
+                <div className="absolute bottom-3 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full bg-navy/90 border border-border flex items-center gap-2.5 text-[11px] text-slate-200 shadow-lg z-20">
+                  <span>Blueprint Overlay</span>
+                  <input
+                    type="range"
+                    min={0.05}
+                    max={0.9}
+                    step={0.05}
+                    value={overlayOpacity}
+                    onChange={(e) => setOverlayOpacity(parseFloat(e.target.value))}
+                    className="w-24 accent-blue-500"
+                  />
+                  <span className="font-mono text-[10px] text-slate-400 w-7">
+                    {Math.round(overlayOpacity * 100)}%
+                  </span>
+                </div>
+              </>
+            )}
           </div>
         </main>
 
-        {/* RIGHT: Property & Dimension Editor / Verification / Export */}
+        {/* RIGHT: Detected Dimensions / Properties / Verification / Export */}
         <aside className="w-80 shrink-0 bg-surface border-l border-border flex flex-col overflow-hidden">
-          <div className="grid grid-cols-3 border-b border-border bg-navy/60 text-[11px] font-medium">
+          <div className="grid grid-cols-4 border-b border-border bg-navy/60 text-[10px] font-medium">
             {([
-              { key: 'params', label: 'Properties', icon: Sliders },
+              { key: 'dims', label: 'Dims', icon: Ruler },
+              { key: 'params', label: 'Props', icon: Sliders },
               { key: 'report', label: 'Verify', icon: FileCheck2 },
               { key: 'export', label: 'Export', icon: Download },
             ] as const).map(({ key, label, icon: Icon }) => (
@@ -609,13 +730,13 @@ export const CadWorkspace: React.FC = () => {
                 key={key}
                 type="button"
                 onClick={() => setRightTab(key)}
-                className={`py-2 flex items-center justify-center gap-1.5 border-b-2 transition-colors ${
+                className={`py-2 flex items-center justify-center gap-1 border-b-2 transition-colors ${
                   rightTab === key
                     ? 'border-electric text-white bg-surface'
                     : 'border-transparent text-slate-400 hover:text-slate-200'
                 }`}
               >
-                <Icon className="w-3.5 h-3.5" />
+                <Icon className="w-3 h-3" />
                 {label}
               </button>
             ))}
@@ -643,6 +764,20 @@ export const CadWorkspace: React.FC = () => {
                   Upload Drawing
                 </Link>
               </div>
+            ) : rightTab === 'dims' ? (
+              spec ? (
+                <DetectedDimensionsPanel
+                  items={conv.detected_dimensions || []}
+                  spec={spec}
+                  onChangeSpec={setSpec}
+                  onRebuild={handleRegenerate}
+                  busy={busy}
+                />
+              ) : (
+                <div className="text-xs text-slate-400">
+                  Run analysis on this drawing first to inspect detected dimensions.
+                </div>
+              )
             ) : rightTab === 'params' ? (
               spec ? (
                 <>
@@ -788,9 +923,70 @@ export const CadWorkspace: React.FC = () => {
             ) : (
               /* Export Tab */
               <div className="space-y-3 text-xs">
+                {/* B-Rep Mass & Volume Summary */}
+                {conv.cad_result?.properties && (() => {
+                  const props = conv.cad_result.properties;
+                  const bb = props.bounding_box;
+                  const volCm3 = props.mass_properties?.volume_cm3 ?? (props.volume_mm3 / 1000);
+                  const alKg = props.mass_properties?.aluminum_6061_kg ?? (volCm3 * 0.00270);
+                  const steelKg = props.mass_properties?.mild_steel_kg ?? (volCm3 * 0.00785);
+                  return (
+                    <div className="p-2.5 rounded bg-obsidian border border-border space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] uppercase tracking-wider text-slate-400">
+                          B-Rep Mass &amp; Volume Summary
+                        </span>
+                        <span className="text-[10px] font-mono text-emerald-400">
+                          {props.is_valid_solid ? 'Valid Solid' : 'Check'}
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                        <div className="p-1.5 rounded bg-surface border border-border/60">
+                          <div className="text-[10px] text-slate-400">Volume</div>
+                          <div className="font-mono text-white font-semibold tabular-nums">
+                            {volCm3.toFixed(2)} cm³
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded bg-surface border border-border/60">
+                          <div className="text-[10px] text-slate-400">Bounding Box</div>
+                          <div className="font-mono text-white font-semibold tabular-nums text-[10px]">
+                            {bb.size_x.toFixed(1)}×{bb.size_y.toFixed(1)}×{bb.size_z.toFixed(1)} mm
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded bg-surface border border-border/60">
+                          <div className="text-[10px] text-slate-400">Al 6061 (2.70 g/cm³)</div>
+                          <div className="font-mono text-sky-300 font-semibold tabular-nums">
+                            {alKg.toFixed(3)} kg
+                          </div>
+                        </div>
+                        <div className="p-1.5 rounded bg-surface border border-border/60">
+                          <div className="text-[10px] text-slate-400">Mild Steel (7.85 g/cm³)</div>
+                          <div className="font-mono text-amber-300 font-semibold tabular-nums">
+                            {steelKg.toFixed(3)} kg
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Credit Status Banner */}
+                <div className="p-2 rounded bg-navy/70 border border-border flex items-center justify-between text-[11px]">
+                  <span className="text-slate-300">
+                    {user ? `${credits ?? 0} export credit${credits === 1 ? '' : 's'} left` : 'Sign in for 3 free exports'}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => openAuthModal(user ? 'credits' : 'signup')}
+                    className="text-electric hover:underline font-medium text-[10px]"
+                  >
+                    {user ? 'Add Credits' : 'Sign Up'}
+                  </button>
+                </div>
+
                 <div className="space-y-2">
                   <div className="text-[10px] uppercase tracking-wider text-slate-400">
-                    Open Exchange CAD Formats
+                    Open Exchange CAD Formats (1 credit each)
                   </div>
                   {[
                     { fmt: 'step' as const, title: 'STEP (.step)', desc: 'ISO 10303 B-Rep solid. Opens cleanly in SolidWorks, Fusion 360, Onshape, FreeCAD.' },
@@ -852,10 +1048,11 @@ export const CadWorkspace: React.FC = () => {
                       Generated Files
                     </div>
                     {conv.exports.map((ex) => (
-                      <a
+                      <button
                         key={ex.id}
-                        href={ex.download_url}
-                        className="flex items-center justify-between p-2 rounded bg-panel hover:bg-panel/80 border border-border text-[11px]"
+                        type="button"
+                        onClick={() => handleDownloadExisting(ex.download_url, ex.filename)}
+                        className="w-full text-left flex items-center justify-between p-2 rounded bg-panel hover:bg-panel/80 border border-border text-[11px]"
                       >
                         <div className="min-w-0 pr-2">
                           <div className="text-white font-medium truncate">{ex.filename}</div>
@@ -865,7 +1062,7 @@ export const CadWorkspace: React.FC = () => {
                           </div>
                         </div>
                         <Download className="w-3.5 h-3.5 text-electric shrink-0" />
-                      </a>
+                      </button>
                     ))}
                   </div>
                 )}

@@ -223,10 +223,24 @@ class ReconstructRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     format: Literal["step", "iges", "stl", "dxf", "sldprt"]
+    override: bool = False
+    override_reason: Optional[str] = None
 
 
 class OperationMoveRequest(BaseModel):
     direction: Literal["up", "down"]
+
+
+class AnnotationUpdateRequest(BaseModel):
+    """Interactive dimension annotation correction / confirm / reject / reassign request."""
+    annotation_id: str
+    action: Literal["update", "confirm", "reject_inference", "add_missing"] = "update"
+    value: Optional[float] = Field(None, gt=0.05, le=10000.0)
+    unit: Optional[Literal["mm", "in", "deg"]] = "mm"
+    kind: Optional[str] = None
+    feature_id: Optional[str] = None
+    raw_text: Optional[str] = None
+    rebuild_solid: bool = True
 
 
 class ExportRecordResponse(BaseModel):
@@ -239,9 +253,47 @@ class ExportRecordResponse(BaseModel):
     validated: bool
     created_at: datetime
     download_url: str
+    credits_remaining: Optional[int] = None
+    verification_status: Optional[str] = None
+    override_used: bool = False
+    override_at: Optional[datetime] = None
+    override_unverified_items: List[str] = Field(default_factory=list)
+    traceability: List[Dict[str, Any]] = Field(default_factory=list)
 
     class Config:
         from_attributes = True
+
+
+class SignupRequest(BaseModel):
+    email: str = Field(..., min_length=4, max_length=255)
+    password: str = Field(..., min_length=6, max_length=200)
+    full_name: str = ""
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(..., min_length=4, max_length=255)
+    password: str = Field(..., min_length=1, max_length=200)
+
+
+class AddCreditsRequest(BaseModel):
+    pack_id: Literal["starter_10", "pro_50"]
+
+
+class UserProfileResponse(BaseModel):
+    id: str
+    email: str
+    full_name: str
+    tier: str
+    credits: int
+    lifetime_used: int
+    created_at: datetime
+    recent_transactions: List[Dict[str, Any]] = Field(default_factory=list)
+
+
+class AuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: UserProfileResponse
 
 
 class ConversionSummary(BaseModel):
@@ -265,6 +317,8 @@ class ConversionDetail(ConversionSummary):
     preview_url: Optional[str] = None
     analysis: Optional[Dict[str, Any]] = None
     dimensions: List[Dict[str, Any]] = Field(default_factory=list)
+    detected_dimensions: List[Dict[str, Any]] = Field(default_factory=list)
+    dimension_overlay: Optional[Dict[str, Any]] = None
     parameters: Optional[Dict[str, Any]] = None
     cad_result: Optional[Dict[str, Any]] = None
     report: Optional[Dict[str, Any]] = None

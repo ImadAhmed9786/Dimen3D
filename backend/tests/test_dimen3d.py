@@ -134,13 +134,28 @@ def test_api_end_to_end():
         assert rec["is_solid_valid"] is True
         assert rec["cad_result"]["properties"]["volume_mm3"] > 0
 
-        r = client.post(f"/api/exports/{cid}", json={"format": "step"})
-        assert r.status_code == 201
+        r = client.post("/api/auth/signup", json={"email": "e2e_plate@dimen3d.test", "password": "password123", "full_name": "E2E Tester"})
+        if r.status_code == 409:
+            r = client.post("/api/auth/login", json={"email": "e2e_plate@dimen3d.test", "password": "password123"})
+        assert r.status_code in (200, 201), r.text
+        auth_headers = {"Authorization": f"Bearer {r.json()['access_token']}"}
+        # Ensure at least 1 credit if test re-runs on persisted DB
+        if r.json()["user"]["credits"] < 1:
+            client.post("/api/auth/credits/add", json={"pack_id": "starter_10"}, headers=auth_headers)
+
+        # Export gating: PARTIALLY VERIFIED requires explicit override=true
+        r_blk = client.post(f"/api/exports/{cid}", json={"format": "step"}, headers=auth_headers)
+        assert r_blk.status_code == 409, r_blk.text
+
+        r = client.post(f"/api/exports/{cid}", json={"format": "step", "override": True, "override_reason": "test"}, headers=auth_headers)
+        assert r.status_code == 201, r.text
         exp = r.json()
         assert exp["format"] == "step"
         assert exp["validated"] is True
+        assert exp["override_used"] is True
+        assert exp["credits_remaining"] is not None
 
         # Download STEP file and verify ISO-10303-21 signature
-        dl = client.get(exp["download_url"])
+        dl = client.get(exp["download_url"], headers=auth_headers)
         assert dl.status_code == 200
         assert b"ISO-10303-21" in dl.content[:512]

@@ -40,3 +40,16 @@ def init_db() -> None:
         cols = {row[1] for row in conn.execute(text("PRAGMA table_info(conversions)")).fetchall()}
         if "history_json" not in cols:
             conn.execute(text("ALTER TABLE conversions ADD COLUMN history_json TEXT"))
+        exp_cols = {row[1] for row in conn.execute(text("PRAGMA table_info(exports)")).fetchall()}
+        if "user_id" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN user_id VARCHAR(36)"))
+        if "verification_status" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN verification_status VARCHAR(40)"))
+        if "override_used" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN override_used BOOLEAN DEFAULT 0"))
+        if "override_at" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN override_at DATETIME"))
+        if "override_unverified_json" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN override_unverified_json TEXT"))
+        if "traceability_json" not in exp_cols:
+            conn.execute(text("ALTER TABLE exports ADD COLUMN traceability_json TEXT"))

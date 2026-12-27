@@ -1,4 +1,5 @@
 import type {
+  AuthResponse,
   CadOperation,
   ConversionDetail,
   ConversionSummary,
@@ -13,10 +14,34 @@ import type {
   Projection,
   SystemCapabilities,
   Units,
+  UserProfile,
 } from '../types';
 
+export const TOKEN_STORAGE_KEY = 'dimen3d_jwt';
+
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export function getStoredToken(): string | null {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
+  const token = getStoredToken();
+  const headers = new Headers(init?.headers || {});
+  if (token && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${token}`);
+  }
+  const res = await fetch(url, { ...init, headers });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -25,14 +50,59 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
     } catch {
       /* ignore */
     }
-    throw new Error(msg);
+    throw new ApiError(msg, res.status);
   }
   return res.json() as Promise<T>;
 }
 
+export async function downloadProtectedFile(url: string, filename: string): Promise<void> {
+  const token = getStoredToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const res = await fetch(url, { headers });
+  if (!res.ok) {
+    let msg = `Download failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(msg, res.status);
+  }
+  const blob = await res.blob();
+  const objUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = objUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(objUrl), 5000);
+}
+
 export const api = {
   getDashboard: () => request<DashboardData>('/api/dashboard'),
-  getCapabilities: () => request<SystemCapabilities>('/api/system/capabilities'),
+  getCapabilities: () => request<SystemCapabilities>('/api/health/capabilities'),
+  signup: (payload: { email: string; password: string; full_name?: string }) =>
+    request<AuthResponse>('/api/auth/signup', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  login: (payload: { email: string; password: string }) =>
+    request<AuthResponse>('/api/auth/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
+  getMe: () => request<UserProfile>('/api/auth/me'),
+  addCredits: (pack_id: 'starter_10' | 'pro_50') =>
+    request<UserProfile>('/api/auth/credits/add', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pack_id }),
+    }),
   getSettings: () =>
     request<{ default_units: Units; default_projection: Projection; gemini_configured?: boolean }>('/api/system/settings'),
   updateSettings: (payload: { default_units?: Units; default_projection?: Projection; gemini_api_key?: string }) =>
@@ -178,12 +248,34 @@ export const api = {
     request<ConversionDetail>(`/api/conversions/${id}/redo`, { method: 'POST' }),
   autoVerify: (id: string) =>
     request<ConversionDetail>(`/api/conversions/${id}/auto-verify`, { method: 'POST' }),
+  updateAnnotation: (
+    id: string,
+    payload: {
+      annotation_id: string;
+      action: 'update' | 'confirm' | 'reject_inference' | 'add_missing';
+      value?: number;
+      unit?: 'mm' | 'in' | 'deg';
+      kind?: string;
+      feature_id?: string | null;
+      raw_text?: string;
+      rebuild_solid?: boolean;
+    },
+  ) =>
+    request<ConversionDetail>(`/api/conversions/${id}/annotations/update`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    }),
 
-  exportModel: (conversionId: string, format: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt') =>
+  exportModel: (
+    conversionId: string,
+    format: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt',
+    opts?: { override?: boolean; override_reason?: string },
+  ) =>
     request<ExportRecord>(`/api/exports/${conversionId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ format }),
+      body: JSON.stringify({ format, ...(opts || {}) }),
     }),
   listExports: () => request<ExportRecord[]>('/api/exports'),
 };

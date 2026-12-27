@@ -15,6 +15,7 @@ from app.config import PREVIEW_DIR, UPLOAD_DIR, settings
 from app.database import get_db
 from app.models import Conversion, Project
 from app.schemas import (
+    AnnotationUpdateRequest,
     CadOperation,
     ConversionDetail,
     ConversionSummary,
@@ -98,6 +99,123 @@ def _push_undo(c: Conversion, label: str, prev_params: Optional[dict] = None) ->
     c.history_json = json.dumps(hist)
 
 
+def _build_detected_dimensions_list(
+    params: Optional[dict],
+    dims: list,
+    analysis: Optional[dict],
+) -> list[dict]:
+    """Structured editable feature & dimension list (JSON) for the CAD workspace sidebar."""
+    items: list[dict] = []
+    if params:
+        pt = str(params.get("part_type") or "")
+        ext_fields = [
+            ("length", "Base Length (X)", "extrusion", "mm"),
+            ("width", "Base Width (Y)", "extrusion", "mm"),
+            ("height", "Base Extrusion Height (Z)", "extrusion", "mm"),
+        ]
+        if pt in ("cylinder_flange", "revolved_shaft", "revolved_housing", "revolved_vessel", "flanged_boss_bracket"):
+            ext_fields.extend([
+                ("outer_diameter", "Outer Diameter (Ø)", "diameter", "mm"),
+                ("inner_diameter", "Inner Bore Diameter (Ø)", "diameter", "mm"),
+                ("boss_diameter", "Boss Diameter (Ø)", "diameter", "mm"),
+                ("boss_height", "Boss Height", "extrusion", "mm"),
+            ])
+        if pt in ("l_bracket", "enclosure_shell", "revolved_vessel"):
+            ext_fields.append(("wall_thickness", "Wall Thickness", "thickness", "mm"))
+        if pt in ("stepped_block", "revolved_shaft"):
+            ext_fields.extend([
+                ("step_length", "Step Length", "extrusion", "mm"),
+                ("step_height", "Step Height", "extrusion", "mm"),
+            ])
+        if pt == "revolved_housing":
+            ext_fields.extend([
+                ("overall_height", "Overall Height", "extrusion", "mm"),
+                ("body_length", "Body Length", "extrusion", "mm"),
+                ("foot_length", "Foot Length", "extrusion", "mm"),
+                ("bore_front_d", "Front Opening Ø", "diameter", "mm"),
+                ("bore_mid_d", "Mid Bore Ø", "diameter", "mm"),
+                ("bore_rear_d", "Rear Bore Ø", "diameter", "mm"),
+                ("cavity_len", "Main Cavity Depth", "pocket_depth", "mm"),
+            ])
+        if params.get("hole_pattern_type") and params.get("hole_pattern_type") != "none":
+            ext_fields.append(("hole_pattern_diameter", "Pattern Hole Diameter (Ø)", "hole_diameter", "mm"))
+            if params.get("hole_pattern_type") == "circular":
+                ext_fields.append(("hole_pattern_pcd", "Bolt Circle PCD (Ø)", "hole_spacing", "mm"))
+        ext_fields.extend([
+            ("fillet_radius", "Fillet Radius (R)", "fillet_radius", "mm"),
+            ("chamfer_size", "Chamfer Size (C)", "chamfer", "mm"),
+        ])
+
+        warnings_map = {}
+        mdr = (analysis or {}).get("missing_dimension_report") or {}
+        for entry in mdr.get("resolution", []):
+            if entry.get("key"):
+                warnings_map[entry["key"]] = entry
+
+        for key, label, category, unit in ext_fields:
+            if key not in params or params[key] is None:
+                continue
+            mdr_e = warnings_map.get(key)
+            status = mdr_e["status"] if mdr_e else "explicit"
+            conf = float(mdr_e["confidence"]) if mdr_e else (0.9 if dims else 0.55)
+            items.append({
+                "key": key,
+                "scope": "param",
+                "label": label,
+                "category": category,
+                "value": float(params[key]),
+                "unit": unit,
+                "source": "estimated" if status != "explicit" else "parsed",
+                "confidence": round(conf, 2),
+                "warning": (mdr_e.get("note") if mdr_e and status != "explicit" else None),
+            })
+
+        # Individual holes (diameter + depth)
+        for idx, h in enumerate(params.get("holes") or []):
+            items.append({
+                "key": f"holes.{idx}.diameter",
+                "scope": "hole_diameter",
+                "index": idx,
+                "label": f"{h.get('label') or f'Hole {idx + 1}'} Ø",
+                "category": "hole_diameter",
+                "value": float(h.get("diameter", 10.0)),
+                "unit": "mm",
+                "source": "parsed",
+                "confidence": 0.85,
+                "warning": None,
+            })
+            if h.get("depth") is not None:
+                items.append({
+                    "key": f"holes.{idx}.depth",
+                    "scope": "hole_depth",
+                    "index": idx,
+                    "label": f"{h.get('label') or f'Hole {idx + 1}'} Depth",
+                    "category": "pocket_depth",
+                    "value": float(h.get("depth", 6.0)),
+                    "unit": "mm",
+                    "source": "parsed",
+                    "confidence": 0.78,
+                    "warning": None,
+                })
+
+        # Individual slots / pockets (depth)
+        for idx, s in enumerate(params.get("slots") or []):
+            if s.get("depth") is not None:
+                items.append({
+                    "key": f"slots.{idx}.depth",
+                    "scope": "slot_depth",
+                    "index": idx,
+                    "label": f"{s.get('label') or f'Slot {idx + 1}'} Pocket Depth",
+                    "category": "pocket_depth",
+                    "value": float(s.get("depth", 6.0)),
+                    "unit": "mm",
+                    "source": "parsed",
+                    "confidence": 0.78,
+                    "warning": None,
+                })
+    return items
+
+
 def _to_detail(c: Conversion) -> ConversionDetail:
     exports = [
         ExportRecordResponse(
@@ -114,6 +232,23 @@ def _to_detail(c: Conversion) -> ConversionDetail:
         for e in c.exports
     ]
     hist = _get_history(c)
+    analysis_obj = json.loads(c.analysis_json) if c.analysis_json else None
+    dims_obj = json.loads(c.dimensions_json) if c.dimensions_json else []
+    params_obj = json.loads(c.parameters_json) if c.parameters_json else None
+    overlay_obj = (analysis_obj or {}).get("dimension_overlay")
+    if overlay_obj is None and (dims_obj or params_obj):
+        try:
+            from app.services.dimension_propagation import build_dimension_overlay_payload
+            overlay_obj = build_dimension_overlay_payload(
+                dims=dims_obj,
+                fdg=(analysis_obj or {}).get("feature_dim_graph"),
+                prop_result=(analysis_obj or {}).get("propagation_result"),
+                unrecognised=(analysis_obj or {}).get("unrecognised_annotations"),
+                image_width_px=c.drawing_width_px,
+                image_height_px=c.drawing_height_px,
+            )
+        except Exception:
+            overlay_obj = None
     return ConversionDetail(
         id=c.id,
         project_id=c.project_id,
@@ -130,9 +265,11 @@ def _to_detail(c: Conversion) -> ConversionDetail:
         error_message=c.error_message,
         created_at=c.created_at,
         updated_at=c.updated_at,
-        analysis=json.loads(c.analysis_json) if c.analysis_json else None,
-        dimensions=json.loads(c.dimensions_json) if c.dimensions_json else [],
-        parameters=json.loads(c.parameters_json) if c.parameters_json else None,
+        analysis=analysis_obj,
+        dimensions=dims_obj,
+        detected_dimensions=_build_detected_dimensions_list(params_obj, dims_obj, analysis_obj),
+        dimension_overlay=overlay_obj,
+        parameters=params_obj,
         cad_result=json.loads(c.cad_result_json) if c.cad_result_json else None,
         report=json.loads(c.report_json) if c.report_json else None,
         exports=exports,
@@ -182,14 +319,33 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
                     "notes": "Extracted from native DXF DIMENSION entity.",
                 })
     else:
-        geometry = analyze_raster_drawing(preview_path)
+        parser_warnings_extra: list[str] = []
+        try:
+            geometry = analyze_raster_drawing(preview_path)
+            parser_warnings_extra.extend(geometry.get("parser_warnings", []))
+        except Exception as exc:
+            logger.warning("Vision parser fallback on %s: %s", c.id, exc)
+            geometry = {
+                "image_width_px": prep.get("preview_width_px", 800),
+                "image_height_px": prep.get("preview_height_px", 600),
+                "lines": [], "circles": [], "arcs": [], "polylines": [],
+                "rectangles": [], "polygons": [], "view_regions": [],
+                "detected_views_hint": [], "bbox": None, "counts": {},
+            }
+            parser_warnings_extra.append(f"Noisy/unreadable drawing fallback applied ({exc}); review dimensions before export.")
         geometry["source_type"] = source_type
         texts = list(prep.get("texts", []))
-        ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
+        try:
+            ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
+        except Exception as exc:
+            logger.warning("OCR fallback on %s: %s", c.id, exc)
+            ocr_texts = []
+            parser_warnings_extra.append("OCR could not read text from this scan; using safe default dimensions until confirmed.")
         all_texts = texts + ocr_texts
         geometry["texts"] = all_texts
         src = "explicit_vector" if texts else "explicit_ocr"
         dims = extract_dimensions_from_texts(all_texts, default_unit=c.units, source=src)
+        geometry["parser_warnings"] = parser_warnings_extra
 
     mv = analyze_multiview(
         geometry=geometry,
@@ -197,7 +353,10 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         projection=c.projection,
         default_unit=c.units,
         image_path=preview_path if source_type in ("raster", "pdf") else None,
+        strict_blind=True,  # Zero hardcoded component-family magic-number templates in production!
     )
+    if geometry.get("parser_warnings"):
+        mv["warnings"] = list(mv.get("warnings", [])) + list(geometry["parser_warnings"])
 
     analysis_payload: dict = {
         "source_type": source_type,
@@ -227,6 +386,118 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         }
 
     suggested_params = dict(mv["suggested_parameters"])
+    drawing_ir = mv.get("drawing_ir")
+    fdg_built = None
+
+    # For multi-view / stepped / slotted vector DXF drawings, use the general-purpose zero-hardcode
+    # vector multi-view IR engine so production DXF uploads reconstruct shafts, flanges, housings,
+    # L-brackets, cavities, blind holes, slots & pockets instead of only flat plates!
+    if source_type == "vector_dxf":
+        try:
+            from app.services.blind_reconstructor import _reconstruct_from_vector_dxf
+            dx_built = _reconstruct_from_vector_dxf(prep, dims, prep.get("detected_unit", c.units), c.projection)
+            dx_spec = dx_built["spec"]
+            # Only adopt DXF multi-view result when it produced a real valid multi-feature model
+            if dx_spec and not dx_built.get("missing_info"):
+                suggested_params = dx_spec.model_dump()
+                fdg_built = dx_built.get("feature_dim_graph")
+                if dx_built.get("drawing_ir"):
+                    drawing_ir = dx_built["drawing_ir"]
+                if dx_built.get("views_present"):
+                    analysis_payload["multiview"]["detected_views"] = [
+                        {"view_type": vt, "detection_source": "vector_dxf_cluster", "confidence": 0.92}
+                        for vt in dx_built["views_present"]
+                    ]
+                    analysis_payload["multiview"]["view_count"] = len(dx_built["views_present"])
+                # Replace stale legacy missing_info when vector DXF multi-view IR resolved geometry cleanly!
+                analysis_payload["multiview"]["missing_info"] = list(dx_built.get("missing_info", []))
+            elif dx_spec and dx_built.get("missing_info"):
+                # Incomplete DXF: still preserve the truthful DXF DrawingIR & missing_info (never lie!)
+                if dx_built.get("drawing_ir"):
+                    drawing_ir = dx_built["drawing_ir"]
+                analysis_payload["multiview"]["missing_info"] = list(dx_built["missing_info"])
+                if dx_built.get("views_present"):
+                    analysis_payload["multiview"]["detected_views"] = [
+                        {"view_type": vt, "detection_source": "vector_dxf_cluster", "confidence": 0.92}
+                        for vt in dx_built["views_present"]
+                    ]
+                    analysis_payload["multiview"]["view_count"] = len(dx_built["views_present"])
+        except Exception as exc:
+            logger.warning("DXF DrawingIR builder fallback on %s: %s", c.id, exc)
+
+    if drawing_ir:
+        analysis_payload["drawing_ir"] = drawing_ir
+    if fdg_built:
+        analysis_payload["feature_dim_graph"] = fdg_built
+
+    # Run general-purpose Feature Equality, Intelligent Dimension Propagation & Consistency Check
+    try:
+        from app.services.dimension_propagation import (
+            apply_propagated_dimensions_to_spec,
+            build_dimension_overlay_payload,
+            propagate_dimensions_and_check_consistency,
+        )
+        from app.services.feature_dim_graph import build_feature_dim_graph
+        from app.services.ocr_engine import detect_unrecognised_annotations
+
+        if fdg_built is None:
+            seed_feats = [{
+                "id": "outer_envelope",
+                "feature_type": "outer_envelope",
+                "position_mm": [0.0, 0.0, 0.0],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "front",
+                "params": {
+                    "length_mm": float(suggested_params.get("length", 100.0)),
+                    "width_mm": float(suggested_params.get("width", 60.0)),
+                    "height_mm": float(suggested_params.get("height", 12.0)),
+                },
+            }]
+            for idx_h, h in enumerate(suggested_params.get("holes") or []):
+                seed_feats.append({
+                    "id": str(h.get("id") or f"hole_{idx_h + 1}"),
+                    "feature_type": "blind_hole" if h.get("depth") else "through_hole",
+                    "position_mm": [float(h.get("x", 0.0)), float(h.get("y", 0.0)), 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "source_view": "top",
+                    "params": {"diameter_mm": float(h.get("diameter", 10.0)), "depth_mm": h.get("depth")},
+                })
+            for idx_s, s in enumerate(suggested_params.get("slots") or []):
+                seed_feats.append({
+                    "id": str(s.get("id") or f"slot_{idx_s + 1}"),
+                    "feature_type": "slot",
+                    "position_mm": [float(s.get("x", 0.0)), float(s.get("y", 0.0)), 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "source_view": "top",
+                    "params": {"length_mm": float(s.get("length", 20.0)), "width_mm": float(s.get("width", 8.0)), "depth_mm": s.get("depth")},
+                })
+            fdg_built = build_feature_dim_graph(seed_feats, dims, default_unit=c.units)
+            analysis_payload["feature_dim_graph"] = fdg_built
+
+        prop_res = propagate_dimensions_and_check_consistency(fdg_built.get("features", []))
+        fdg_built["features"] = prop_res["features"]
+        suggested_params = apply_propagated_dimensions_to_spec(suggested_params, prop_res)
+        unrec_list = detect_unrecognised_annotations(geometry.get("texts", []), dims) if source_type in ("raster", "pdf") else []
+        analysis_payload["unrecognised_annotations"] = unrec_list
+        analysis_payload["propagation_result"] = {
+            "groups": prop_res["groups"],
+            "propagated_count": prop_res["propagated_count"],
+            "conflicts": prop_res["conflicts"],
+            "missing_dimensions": prop_res["missing_dimensions"],
+            "needs_confirmation": prop_res["needs_confirmation"],
+        }
+        analysis_payload["dimension_overlay"] = build_dimension_overlay_payload(
+            dims=dims,
+            fdg=fdg_built,
+            prop_result=prop_res,
+            unrecognised=unrec_list,
+            image_width_px=prep.get("preview_width_px"),
+            image_height_px=prep.get("preview_height_px"),
+        )
+        for cf in prop_res.get("conflicts", []):
+            analysis_payload["multiview"]["inconsistencies"].append(cf["message"])
+    except Exception as exc:
+        logger.warning("Dimension propagation/overlay build skipped on %s: %s", c.id, exc)
 
     # Extract real front-view silhouette ONLY for single-view / fallback drawings (NOT multi-view feature graphs!)
     if source_type in ("raster", "pdf") and suggested_params.get("part_type") != "multiview_feature_graph":
@@ -332,6 +603,8 @@ def _run_reconstruct(
                 "missing_info": mv_data.get("missing_info", []),
                 "warnings": mv_data.get("warnings", []),
                 "inconsistencies": mv_data.get("inconsistencies", []),
+                "drawing_ir": analysis_data.get("drawing_ir"),
+                "feature_dim_graph": analysis_data.get("feature_dim_graph"),
             },
             dimensions=dims_data,
             original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
@@ -358,6 +631,8 @@ def _run_reconstruct(
                 "missing_info": mv_data.get("missing_info", []),
                 "warnings": mv_data.get("warnings", []),
                 "inconsistencies": mv_data.get("inconsistencies", []),
+                "drawing_ir": analysis_data.get("drawing_ir"),
+                "feature_dim_graph": analysis_data.get("feature_dim_graph"),
             },
             dimensions=dims_data,
             parameters=spec.model_dump(),
@@ -402,8 +677,27 @@ def _run_reconstruct(
     c.report_json = json.dumps(report)
     c.is_solid_valid = is_valid
     c.confidence_score = report["confidence_score"]
-    c.status = "completed" if is_valid else "failed"
-    c.error_message = None if is_valid else "OpenCASCADE reported an invalid solid body."
+    # Persist exact verified OpenCASCADE B-Rep so export never silently rebuilds a different solid!
+    from app.services.export_engine import delete_verified_brep, save_verified_brep
+    v_status = str(report.get("verification_status") or ("PARTIALLY VERIFIED" if is_valid else "FAILED")).upper()
+    if is_valid and v_status != "FAILED":
+        save_verified_brep(c.id, part)
+    else:
+        delete_verified_brep(c.id)
+    # Conversion status MUST reflect verifier verdict, NOT mere watertightness!
+    if not is_valid or v_status == "FAILED":
+        c.status = "failed"
+        c.error_message = (
+            "OpenCASCADE reported an invalid solid body."
+            if not is_valid
+            else f"Verification verdict FAILED: {'; '.join((report.get('discrepancies') or ['Geometric checks failed'])[:3])}"
+        )
+    elif v_status == "NEEDS CLARIFICATION":
+        c.status = "awaiting_verification"
+        c.error_message = None
+    else:
+        c.status = "completed"
+        c.error_message = None
     db.commit()
     db.refresh(c)
 
@@ -1227,6 +1521,188 @@ def redo_cad_change(conversion_id: str, db: Session = Depends(get_db)):
     c.history_json = json.dumps(hist)
     spec = ParametricModelSpec(**entry["parameters"])
     _run_reconstruct(c, spec, db)
+    return _to_detail(c)
+
+
+@router.post("/{conversion_id}/annotations/update", response_model=ConversionDetail)
+def update_dimension_annotation(
+    conversion_id: str,
+    payload: AnnotationUpdateRequest,
+    db: Session = Depends(get_db),
+):
+    """Live Dimension & Geometry Synchronization: edit/confirm/reject/add annotation & rebuild CAD."""
+    from app.services.dimension_propagation import (
+        apply_propagated_dimensions_to_spec,
+        build_dimension_overlay_payload,
+        propagate_dimensions_and_check_consistency,
+    )
+
+    c = _get_or_404(conversion_id, db)
+    analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    dims = json.loads(c.dimensions_json) if c.dimensions_json else []
+    params = json.loads(c.parameters_json) if c.parameters_json else None
+    fdg = analysis_data.get("feature_dim_graph") or {"features": []}
+    feats = list(fdg.get("features") or [])
+    unrec = list(analysis_data.get("unrecognised_annotations") or [])
+    rejected = list(analysis_data.get("rejected_inference_ids") or [])
+
+    if payload.action == "reject_inference":
+        if payload.feature_id and payload.feature_id not in rejected:
+            rejected.append(payload.feature_id)
+        elif payload.annotation_id:
+            # Find target feature holding this inferred annotation
+            for f in feats:
+                if any(str(a.get("dim_id")) == payload.annotation_id for a in f.get("associated_dimensions", [])):
+                    if f["id"] not in rejected:
+                        rejected.append(f["id"])
+                    break
+        analysis_data["rejected_inference_ids"] = rejected
+
+    elif payload.action == "confirm":
+        for f in feats:
+            for a in f.get("associated_dimensions", []):
+                if str(a.get("dim_id")) == payload.annotation_id:
+                    a["origin_status"] = "user_supplied"
+                    a["explicit"] = True
+                    a["source"] = "user_defined"
+                    a["confidence"] = 1.0
+                    a["note"] = "Confirmed by engineer."
+        for d in dims:
+            if str(d.get("id")) == payload.annotation_id:
+                d["verified"] = True
+                d["source"] = "user_defined"
+                d["confidence"] = 1.0
+
+    elif payload.action in ("update", "add_missing"):
+        if payload.value is None:
+            raise HTTPException(status_code=400, detail="Dimension value is required.")
+        val_mm = float(payload.value) * (25.4 if payload.unit == "in" else 1.0)
+        new_kind = payload.kind or "unknown"
+
+        # Remove from unrecognised list if user just supplied a value for NEEDS INPUT!
+        unrec = [u for u in unrec if str(u.get("id")) != payload.annotation_id]
+        analysis_data["unrecognised_annotations"] = unrec
+
+        # Update or insert into dimensions_json
+        found_d = next((d for d in dims if str(d.get("id")) == payload.annotation_id), None)
+        if found_d:
+            found_d["value"] = float(payload.value)
+            found_d["unit"] = payload.unit or found_d.get("unit", "mm")
+            if payload.kind:
+                found_d["kind"] = payload.kind
+            found_d["source"] = "user_defined"
+            found_d["confidence"] = 1.0
+            found_d["verified"] = True
+            if payload.raw_text:
+                found_d["raw_text"] = payload.raw_text
+        else:
+            dims.append({
+                "id": payload.annotation_id or uuid.uuid4().hex[:8],
+                "label": payload.raw_text or f"User {new_kind} ({payload.value:g})",
+                "kind": new_kind,
+                "value": float(payload.value),
+                "unit": payload.unit or "mm",
+                "raw_text": payload.raw_text or f"{payload.value:g} {payload.unit or 'mm'}",
+                "source": "user_defined",
+                "confidence": 1.0,
+                "verified": True,
+                "notes": "Entered via interactive annotation overlay.",
+            })
+
+        # Update or reassign on feature_dim_graph
+        target_fid = payload.feature_id
+        for f in feats:
+            f["associated_dimensions"] = [
+                a for a in f.get("associated_dimensions", [])
+                if not (target_fid and f["id"] != target_fid and str(a.get("dim_id")) == payload.annotation_id)
+            ]
+        target_feat = next((f for f in feats if f["id"] == target_fid), None) if target_fid else None
+        if target_feat:
+            existing_a = next((a for a in target_feat.get("associated_dimensions", []) if str(a.get("dim_id")) == payload.annotation_id), None)
+            if existing_a:
+                existing_a["value_mm"] = round(val_mm, 4)
+                existing_a["role"] = payload.kind or existing_a.get("role", "unknown")
+                existing_a["origin_status"] = "user_supplied"
+                existing_a["explicit"] = True
+                existing_a["source"] = "user_defined"
+                existing_a["confidence"] = 1.0
+            else:
+                target_feat.setdefault("associated_dimensions", []).append({
+                    "dim_id": payload.annotation_id,
+                    "role": payload.kind or "diameter",
+                    "value_mm": round(val_mm, 4),
+                    "raw_text": payload.raw_text or f"{payload.value:g} {payload.unit or 'mm'}",
+                    "source": "user_defined",
+                    "explicit": True,
+                    "origin_status": "user_supplied",
+                    "confidence": 1.0,
+                    "note": "User supplied via interactive overlay.",
+                })
+            # Directly sync matching feature params so B-Rep updates immediately
+            tp = target_feat.setdefault("params", {})
+            rk = payload.kind or ""
+            if rk in ("diameter", "inner_diameter"):
+                tp["diameter_mm"] = round(val_mm, 4)
+            elif rk in ("slot_width", "width") and target_feat["feature_type"] == "slot":
+                tp["width_mm"] = round(val_mm, 4)
+            elif rk in ("slot_length", "length") and target_feat["feature_type"] == "slot":
+                tp["length_mm"] = round(val_mm, 4)
+            elif rk in ("pocket_depth", "hole_depth", "depth"):
+                tp["depth_mm"] = round(val_mm, 4)
+        else:
+            # Update any existing feature holding this annotation_id in-place
+            for f in feats:
+                for a in f.get("associated_dimensions", []):
+                    if str(a.get("dim_id")) == payload.annotation_id:
+                        a["value_mm"] = round(val_mm, 4)
+                        if payload.kind:
+                            a["role"] = payload.kind
+                        a["origin_status"] = "user_supplied"
+                        a["explicit"] = True
+                        a["source"] = "user_defined"
+                        a["confidence"] = 1.0
+                        rk = a.get("role", "")
+                        if rk in ("diameter", "inner_diameter"):
+                            f.setdefault("params", {})["diameter_mm"] = round(val_mm, 4)
+
+    # Re-run intelligent propagation & consistency checking cleanly!
+    prop_res = propagate_dimensions_and_check_consistency(feats, rejected_feature_ids=rejected)
+    fdg["features"] = prop_res["features"]
+    analysis_data["feature_dim_graph"] = fdg
+    analysis_data["propagation_result"] = {
+        "groups": prop_res["groups"],
+        "propagated_count": prop_res["propagated_count"],
+        "conflicts": prop_res["conflicts"],
+        "missing_dimensions": prop_res["missing_dimensions"],
+        "needs_confirmation": prop_res["needs_confirmation"],
+    }
+    analysis_data["dimension_overlay"] = build_dimension_overlay_payload(
+        dims=dims,
+        fdg=fdg,
+        prop_result=prop_res,
+        unrecognised=unrec,
+        image_width_px=c.drawing_width_px,
+        image_height_px=c.drawing_height_px,
+    )
+
+    c.dimensions_json = json.dumps(dims)
+    c.analysis_json = json.dumps(analysis_data)
+
+    if params:
+        updated_params = apply_propagated_dimensions_to_spec(params, prop_res)
+        # Push undo snapshot before live CAD rebuild
+        if payload.rebuild_solid:
+            _push_undo(c, f"Annotation {payload.action}: {payload.annotation_id}", params)
+        c.parameters_json = json.dumps(updated_params)
+        db.commit()
+        if payload.rebuild_solid:
+            spec = ParametricModelSpec(**updated_params)
+            _run_reconstruct(c, spec, db)
+            return _to_detail(c)
+    else:
+        db.commit()
+
+    db.refresh(c)
     return _to_detail(c)
 
 

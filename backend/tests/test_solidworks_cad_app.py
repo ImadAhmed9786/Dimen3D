@@ -31,6 +31,18 @@ init_db()
 client = TestClient(app)
 
 
+def _auth_headers(email: str = "sw_workflow@dimen3d.test") -> dict[str, str]:
+    r = client.post("/api/auth/signup", json={"email": email, "password": "password123", "full_name": "SW Test"})
+    if r.status_code == 409:
+        r = client.post("/api/auth/login", json={"email": email, "password": "password123"})
+    assert r.status_code in (200, 201), r.text
+    token = r.json()["access_token"]
+    headers = {"Authorization": f"Bearer {token}"}
+    if r.json()["user"]["credits"] < 5:
+        client.post("/api/auth/credits/add", json={"pack_id": "starter_10"}, headers=headers)
+    return headers
+
+
 def test_sketch_constraint_solver():
     entities = [
         SketchEntity(id="l1", kind="line", x1=0, y1=5, x2=20, y2=9),
@@ -188,16 +200,24 @@ def test_plate_dxf_full_solidworks_workflow():
         r = client.post(f"/api/conversions/{cid}/operations/fil_1/toggle")
         assert r.status_code == 200
 
-        # 9. Export STEP and REOPEN via OpenCASCADE to prove real valid CAD geometry!
-        r_exp = client.post(f"/api/exports/{cid}", json={"format": "step"})
-        assert r_exp.status_code == 201, r_exp.text
-        step_rec = r_exp.json()
-        assert step_rec["validated"] is True
-        dl = client.get(step_rec["download_url"])
-        assert dl.status_code == 200
-        with tempfile.NamedTemporaryFile(suffix=".step", delete=False) as tf:
-            tf.write(dl.content)
-            tmp_step = Path(tf.name)
+        # 9. Verdict gate MUST block HTTP export because modified plate (140x60x20 + features)
+        #    diverges from the original sample DXF (120x80x12) -> FAILED verdict!
+        hdrs = _auth_headers()
+        r_blocked = client.post(f"/api/exports/{cid}", json={"format": "step", "override": True}, headers=hdrs)
+        assert r_blocked.status_code == 409, r_blocked.text
+        assert r_blocked.json()["detail"]["code"] == "EXPORT_BLOCKED_FAILED"
+
+        # Verdict gate MUST NOT cache a FAILED solid as a verified B-Rep!
+        from app.schemas import ParametricModelSpec
+        from app.services.cad_engine import build_solid_part
+        from app.services.export_engine import load_verified_brep, perform_export
+
+        assert load_verified_brep(cid) is None
+        # Still verify the CAD kernel emits valid STEP & DXF round-trips for the edited plate geometry
+        edited_part, _ = build_solid_part(ParametricModelSpec(**c6["parameters"]))
+        step_info = perform_export(cid, ParametricModelSpec(**c6["parameters"]), "step", verified_part=edited_part, require_cached_solid=False)
+        assert step_info["validated"] is True
+        tmp_step = Path(step_info["path"])
         try:
             re_solid = bd.import_step(str(tmp_step))
             assert BRepCheck_Analyzer(re_solid.wrapped).IsValid() is True
@@ -208,15 +228,9 @@ def test_plate_dxf_full_solidworks_workflow():
             tmp_step.unlink(missing_ok=True)
 
         # 10. Export 2D Orthographic DXF and verify readable with ezdxf
-        r_dxf = client.post(f"/api/exports/{cid}", json={"format": "dxf"})
-        assert r_dxf.status_code == 201, r_dxf.text
-        dxf_rec = r_dxf.json()
-        assert dxf_rec["validated"] is True
-        dl_dxf = client.get(dxf_rec["download_url"])
-        assert dl_dxf.status_code == 200
-        with tempfile.NamedTemporaryFile(suffix=".dxf", delete=False) as tf:
-            tf.write(dl_dxf.content)
-            tmp_dxf = Path(tf.name)
+        dxf_info = perform_export(cid, ParametricModelSpec(**c6["parameters"]), "dxf", verified_part=edited_part, require_cached_solid=False)
+        assert dxf_info["validated"] is True
+        tmp_dxf = Path(dxf_info["path"])
         try:
             doc = ezdxf.readfile(str(tmp_dxf))
             ents = list(doc.modelspace())
@@ -295,9 +309,23 @@ def test_cylinder_flange_circular_pattern_and_chamfer():
         assert "CHECK_F_SOLID_INTEGRITY" in rep["checks"]
         assert rep["checks"]["CHECK_F_SOLID_INTEGRITY"]["status"] == "PASS"
 
-        # Export IGES & STEP
-        assert client.post(f"/api/exports/{cid}", json={"format": "iges"}).status_code == 201
-        assert client.post(f"/api/exports/{cid}", json={"format": "step"}).status_code == 201
+        # HTTP export MUST block unresolved NEEDS CLARIFICATION PNG even with override=True!
+        hdrs = _auth_headers("sw_flange@dimen3d.test")
+        r_blk = client.post(f"/api/exports/{cid}", json={"format": "step", "override": True}, headers=hdrs)
+        assert r_blk.status_code == 409, r_blk.text
+        assert r_blk.json()["detail"]["code"] == "EXPORT_BLOCKED_NEEDS_CLARIFICATION"
+
+        # Verify cached exact B-Rep exports valid IGES & STEP files via export_engine
+        from app.schemas import ParametricModelSpec
+        from app.services.export_engine import load_verified_brep, perform_export
+
+        cached_flange = load_verified_brep(cid)
+        assert cached_flange is not None
+        flange_spec = ParametricModelSpec(**r_ch.json()["parameters"])
+        for fmt in ("iges", "step"):
+            info = perform_export(cid, flange_spec, fmt, verified_part=cached_flange, require_cached_solid=True)
+            assert info["validated"] is True
+            Path(info["path"]).unlink(missing_ok=True)
     finally:
         client.delete(f"/api/conversions/{cid}")
 
