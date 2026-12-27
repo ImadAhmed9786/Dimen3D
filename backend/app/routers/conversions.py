@@ -426,6 +426,7 @@ def _run_reconstruct(
                 "inconsistencies": mv_data.get("inconsistencies", []),
                 "drawing_ir": analysis_data.get("drawing_ir"),
                 "feature_dim_graph": analysis_data.get("feature_dim_graph"),
+                "fallback_flags": analysis_data.get("fallback_flags", []),
             },
             dimensions=dims_data,
             original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
@@ -454,6 +455,7 @@ def _run_reconstruct(
                 "inconsistencies": mv_data.get("inconsistencies", []),
                 "drawing_ir": analysis_data.get("drawing_ir"),
                 "feature_dim_graph": analysis_data.get("feature_dim_graph"),
+                "fallback_flags": analysis_data.get("fallback_flags", []),
             },
             dimensions=dims_data,
             parameters=spec.model_dump(),
@@ -560,6 +562,17 @@ def _run_ai_auto_build(c: Conversion, db: Session, max_iterations: int = 10) -> 
         front_view_bounds=front_bounds,
     )
     sp = ai_out.get("script_params") or {}
+    ai_l = float(sp.get("length") or 0.0)
+    ai_w = float(sp.get("width") or 0.0)
+    ai_h = float(sp.get("height") or 0.0)
+    if ai_l <= 0.1 or ai_w <= 0.1 or ai_h <= 0.1:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                "AI Auto-Build did not extract valid overall envelope dimensions (length, width, height > 0.1 mm). "
+                "DIMEN3D refuses to substitute default 100×60×20 mm dimensions — confirm dimensions manually."
+            ),
+        )
     base_spec = ParametricModelSpec(
         part_type="custom_script",
         part_name=ai_out["part_name"],
@@ -571,9 +584,9 @@ def _run_ai_auto_build(c: Conversion, db: Session, max_iterations: int = 10) -> 
         script_params=sp,
         units=c.units,
         projection=c.projection,
-        length=float(sp.get("length", 100.0)) if float(sp.get("length", 0)) > 0.1 else 100.0,
-        width=float(sp.get("width", 60.0)) if float(sp.get("width", 0)) > 0.1 else 60.0,
-        height=float(sp.get("height", 20.0)) if float(sp.get("height", 0)) > 0.1 else 20.0,
+        length=ai_l,
+        width=ai_w,
+        height=ai_h,
         hole_pattern_type="none",
         hole_pattern_count=0,
     )
@@ -1540,23 +1553,25 @@ def run_auto_verification(conversion_id: str, db: Session = Depends(get_db)):
 def delete_conversion(conversion_id: str, db: Session = Depends(get_db)):
     c = _get_or_404(conversion_id, db)
     # Clean up stored files safely
+    from app.services.export_engine import delete_verified_brep
+    delete_verified_brep(c.id)
     for p in (UPLOAD_DIR / c.stored_filename, PREVIEW_DIR / (c.preview_filename or "")):
         if p.is_file():
             try:
                 p.unlink()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Cleanup skipped for %s: %s", p, exc)
     for thumb in PREVIEW_DIR.glob(f"{c.id}_p*_thumb.png"):
         try:
             thumb.unlink()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Thumb cleanup skipped for %s: %s", thumb, exc)
     verif_file = PREVIEW_DIR / f"{c.id}_verification.png"
     if verif_file.is_file():
         try:
             verif_file.unlink()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Verification PNG cleanup skipped for %s: %s", verif_file, exc)
     db.delete(c)
     db.commit()
     return {"deleted": True, "id": conversion_id}

@@ -242,6 +242,15 @@ def generate_validation_report(
         accuracy_status = verif["accuracy_status"]
         verification_status = verif.get("verification_status", "PARTIALLY VERIFIED")
         feature_verification = verif.get("feature_verification")
+        failed_features = list(verif.get("failed_features") or [])
+        fallback_flags = list(analysis.get("fallback_flags") or []) + list(parameters.get("_fallback_flags") or []) + list(verif.get("fallback_flags") or [])
+        unconsumed_callouts = list(verif.get("unconsumed_callouts") or [])
+        orphan_features = list(verif.get("orphan_features") or [])
+        for md in (verif.get("missing_dimensions") or []):
+            if md not in missing_info:
+                missing_info.append(md)
+        for ff in failed_features:
+            discrepancies.append(f"FAILED_FEATURE {ff.get('id')}: {ff.get('name')} ({ff.get('error')})")
 
         # Geometric Euclidean Chamfer contour comparison per orthographic view (separate from dim checks!)
         for vname, axes in (("front", (0, 2)), ("top", (0, 1)), ("side", (1, 2))):
@@ -266,8 +275,8 @@ def generate_validation_report(
             if mm.get("message") and mm["message"] not in discrepancies:
                 discrepancies.append(mm["message"])
 
-        # Tighten status honestly when critical info is missing or geometric contour disagrees severely
-        if checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS":
+        # Tighten status honestly when critical info is missing, cuts failed, or fallback was used
+        if checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS" or failed_features:
             accuracy_status = "NEEDS_CORRECTION"
             verification_status = "FAILED"
         elif checks.get("CHECK_E_DIMENSIONS", {}).get("failed_count", 0) > 0:
@@ -276,10 +285,20 @@ def generate_validation_report(
         elif missing_info and accuracy_status != "VERIFIED":
             accuracy_status = "INSUFFICIENT_INFO"
             verification_status = "NEEDS CLARIFICATION"
+        elif fallback_flags and verification_status == "VERIFIED":
+            verification_status = "PARTIALLY VERIFIED"
 
     else:
+        failed_features = [
+            {"id": ft.get("id"), "name": ft.get("name"), "type": ft.get("type"), "error": ft.get("error")}
+            for ft in (cad_result.get("feature_tree") or [])
+            if str(ft.get("status") or "").lower() == "failed"
+        ]
+        fallback_flags = list(analysis.get("fallback_flags") or []) + list(parameters.get("_fallback_flags") or [])
+        unconsumed_callouts = []
+        orphan_features = []
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
-        verification_status = "FAILED" if not is_valid else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
+        verification_status = "FAILED" if (not is_valid or failed_features) else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
 
     # Honest confidence (never claims 100% accuracy just because solid is valid!)
     base_conf = float(analysis.get("confidence_score", 0.65))
@@ -293,6 +312,19 @@ def generate_validation_report(
         base_conf = min(base_conf, 0.72)
     if not is_valid:
         base_conf = max(0.1, base_conf - 0.4)
+
+    from app.services.drawing_ir import classify_error_taxonomy
+    drawing_ir = analysis.get("drawing_ir")
+    error_taxonomy = classify_error_taxonomy(
+        checks=checks,
+        feature_verification=feature_verification,
+        drawing_ir=drawing_ir,
+        rec_part_type=parameters.get("part_type"),
+    )
+    has_crit_tax = any(e.get("severity") == "critical" for e in error_taxonomy)
+    if has_crit_tax:
+        accuracy_status = "NEEDS_CORRECTION"
+        verification_status = "FAILED"
 
     return {
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -309,6 +341,11 @@ def generate_validation_report(
         "inconsistencies": analysis.get("inconsistencies", []),
         "assumptions": assumptions,
         "discrepancies": discrepancies,
+        "error_taxonomy": error_taxonomy,
+        "failed_features": failed_features,
+        "fallback_flags": fallback_flags,
+        "unconsumed_callouts": unconsumed_callouts,
+        "orphan_features": orphan_features,
         "dimensional_checks": comparisons,
         "feature_verification": feature_verification,
         "geometric_edge_metrics": geo_edge_metrics,
@@ -543,8 +580,8 @@ def reconstruct_and_revalidate_multiview(
 
     try:
         tmp_png.unlink(missing_ok=True)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Temp verification PNG cleanup skipped: %s", exc)
 
     assert best_bundle is not None
     return (*best_bundle, history)

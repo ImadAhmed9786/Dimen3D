@@ -56,8 +56,8 @@ def run_solid_integrity_checks(part: Any, cad_result: Dict[str, Any]) -> Dict[st
                         cyl_diameters.append(d)
             except Exception:
                 continue
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Cylinder face scan skipped: %s", exc)
 
     # Deduplicate detected cylindrical diameters (within 0.08 mm)
     unique_diams: List[float] = []
@@ -855,8 +855,8 @@ def compare_solids_ocp(ref_part: Any, rec_part: Any, sample_pts: int = 1200) -> 
             mean_dist_mm = round(float(np.mean(both)), 3)
             p95_dist_mm = round(float(np.percentile(both, 95)), 3)
             hausdorff_mm = round(float(np.max(both)), 3)
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Surface distance sampling skipped: %s", exc)
 
     # Analytic cylinder diameter comparison (deduplicated within 0.1 mm)
     def _dedup_d(cyls: List[Dict[str, Any]]) -> List[float]:
@@ -950,8 +950,71 @@ def verify_cad_against_drawing(
         fdg_check and any(m.get("severity") == "critical" for m in fdg_check.get("mismatches", []))
     )
 
+    # Issue 6: Inspect feature_tree for failed boolean cuts & fallback geometry!
+    failed_features: List[Dict[str, Any]] = []
+    fallback_flags: List[str] = []
+    for ft in (cad_result.get("feature_tree") or []):
+        st = str(ft.get("status") or "ok").lower()
+        if st == "failed":
+            failed_features.append({
+                "id": ft.get("id"),
+                "name": ft.get("name"),
+                "type": ft.get("type"),
+                "error": ft.get("error") or "boolean operation failed",
+            })
+        elif st == "fallback" or ft.get("fallback_used"):
+            fallback_flags.append(f"FALLBACK_FEATURE:{ft.get('id') or ft.get('type')}: {ft.get('note') or ft.get('name')}")
+
+    # Issue 8: Hole depth verification + unconsumed callouts + orphan features traceability!
+    unconsumed_callouts: List[Dict[str, Any]] = []
+    orphan_features: List[Dict[str, Any]] = []
+    if feature_dim_graph and feature_dim_graph.get("features"):
+        views_present = {str(v).lower() for v in (feature_dim_graph.get("views_present") or [])}
+        has_depth_view = bool(views_present & {"side", "top", "section"})
+        for feat in feature_dim_graph.get("features", []):
+            ftype = str(feat.get("feature_type") or "")
+            assoc = feat.get("associated_dimensions") or []
+            if not assoc and feat.get("explicit_or_inferred") not in ("explicit", "propagated"):
+                orphan_features.append({
+                    "id": feat.get("id"),
+                    "feature_type": ftype,
+                    "source_view": feat.get("source_view"),
+                })
+            if ftype in ("through_hole", "blind_hole", "counterbore"):
+                has_explicit_depth = any(
+                    a.get("role") in ("hole_depth", "thickness") and a.get("explicit")
+                    for a in assoc
+                ) or (feat.get("params") or {}).get("depth_mm") is not None
+                if not has_depth_view and not has_explicit_depth:
+                    msg = f"Hole '{feat.get('id')}' depth cannot be confirmed without a side/section view or explicit depth callout."
+                    if msg not in missing_list:
+                        missing_list.append(msg)
+        for ud in feature_dim_graph.get("unassigned_dimensions") or []:
+            unconsumed_callouts.append({
+                "dim_id": ud.get("dim_id"),
+                "raw_text": ud.get("raw_text"),
+                "kind": ud.get("role"),
+                "value_mm": ud.get("value_mm"),
+                "note": ud.get("note"),
+                "candidates": ud.get("candidates"),
+            })
+    else:
+        checked_raw = {str(c.get("parameter") or "") for c in dim_check.get("checks", [])}
+        for d in explicit_dims:
+            raw = str(d.get("raw_text") or d.get("label") or "")
+            if raw and not any(raw in cp for cp in checked_raw):
+                unconsumed_callouts.append({
+                    "dim_id": d.get("id"),
+                    "raw_text": raw,
+                    "kind": d.get("kind"),
+                    "value_mm": d.get("value"),
+                    "note": "No feature-level binding verified.",
+                })
+
     # Strict honest status gate: NEVER report VERIFIED just because solid is watertight!
-    if integrity["status"] != "PASS" or dim_check["failed_count"] > 0 or has_critical_mismatch:
+    if integrity["status"] != "PASS" or dim_check["failed_count"] > 0 or has_critical_mismatch or failed_features:
+        accuracy_status = "NEEDS_CORRECTION"
+    elif fallback_flags:
         accuracy_status = "NEEDS_CORRECTION"
     elif critic_verdict == "VERIFIED" and section["status"] == "PASS" and not missing_list:
         accuracy_status = "VERIFIED"
@@ -963,11 +1026,13 @@ def verify_cad_against_drawing(
     verification_status = map_verification_status(
         accuracy_status=accuracy_status,
         integrity_status=integrity["status"],
-        dim_failed=int(dim_check["failed_count"]),
+        dim_failed=int(dim_check["failed_count"]) + len(failed_features),
         dim_unverified=int(dim_check["unverified_count"]),
         missing_list=missing_list,
-        has_critical_mismatch=has_critical_mismatch,
+        has_critical_mismatch=has_critical_mismatch or bool(failed_features),
     )
+    if fallback_flags and verification_status == "VERIFIED":
+        verification_status = "PARTIALLY VERIFIED"
 
     render_verification_sheet(
         original_image_path=original_image_path,
@@ -1000,4 +1065,8 @@ def verify_cad_against_drawing(
         },
         "feature_verification": fdg_check,
         "missing_dimensions": missing_list,
+        "failed_features": failed_features,
+        "fallback_flags": fallback_flags,
+        "unconsumed_callouts": unconsumed_callouts,
+        "orphan_features": orphan_features,
     }

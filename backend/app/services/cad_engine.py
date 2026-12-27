@@ -79,8 +79,8 @@ def _as_single_solid(obj: Any) -> Any:
                 sols = list(obj.solids())
                 if len(sols) > 1:
                     return obj
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Single-solid check skipped: %s", exc)
         return obj
     if hasattr(obj, "solids"):
         sols = list(obj.solids())
@@ -172,10 +172,12 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
         max_outer_r = min(L, H) / 2.0
         feature_log.append({
             "id": "mv_base_prism",
-            "name": f"Multi-View Base Extrude ({L:.1f}×{W:.1f}×{H:.1f} mm)",
+            "name": f"Multi-View Base Extrude ({L:.1f}×{W:.1f}×{H:.1f} mm) [FALLBACK]",
             "type": "extrude",
             "parameters": {"length": L, "width": W, "height": H},
-            "status": "ok",
+            "status": "fallback",
+            "fallback_used": True,
+            "note": "No revolve segments extracted — fell back to bounding prismatic box.",
         })
 
     # Optional mounting base / feet (extrude + boolean_union fused into body with overlap)
@@ -322,14 +324,47 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
     return part
 
 
+def compute_mass_properties(volume_mm3: float) -> Dict[str, Any]:
+    """Compute exact part volume (cm³) and estimated weights (kg) for common engineering alloys."""
+    vol_cm3 = max(0.0, float(volume_mm3)) / 1000.0
+    return {
+        "volume_cm3": round(vol_cm3, 3),
+        "aluminum_6061_kg": round(vol_cm3 * 0.00270, 4),  # 2.70 g/cm³
+        "mild_steel_kg": round(vol_cm3 * 0.00785, 4),     # 7.85 g/cm³
+        "densities_g_cm3": {"aluminum_6061": 2.70, "mild_steel": 7.85},
+    }
+
+
+def _safe_pos(val: Any, fallback: float, name: str, warnings: List[str]) -> float:
+    try:
+        v = float(val)
+    except Exception:
+        warnings.append(f"Missing/invalid '{name}'; defaulted to {fallback:g} mm.")
+        return fallback
+    if not math.isfinite(v) or v <= 0.1:
+        warnings.append(f"Non-positive '{name}' ({v}); defaulted to safe {fallback:g} mm.")
+        return fallback
+    return min(v, 10000.0)
+
+
 def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any]]]:
     """Construct a genuine B-Rep solid using build123d / OpenCASCADE."""
     import build123d as bd
 
     feature_log: List[Dict[str, Any]] = []
-    L = float(spec.length)
-    W = float(spec.width)
-    H = float(spec.height)
+    clamp_warnings: List[str] = []
+    L = _safe_pos(spec.length, 100.0, "length", clamp_warnings)
+    W = _safe_pos(spec.width, 60.0, "width", clamp_warnings)
+    H = _safe_pos(spec.height, 12.0, "height", clamp_warnings)
+    if clamp_warnings:
+        feature_log.append({
+            "id": "fallback_defaults",
+            "name": "Safe Fallback Dimensions Applied",
+            "type": "warning",
+            "parameters": {"length": L, "width": W, "height": H},
+            "status": "warning",
+            "note": " ".join(clamp_warnings),
+        })
 
     if spec.part_type == "block":
         part = bd.Box(L, W, H)
@@ -906,6 +941,7 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 hole_pts.append((r_pcd * math.cos(ang), r_pcd * math.sin(ang)))
 
         cut_ok = 0
+        cut_failed: List[str] = []
         for hx, hy in hole_pts:
             cyl = bd.Cylinder(radius=hd / 2.0, height=cut_h).moved(
                 bd.Location((hx, hy, (z_min + z_max) / 2.0))
@@ -915,8 +951,18 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 cut_ok += 1
             except Exception as exc:
                 logger.warning("Pattern hole cut failed at (%s, %s): %s", hx, hy, exc)
+                cut_failed.append(f"({hx:.1f},{hy:.1f}): {exc}")
 
-        if cut_ok:
+        if cut_failed:
+            feature_log.append({
+                "id": "hole_pattern_failed",
+                "name": f"FAILED {len(cut_failed)}/{len(hole_pts)}× Ø{hd:g} mm ({spec.hole_pattern_type} pattern)",
+                "type": "pattern_hole",
+                "parameters": {"count_ok": cut_ok, "count_failed": len(cut_failed), "diameter": hd},
+                "status": "failed",
+                "error": "; ".join(cut_failed[:3]),
+            })
+        elif cut_ok:
             feature_log.append({
                 "id": "hole_pattern",
                 "name": f"{cut_ok}× Ø{hd:g} mm ({spec.hole_pattern_type} pattern)",
@@ -948,6 +994,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             })
         except Exception as exc:
             logger.warning("Explicit hole %s failed: %s", hole.id, exc)
+            feature_log.append({
+                "id": hole.id or f"hole_{idx}",
+                "name": f"FAILED {hole.label} (Ø{hd:g} mm)",
+                "type": "hole",
+                "parameters": {"x": hole.x, "y": hole.y, "diameter": hd, "depth": hole.depth},
+                "status": "failed",
+                "error": str(exc),
+            })
 
     # Apply explicit template slots
     for idx, slot in enumerate([] if spec.part_type in _SPECIALIZED else spec.slots):
@@ -971,6 +1025,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             })
         except Exception as exc:
             logger.warning("Slot cut %s failed: %s", slot.id, exc)
+            feature_log.append({
+                "id": slot.id or f"slot_{idx}",
+                "name": f"FAILED {slot.label} ({sl:g}×{sw:g} mm)",
+                "type": "slot",
+                "parameters": {"x": slot.x, "y": slot.y, "length": sl, "width": sw},
+                "status": "failed",
+                "error": str(exc),
+            })
 
     # Optional mirror
     if spec.mirror_x:
@@ -986,6 +1048,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             })
         except Exception as exc:
             logger.warning("Mirror X failed: %s", exc)
+            feature_log.append({
+                "id": "mirror_x",
+                "name": "FAILED Mirror across YZ Plane",
+                "type": "mirror",
+                "parameters": {"plane": "YZ"},
+                "status": "failed",
+                "error": str(exc),
+            })
 
     if spec.mirror_y:
         try:
@@ -1000,6 +1070,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             })
         except Exception as exc:
             logger.warning("Mirror Y failed: %s", exc)
+            feature_log.append({
+                "id": "mirror_y",
+                "name": "FAILED Mirror across XZ Plane",
+                "type": "mirror",
+                "parameters": {"plane": "XZ"},
+                "status": "failed",
+                "error": str(exc),
+            })
 
     # Apply user-created parametric SolidWorks-style feature stack (sketches, bosses, cuts, revolves, holes, fillets, patterns, transforms)
     if getattr(spec, "operations", None):
@@ -1054,8 +1132,8 @@ def tessellate_solid(shape: Any, linear_deflection: float = 0.25) -> Dict[str, A
                         ])
                 except Exception:
                     continue
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Single-solid check skipped: %s", exc)
 
     bb = shape.bounding_box()
     volume = float(getattr(shape, "volume", 0.0) or 0.0)
@@ -1077,6 +1155,7 @@ def tessellate_solid(shape: Any, linear_deflection: float = 0.25) -> Dict[str, A
             "is_valid_solid": is_valid,
             "volume_mm3": round(volume, 2),
             "surface_area_mm2": round(area, 2),
+            "mass_properties": compute_mass_properties(volume),
             "bounding_box": {
                 "min_x": round(float(bb.min.X), 3),
                 "min_y": round(float(bb.min.Y), 3),
@@ -1196,8 +1275,8 @@ def _export_orthographic_dxf(part: Any, out_path: Path) -> None:
                         max_y = max(max_y, py)
                     if len(pts) >= 2:
                         msp.add_lwpolyline(pts, dxfattribs={"layer": "VISIBLE"})
-                except Exception:
-                    pass
+                except Exception as exc:
+                    logger.debug("DXF edge projection skipped: %s", exc)
                 exp.Next()
         if min_x < 1e8:
             msp.add_text(label, dxfattribs={"layer": "LABELS", "height": max(3.5, max(sx, sy, sz) * 0.035)}).set_placement(
