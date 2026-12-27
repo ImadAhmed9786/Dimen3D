@@ -304,3 +304,21 @@ def test_rc5_quantity_prefix_binds_equal_group_and_flags_count_mismatch():
     assert fdg_bad["summary"]["explicit_associated_dim_count"] == 0
     assert fdg_bad["summary"]["unassigned_dim_count"] == 1
     assert any("mismatch" in a.lower() for a in fdg_bad["ambiguities"]), fdg_bad["ambiguities"]
+
+
+def test_rc7_pocket_depth_and_thickness_ocr_classification():
+    from app.services.ocr_engine import extract_dimensions_from_texts
+
+    dims = extract_dimensions_from_texts(
+        [
+            {"text": "POCKET DEPTH 10 mm", "confidence": 0.98},
+            {"text": "FRONT VIEW  22 mm THICKNESS", "confidence": 0.98},
+            {"text": "WALL 4 mm", "confidence": 0.98},
+        ],
+        default_unit="mm",
+        source="explicit_vector",
+    )
+    by_val = {d["value"]: d for d in dims}
+    assert by_val[10.0]["kind"] == "pocket_depth", dims
+    assert by_val[22.0]["kind"] == "thickness", dims
+    assert by_val[4.0]["kind"] == "wall_thickness", dims

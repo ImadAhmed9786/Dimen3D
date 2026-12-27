@@ -527,11 +527,15 @@ def extract_dimensions_from_texts(
                     kind, label = "length", "Length"
                 elif "wid" in ctx:
                     kind, label = "width", "Width"
+                elif "pocket" in ctx or "recess" in ctx:
+                    kind, label = "pocket_depth", "Pocket Depth"
+                elif "wall" in ctx:
+                    kind, label = "wall_thickness", "Wall Thickness"
                 elif "thk" in ctx or "thick" in ctx:
-                    kind, label = "wall_thickness", "Thickness"
+                    kind, label = "thickness", "Thickness"
                 elif "hei" in ctx:
                     kind, label = "height", "Height"
-                elif "dep" in ctx or "pocket" in ctx:
+                elif "dep" in ctx:
                     kind, label = "hole_depth", "Depth"
                 key = ("linear", kind, round(val, 3), unit)
                 if key not in seen_keys:
