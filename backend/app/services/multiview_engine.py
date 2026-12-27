@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import uuid
 from typing import Any, Dict, List, Optional
 
@@ -161,7 +162,7 @@ def analyze_multiview(
     else:
         if "length" not in dim_kinds and "diameter" not in dim_kinds:
             missing_info.append("Primary length or outer diameter not explicitly tagged.")
-        if "height" not in dim_kinds and "wall_thickness" not in dim_kinds and "hole_depth" not in dim_kinds:
+        if "height" not in dim_kinds and "thickness" not in dim_kinds and "wall_thickness" not in dim_kinds and "hole_depth" not in dim_kinds:
             missing_info.append("Part thickness / height not explicitly tagged.")
 
     # Cross-check DXF actual geometry bbox vs explicit dimensions when available
@@ -392,7 +393,7 @@ def analyze_multiview(
     )
     has_depth_ir = bool(
         ("side" in view_types or "top" in view_types or "section" in view_types)
-        or any(d.get("kind") in ("height", "wall_thickness", "hole_depth") for d in extracted_dims)
+        or any(d.get("kind") in ("height", "thickness", "wall_thickness", "hole_depth") for d in extracted_dims)
     )
     strat = decide_reconstruction_strategy(
         evidence=ev,
@@ -503,7 +504,7 @@ def _infer_parameters(
             fillets.append(v)
         elif k == "chamfer":
             chamfers.append(v)
-        elif k == "wall_thickness":
+        elif k in ("wall_thickness", "thickness"):
             thicks.append(v)
         elif k == "unknown" and d.get("unit") != "deg":
             unknowns.append(v)
@@ -557,18 +558,58 @@ def _infer_parameters(
             outer_d = round(radii[0] * 2, 2)
             inner_d = round(radii[1] * 2, 2) if len(radii) > 1 else round(outer_d * 0.4, 2)
 
-    # Hole pattern inference
+    # Hole pattern inference — respect explicit quantity prefixes (1x, 2x, 4x, etc.)!
+    # NEVER invent 4 corner holes for a "1xØ18" callout (root cause of HB_15 5-body split).
+    explicit_hole_qty: Optional[int] = None
+    for d in dims:
+        if d.get("kind") != "diameter" or float(d.get("confidence", 0.8)) < 0.45:
+            continue
+        notes_s = str(d.get("notes") or "")
+        m_cnt = re.search(r"count\s*:\s*(\d+)", notes_s, re.IGNORECASE)
+        if m_cnt:
+            explicit_hole_qty = int(m_cnt.group(1))
+            break
+        for fld in (d.get("raw_text"), d.get("label")):
+            m_q = re.search(r"\b(\d+)\s*[x×\-]\s*(?:holes?\s*)?(?:Ø|ø|∅|Φ|φ|dia\.?)\s*\d", str(fld or ""), re.IGNORECASE)
+            if m_q:
+                explicit_hole_qty = int(m_q.group(1))
+                break
+        if explicit_hole_qty is not None:
+            break
+
     hole_pattern_type = "none"
     hole_pattern_count = 0
     hole_pattern_diameter = 8.0
     if part_type == "cylinder_flange":
         hole_pattern_type = "circular"
-        hole_pattern_count = max(4, min(12, len(circles) - 1)) if len(circles) > 2 else 4
+        hole_pattern_count = explicit_hole_qty if explicit_hole_qty else (max(4, min(12, len(circles) - 1)) if len(circles) > 2 else 4)
         hole_pattern_diameter = round(min(diameters), 2) if diameters else 8.0
-    elif len(circles) >= 4 or (diameters and min(diameters) <= min(length, width) * 0.25):
+    elif explicit_hole_qty is not None and diameters:
+        hd_cand = round(min(diameters), 2)
+        if explicit_hole_qty == 1:
+            hole_pattern_type = "linear"
+            hole_pattern_count = 1
+            hole_pattern_diameter = hd_cand
+        elif explicit_hole_qty == 2:
+            hole_pattern_type = "linear"
+            hole_pattern_count = 2
+            hole_pattern_diameter = hd_cand
+        elif explicit_hole_qty == 4 and hd_cand < min(length, width) * 0.40:
+            hole_pattern_type = "corners"
+            hole_pattern_count = 4
+            hole_pattern_diameter = hd_cand
+        elif explicit_hole_qty >= 3:
+            hole_pattern_type = "linear"
+            hole_pattern_count = explicit_hole_qty
+            hole_pattern_diameter = hd_cand
+    elif len(circles) >= 4 and not diameters:
         hole_pattern_type = "corners"
         hole_pattern_count = 4
-        hole_pattern_diameter = round(min(diameters), 2) if diameters else 8.0
+        hole_pattern_diameter = 8.0
+    elif diameters and min(diameters) <= min(length, width) * 0.25:
+        hole_pattern_type = "linear"
+        hole_pattern_count = 1
+        hole_pattern_diameter = round(min(diameters), 2)
 
     # Explicit holes from vector DXF circles when few circles exist
     explicit_holes: List[Dict[str, Any]] = []

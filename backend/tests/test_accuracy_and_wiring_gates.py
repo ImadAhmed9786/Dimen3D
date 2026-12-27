@@ -371,3 +371,28 @@ def test_rc6_dedup_bare_number_vector_pdf_tokens():
     assert (70.0, "width") in vals_kinds
     assert (10.0, "thickness") in vals_kinds
     assert (45.0, "unknown") in vals_kinds
+
+
+def test_rc8_single_hole_callout_never_creates_4_corner_pattern():
+    # Exact HB_15 regression: 130x56x20 bar with '1xØ18' MUST produce 1 centered hole (1 solid body), NOT 4 corners (5 bodies)!
+    geom = {
+        "source_type": "pdf",
+        "lines": [{"x1": 0, "y1": 0, "x2": 130, "y2": 0}],
+        "circles": [], "arcs": [], "polylines": [], "rectangles": [], "polygons": [],
+        "texts": [], "view_regions": [], "detected_views_hint": [], "bbox": None, "counts": {"lines": 1},
+    }
+    dims = [
+        {"id": "d1", "label": "Length", "raw_text": "130 mm LENGTH", "kind": "length", "value": 130.0, "unit": "mm", "confidence": 0.98},
+        {"id": "d2", "label": "Width", "raw_text": "56 mm WIDTH", "kind": "width", "value": 56.0, "unit": "mm", "confidence": 0.98},
+        {"id": "d3", "label": "Thickness", "raw_text": "20 mm THICKNESS", "kind": "thickness", "value": 20.0, "unit": "mm", "confidence": 0.98},
+        {"id": "d4", "label": "1× Hole Ø18", "raw_text": "1xØ18", "kind": "diameter", "value": 18.0, "unit": "mm", "confidence": 0.98, "notes": "Count: 1"},
+    ]
+    mv = analyze_multiview(geom, dims, projection="third_angle", default_unit="mm", strict_blind=True)
+    sp = mv["suggested_parameters"]
+    assert sp["hole_pattern_type"] == "linear"
+    assert sp["hole_pattern_count"] == 1
+    assert sp["hole_pattern_diameter"] == 18.0
+    from app.schemas import ParametricModelSpec
+    from app.services.cad_engine import build_solid_part
+    part, _ = build_solid_part(ParametricModelSpec(**sp))
+    assert len(part.solids()) == 1
