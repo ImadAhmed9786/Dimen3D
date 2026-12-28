@@ -1529,6 +1529,258 @@ def _try_build_clevis(
     return spec, features_meta
 
 
+def _detect_interior_slots_from_view(
+    view: Dict[str, Any],
+    mm_per_pt: float,
+    existing_circles: List[Dict[str, float]],
+) -> List[Dict[str, float]]:
+    """Detect closed interior obround/rectangular slot loops inside a Top view (excluding known circles & outer border)."""
+    tx0, ty0, tx1, ty1 = view["bbox"]
+    segs = list(view.get("segs") or [])
+    if len(segs) < 4:
+        return []
+    # Gather strictly interior non-circle segments
+    def _near_circle(x1: float, y1: float, x2: float, y2: float) -> bool:
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        for c in existing_circles:
+            if abs(math.hypot(mx - c["cx"], my - c["cy"]) - c["radius"]) <= 0.8:
+                return True
+        return False
+
+    inner: List[Tuple[float, float, float, float]] = []
+    for x1, y1, x2, y2 in segs:
+        if _near_circle(x1, y1, x2, y2):
+            continue
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        if (mx - tx0) * mm_per_pt > 1.0 and (tx1 - mx) * mm_per_pt > 1.0 and (my - ty0) * mm_per_pt > 1.0 and (ty1 - my) * mm_per_pt > 1.0:
+            inner.append((x1, y1, x2, y2))
+    if len(inner) < 4:
+        return []
+    # Cluster strictly vertical interior wall pairs with matching Y-ranges -> obround/slot!
+    v_lines = [
+        (round((0.5 * (x1 + x2) - tx0) * mm_per_pt, 2), round((ty1 - max(y1, y2)) * mm_per_pt, 2), round((ty1 - min(y1, y2)) * mm_per_pt, 2))
+        for x1, y1, x2, y2 in inner
+        if abs(x1 - x2) < 0.25 and abs(y2 - y1) * mm_per_pt >= 4.0
+    ]
+    # Deduplicate same (x, y0, y1)
+    v_uniq: List[Tuple[float, float, float]] = []
+    for vl in v_lines:
+        if not any(abs(vl[0] - u[0]) <= 0.3 and abs(vl[1] - u[1]) <= 0.4 and abs(vl[2] - u[2]) <= 0.4 for u in v_uniq):
+            v_uniq.append(vl)
+    # Match pairs of parallel vertical walls with identical Y-spans (straight slot sides)
+    slots: List[Dict[str, float]] = []
+    used_v = set()
+    for i in range(len(v_uniq)):
+        if i in used_v:
+            continue
+        for j in range(i + 1, len(v_uniq)):
+            if j in used_v:
+                continue
+            x_a, y0_a, y1_a = v_uniq[i]
+            x_b, y0_b, y1_b = v_uniq[j]
+            span_w = abs(x_b - x_a)
+            span_l = y1_a - y0_a
+            if abs(y0_a - y0_b) <= 0.5 and abs(y1_a - y1_b) <= 0.5 and 3.0 <= span_w <= span_l * 0.95:
+                # Verify there are curved/horizontal end caps near y0_a and y1_a between x_a and x_b!
+                x_lo, x_hi = min(x_a, x_b), max(x_a, x_b)
+                has_bot = any(
+                    x_lo - 0.5 <= (0.5 * (x1 + x2) - tx0) * mm_per_pt <= x_hi + 0.5
+                    and abs((ty1 - 0.5 * (y1 + y2)) * mm_per_pt - y0_a) <= span_w * 0.65
+                    for x1, y1, x2, y2 in inner
+                    if abs(x1 - x2) > 0.25
+                )
+                has_top = any(
+                    x_lo - 0.5 <= (0.5 * (x1 + x2) - tx0) * mm_per_pt <= x_hi + 0.5
+                    and abs((ty1 - 0.5 * (y1 + y2)) * mm_per_pt - y1_a) <= span_w * 0.65
+                    for x1, y1, x2, y2 in inner
+                    if abs(x1 - x2) > 0.25
+                )
+                if has_bot and has_top:
+                    used_v.add(i)
+                    used_v.add(j)
+                    # Total obround length = span_l (straight side walls) + span_w (two semicircular caps) IF caps bulge past y0/y1!
+                    end_ys = [
+                        (ty1 - 0.5 * (y1 + y2)) * mm_per_pt
+                        for x1, y1, x2, y2 in inner
+                        if x_lo - 0.3 <= (0.5 * (x1 + x2) - tx0) * mm_per_pt <= x_hi + 0.3
+                        and (y0_a - span_w * 0.7 <= (ty1 - 0.5 * (y1 + y2)) * mm_per_pt <= y1_a + span_w * 0.7)
+                    ]
+                    tot_y0 = min(end_ys) if end_ys else y0_a
+                    tot_y1 = max(end_ys) if end_ys else y1_a
+                    slots.append({
+                        "cx_mm": round((0.5 * (x_a + x_b)) - (view["w"] * mm_per_pt * 0.5), 3),
+                        "cy_mm": round(0.5 * (tot_y0 + tot_y1) - (view["h"] * mm_per_pt * 0.5), 3),
+                        "width_mm": round(span_w, 3),
+                        "length_mm": round(max(span_l, tot_y1 - tot_y0), 3),
+                        "angle_deg": 90.0,
+                    })
+                    break
+    return slots
+
+
+def _try_build_stepped_block(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector J: 3-view stepped L-profile block with top/side thru holes and optional thru slots."""
+    front_v = views_by_type.get("front")
+    top_v = views_by_type.get("top")
+    side_v = views_by_type.get("side")
+    if not front_v or not top_v or not side_v:
+        return None
+    if list(front_v.get("circles") or []):
+        return None
+    L_mm = round(front_v["w"] * mm_per_pt, 3)
+    H_mm = round(front_v["h"] * mm_per_pt, 3)
+    W_mm = round(top_v["h"] * mm_per_pt, 3)
+    if abs(top_v["w"] * mm_per_pt - L_mm) > max(1.0, L_mm * 0.03):
+        return None
+    if abs(side_v["w"] * mm_per_pt - W_mm) > max(1.0, W_mm * 0.03):
+        return None
+    if abs(side_v["h"] * mm_per_pt - H_mm) > max(1.0, H_mm * 0.03):
+        return None
+    h_lvls, v_lvls = _view_hv_levels(front_v, mm_per_pt)
+    if len(h_lvls) != 3 or len(v_lvls) != 3:
+        return None
+    step_x = round(v_lvls[1], 3)
+    step_h = round(h_lvls[1], 3)
+    if not (3.0 <= step_x <= L_mm - 3.0 and 3.0 <= step_h <= H_mm - 3.0):
+        return None
+    # Determine whether lower step sits on LEFT (x < step_x) or RIGHT (x > step_x) via thick top edge span!
+    fx0, fy0, fx1, fy1 = front_v["bbox"]
+    top_edges_x = [
+        (0.5 * (sx1 + sx2) - fx0) * mm_per_pt
+        for sx1, sy1, sx2, sy2 in (front_v.get("segs") or [])
+        if abs(sy1 - sy2) < 0.25 and abs(sy1 - fy0) * mm_per_pt <= 0.6 and abs(sx2 - sx1) * mm_per_pt >= 3.0
+    ]
+    if not top_edges_x:
+        return None
+    high_on_right = (sum(top_edges_x) / len(top_edges_x)) > step_x
+    if high_on_right:
+        poly_xz = [
+            [-L_mm / 2.0, -H_mm / 2.0],
+            [L_mm / 2.0, -H_mm / 2.0],
+            [L_mm / 2.0, H_mm / 2.0],
+            [-L_mm / 2.0 + step_x, H_mm / 2.0],
+            [-L_mm / 2.0 + step_x, -H_mm / 2.0 + step_h],
+            [-L_mm / 2.0, -H_mm / 2.0 + step_h],
+        ]
+    else:
+        poly_xz = [
+            [-L_mm / 2.0, -H_mm / 2.0],
+            [L_mm / 2.0, -H_mm / 2.0],
+            [L_mm / 2.0, -H_mm / 2.0 + step_h],
+            [-L_mm / 2.0 + step_x, -H_mm / 2.0 + step_h],
+            [-L_mm / 2.0 + step_x, H_mm / 2.0],
+            [-L_mm / 2.0, H_mm / 2.0],
+        ]
+
+    # Snap outer dims to matching linear dims
+    ld_l = _match_linear_dim(parsed.get("linear_dims") or [], L_mm, view_type="front", axis="H", tol_mm=0.3)
+    if ld_l:
+        L_mm = round(float(ld_l["value_mm"]), 3)
+    ld_h = _match_linear_dim(parsed.get("linear_dims") or [], H_mm, view_type="front", axis="V", tol_mm=0.3)
+    if ld_h:
+        H_mm = round(float(ld_h["value_mm"]), 3)
+
+    # Note: cad_engine custom_profile uses Plane.XZ (normal = -Y), so extruded solid spans Y ∈ [-W_mm, 0]!
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
+        }
+    ]
+    top_circs = list(top_v.get("circles") or [])
+    for hi, c in enumerate(top_circs):
+        hd = round(c["diameter"] * mm_per_pt, 3)
+        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        hy = round((top_v["cy"] - c["cy"]) * mm_per_pt - W_mm / 2.0, 3)
+        ops.append({
+            "id": f"top_hole_{hi + 1}",
+            "name": f"Vertical Hole Ø{hd:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(H_mm / 2.0 + 2.0, 3), "origin": [0, 0, round(H_mm / 2.0 + 2.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": f"sth_{hi}", "kind": "circle", "cx": hx, "cy": hy, "r": round(hd / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": H_mm + 6.0, "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": f"top_hole_{hi + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [hx, hy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": hd, "depth_mm": H_mm},
+        })
+    for hi, c in enumerate(side_v.get("circles") or []):
+        hd = round(c["diameter"] * mm_per_pt, 3)
+        sy = round((c["cx"] - side_v["cx"]) * mm_per_pt - W_mm / 2.0, 3)
+        sz = round((side_v["cy"] - c["cy"]) * mm_per_pt, 3)
+        ops.append({
+            "id": f"side_hole_{hi + 1}",
+            "name": f"Horizontal Cross Hole Ø{hd:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "YZ", "offset": 0.0, "origin": [0, 0, 0], "normal": [1, 0, 0], "x_dir": [0, 1, 0]},
+            "entities": [{"id": f"ssh_{hi}", "kind": "circle", "cx": sy, "cy": sz, "r": round(hd / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": L_mm + 4.0, "direction": "+", "both": True},
+        })
+        features_meta.append({
+            "id": f"side_hole_{hi + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [0.0, sy, sz],
+            "orientation": [1.0, 0.0, 0.0],
+            "source_view": "side",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": hd, "depth_mm": L_mm},
+        })
+    # Detect closed interior through-slots in Top view
+    for si, sl in enumerate(_detect_interior_slots_from_view(top_v, mm_per_pt, top_circs)):
+        sx = sl["cx_mm"]
+        sy = round(sl["cy_mm"] - W_mm / 2.0, 3)
+        ops.append({
+            "id": f"top_slot_{si + 1}",
+            "name": f"Through Slot ({sl['width_mm']:g}×{sl['length_mm']:g} mm)",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(H_mm / 2.0 + 2.0, 3), "origin": [0, 0, round(H_mm / 2.0 + 2.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": f"sl_{si}", "kind": "slot", "cx": sx, "cy": sy, "length": sl["length_mm"], "width": sl["width_mm"], "angle_deg": sl["angle_deg"]}],
+            "constraints": [],
+            "params": {"depth": H_mm + 6.0, "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": f"top_slot_{si + 1}",
+            "feature_type": "slot",
+            "position_mm": [sx, sy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": sl["length_mm"], "width_mm": sl["width_mm"], "depth_mm": H_mm},
+        })
+
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=f"Stepped Block ({L_mm:g}×{W_mm:g}×{H_mm:g} mm)",
+        units="mm",
+        projection=projection,
+        length=L_mm,
+        width=H_mm,
+        height=W_mm,
+        profile_polygon=poly_xz,
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+        operations=ops,
+    )
+    return spec, features_meta
+
+
 def _try_build_single_view_stepped_shaft(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -1731,6 +1983,7 @@ def reconstruct_cad_vector_pdf(
             _try_build_shell_enclosure,
             _try_build_pillow_block,
             _try_build_clevis,
+            _try_build_stepped_block,
             _try_build_l_or_u_bracket,
             _try_build_base_with_cyl_boss,
             _try_build_single_view_stepped_shaft,
