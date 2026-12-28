@@ -1,7 +1,7 @@
 # DIMEN3D Real-Drawing Benchmark Report
 
 - **Drawings evaluated (via HTTP upload API)**: `23`
-- **Elapsed**: `152.6 s`
+- **Elapsed**: `209.0 s`
 
 ## Summary by Format
 

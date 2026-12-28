@@ -282,7 +282,8 @@ def _get_gemini_key(db: Session) -> Optional[str]:
     return (key_row.value.strip() if key_row and key_row.value else None) or os.environ.get("GEMINI_API_KEY")
 
 
-def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: bool = False) -> None:
+def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: bool = False,
+                  symbol_values: Optional[dict] = None, selected_variant: Optional[str] = None) -> None:
     """Single canonical analysis pipeline — delegates directly to blind_reconstructor.analyze_drawing_blind()."""
     from app.services.blind_reconstructor import analyze_drawing_blind
 
@@ -303,6 +304,8 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         page_index=page_index,
         rotate_deg=rotate_deg,
         fast_ocr=fast_ocr,
+        symbol_values=symbol_values,
+        selected_variant=selected_variant,
     )
     prep = ana["prep"]
     source_type = ana["source_type"]
@@ -360,6 +363,8 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         "resolution": missing_report["resolution"],
     }
 
+    if existing_analysis.get("engineer_confirmed"):
+        analysis_payload["engineer_confirmed"] = existing_analysis["engineer_confirmed"]
     c.preview_filename = prep.get("preview_filename")
     c.drawing_width_px = prep.get("preview_width_px")
     c.drawing_height_px = prep.get("preview_height_px")
@@ -440,6 +445,11 @@ def _run_reconstruct(
                 "unclassified_callouts": analysis_data.get("unclassified_callouts", []),
                 "units_converted_from": analysis_data.get("units_converted_from"),
                 "is_assembly": analysis_data.get("is_assembly", False),
+                "suspect_dimensions": analysis_data.get("suspect_dimensions", []),
+                "parametric": analysis_data.get("parametric"),
+                "multipart": analysis_data.get("multipart"),
+                "selected_variant": analysis_data.get("selected_variant"),
+                "selected_part": analysis_data.get("selected_part"),
             },
             dimensions=dims_data,
             original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
@@ -473,6 +483,11 @@ def _run_reconstruct(
                 "unclassified_callouts": analysis_data.get("unclassified_callouts", []),
                 "units_converted_from": analysis_data.get("units_converted_from"),
                 "is_assembly": analysis_data.get("is_assembly", False),
+                "suspect_dimensions": analysis_data.get("suspect_dimensions", []),
+                "parametric": analysis_data.get("parametric"),
+                "multipart": analysis_data.get("multipart"),
+                "selected_variant": analysis_data.get("selected_variant"),
+                "selected_part": analysis_data.get("selected_part"),
             },
             dimensions=dims_data,
             parameters=spec.model_dump(),
@@ -1206,7 +1221,7 @@ def estimate_missing_dimensions(
 @router.post("/{conversion_id}/reconstruct", response_model=ConversionDetail)
 def reconstruct_3d_model(
     conversion_id: str,
-    payload: ReconstructRequest,
+    payload: dict,
     db: Session = Depends(get_db),
 ):
     """Build genuine OpenCASCADE B-Rep solid, validate geometry, tessellate for 3D viewer, generate report."""
@@ -1216,11 +1231,30 @@ def reconstruct_3d_model(
     db.commit()
 
     try:
-        spec: ParametricModelSpec = payload.parameters
+        # Phase 9 Step 1: implausible extracted dims -> NEEDS CLARIFICATION
+        # naming the suspect, never HTTP 422 schema rejection.
+        from app.services.dimension_sanity import sanitize_dims, sanitize_suggested_params
+        raw_params = payload.get("parameters") or {}
+        clean_params, suspects, suspect_msgs = sanitize_suggested_params(raw_params)
+        spec = ParametricModelSpec(**clean_params)
+        if suspects:
+            analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+            analysis_data["suspect_dimensions"] = suspects
+            mi = list(analysis_data.get("missing_info") or [])
+            for m in suspect_msgs:
+                if m not in mi:
+                    mi.append(m)
+            analysis_data["missing_info"] = mi
+            mv = analysis_data.get("multiview") or {}
+            mv["missing_info"] = mi
+            analysis_data["multiview"] = mv
+            c.analysis_json = json.dumps(analysis_data)
+            db.commit()
         if c.parameters_json and json.loads(c.parameters_json) != spec.model_dump():
             _push_undo(c, "Parameter Edit")
-        if payload.dimensions is not None:
-            c.dimensions_json = json.dumps([d.model_dump() for d in payload.dimensions])
+        if payload.get("dimensions") is not None:
+            clean_dims, _sus = sanitize_dims(payload["dimensions"])
+            c.dimensions_json = json.dumps(clean_dims)
 
         _run_reconstruct(c, spec, db)
         return _to_detail(c)
@@ -1236,7 +1270,9 @@ def reconstruct_3d_model(
 def _load_spec_or_400(c: Conversion) -> ParametricModelSpec:
     if not c.parameters_json:
         raise HTTPException(status_code=400, detail="No base parametric CAD model exists yet. Generate the 3D model first.")
-    return ParametricModelSpec(**json.loads(c.parameters_json))
+    from app.services.dimension_sanity import sanitize_suggested_params
+    clean, _sus, _msgs = sanitize_suggested_params(json.loads(c.parameters_json))
+    return ParametricModelSpec(**clean)
 
 
 @router.post("/{conversion_id}/operations", response_model=ConversionDetail)
@@ -1573,6 +1609,9 @@ def confirm_clarifications(
     """
     c = _get_or_404(conversion_id, db)
     items = payload.get("confirmations") or []
+    # Variant/part re-analysis first, then unit confirmation applies on top.
+    if isinstance(items, list):
+        items = sorted(items, key=lambda it: 0 if str(it.get("key")) in ("variant", "part") else 1)
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="Provide at least one confirmation item.")
 
@@ -1622,6 +1661,65 @@ def confirm_clarifications(
                 "value": unit_val,
                 "source": "engineer_confirmed",
                 "evidence": evidence,
+            })
+            continue
+
+        # Phase 9 Step 3: parametric variant selection -> bind symbols,
+        # re-run analysis with bound values so scale calibration + builders
+        # see concrete dimensions. Never auto-picked; engineer chose row.
+        if key == "variant":
+            from app.services.parametric_table import bind_variant
+            variant_id = str(it.get("value") or "").strip()
+            parametric = analysis_data.get("parametric")
+            if not parametric:
+                raise HTTPException(status_code=400, detail="No parametric size table detected on this drawing.")
+            try:
+                bound = bind_variant(parametric, variant_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            confirmed_log.append({
+                "key": "variant", "role": "variant", "feature_id": None,
+                "value": variant_id, "values": bound["values"],
+                "source": "engineer_confirmed", "evidence": evidence,
+            })
+            analysis_data["engineer_confirmed"] = confirmed_log
+            c.analysis_json = json.dumps(analysis_data)
+            db.commit()
+            _run_analysis(c, db, symbol_values=bound["values"], selected_variant=variant_id)
+            # refresh locals from re-analysis
+            dims = json.loads(c.dimensions_json) if c.dimensions_json else []
+            analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+            params = json.loads(c.parameters_json) if c.parameters_json else {}
+            fdg = analysis_data.get("feature_dim_graph") or fdg
+            mv = analysis_data.get("multiview") or {}
+            dims.extend(bound["dimensions"])
+            continue
+
+        # Phase 9 Step 4: multi-part selection (region recorded; pipeline
+        # proceeds on selected part, low isolation confidence stays visible).
+        if key == "part":
+            from app.services.multipart_sheet import select_part
+            part_id = it.get("value")
+            multipart = analysis_data.get("multipart")
+            if not multipart:
+                raise HTTPException(status_code=400, detail="No multi-part sheet detected on this drawing.")
+            try:
+                part = select_part(multipart, part_id)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            analysis_data["selected_part"] = part
+            mv["missing_info"] = [
+                m for m in (mv.get("missing_info") or [])
+                if "multi-part detail sheet" not in m.lower()
+            ]
+            analysis_data["missing_info"] = [
+                m for m in (analysis_data.get("missing_info") or [])
+                if "multi-part detail sheet" not in m.lower()
+            ]
+            confirmed_log.append({
+                "key": "part", "role": "part", "feature_id": None,
+                "value": part.get("id"), "label": part.get("label"),
+                "source": "engineer_confirmed", "evidence": evidence,
             })
             continue
 

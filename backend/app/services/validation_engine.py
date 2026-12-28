@@ -302,6 +302,18 @@ def generate_validation_report(
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
         verification_status = "FAILED" if (not is_valid or failed_features) else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
 
+    # Phase 9: suspect dims / unselected variant / unselected part mean
+    # information is missing, not that geometry is proven wrong:
+    # FAILED -> NEEDS CLARIFICATION (export still blocked).
+    _needs_info = bool(
+        analysis.get("suspect_dimensions")
+        or (analysis.get("parametric") and not analysis.get("selected_variant"))
+        or (analysis.get("multipart") and not analysis.get("selected_part"))
+    )
+    if _needs_info and verification_status == "FAILED":
+        verification_status = "NEEDS CLARIFICATION"
+        accuracy_status = "INSUFFICIENT_INFO"
+
     # Phase 4 Step 3: Non-empty unclassified callouts strictly block VERIFIED (never silently drop!)
     non_geo_callouts = list(analysis.get("non_geometric_callouts") or [])
     unclassified_callouts = list(analysis.get("unclassified_callouts") or [])
@@ -330,7 +342,7 @@ def generate_validation_report(
         rec_part_type=parameters.get("part_type"),
     )
     has_crit_tax = any(e.get("severity") == "critical" for e in error_taxonomy)
-    if has_crit_tax:
+    if has_crit_tax and not _needs_info:
         accuracy_status = "NEEDS_CORRECTION"
         verification_status = "FAILED"
 

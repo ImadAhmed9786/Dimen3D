@@ -858,6 +858,8 @@ def analyze_drawing_blind(
     page_index: int = 0,
     rotate_deg: int = 0,
     fast_ocr: bool = False,
+    symbol_values: Optional[Dict[str, float]] = None,
+    selected_variant: Optional[str] = None,
 ) -> Dict[str, Any]:
     """CANONICAL SINGLE ANALYSIS PIPELINE shared byte-for-byte by production & benchmarks.
 
@@ -992,6 +994,8 @@ def analyze_drawing_blind(
                     prep=prep,
                     page_index=page_index,
                     projection=projection,
+                    symbol_values=symbol_values,
+                    selected_variant=selected_variant,
                 )
             except Exception as exc:
                 logger.warning("CAD vector PDF path fallback on %s: %s", conversion_id, exc)
@@ -1046,9 +1050,41 @@ def analyze_drawing_blind(
                 "sheet_summary": cad_pdf_res["sheet_summary"],
                 "scale_calibrated": cad_pdf_res["scale_calibrated"],
                 "scale_residual_rel": cad_pdf_res["scale_residual_rel"],
+                "parametric": cad_pdf_res.get("parametric"),
+                "multipart": cad_pdf_res.get("multipart"),
+                "selected_variant": selected_variant,
             }
         else:
             extra_pdf_meta = None
+            if source_type == "pdf":
+                try:
+                    from app.services.multipart_sheet import detect_multipart_sheet as _dmp
+                    from app.services.parametric_table import (
+                        detect_parametric_sheet as _dps,
+                        extract_text_elements as _ete,
+                    )
+                    _els = _ete(str(drawing_path), page_index=page_index)
+                    _param = _dps(_els)
+                    _mp2 = _dmp(_els)
+                    extra_pdf_meta = {}
+                    if _param:
+                        extra_pdf_meta["parametric"] = _param
+                        if not selected_variant:
+                            missing_info.append(
+                                "Parametric drawing: dimensions are symbols "
+                                f"({', '.join(_param.get('symbols', []))}) keyed to a size table. "
+                                "Select a variant row to bind dimensions: "
+                                + ", ".join(v["id"] for v in _param.get("variants", [])[:12]) + "."
+                            )
+                    if _mp2 and (_mp2.get("confidence", 0) >= 0.8 or any(
+                        pt.get("source") in ("numbered_label", "parts_list")
+                        for pt in _mp2.get("parts", [])
+                    )):
+                        extra_pdf_meta["multipart"] = _mp2
+                    if not extra_pdf_meta:
+                        extra_pdf_meta = None
+                except Exception as exc:
+                    logger.warning("Fallback sheet-type detection failed: %s", exc)
             try:
                 geometry = analyze_raster_drawing(preview_path)
                 warnings_out.extend(geometry.get("parser_warnings", []))
@@ -1094,6 +1130,53 @@ def analyze_drawing_blind(
             drawing_ir = mv.get("drawing_ir")
             conf_score = float(mv["confidence_score"])
             projection_label = mv["projection_label"]
+
+            # Phase 9 Steps 4-5: multi-part detection + raster dimension lines.
+            try:
+                from app.services.multipart_sheet import detect_multipart_sheet
+                _mp = detect_multipart_sheet(all_texts)
+                if _mp and (_mp.get("confidence", 0) >= 0.8 or any(
+                    pt.get("source") in ("numbered_label", "parts_list") for pt in _mp.get("parts", [])
+                )):
+                    extra_pdf_meta = {"multipart": _mp}
+                    _labels = [pt["label"] for pt in _mp.get("parts", [])][:12]
+                    missing_info.append(
+                        "Multi-part detail sheet detected"
+                        + (" (part isolation confidence low)" if _mp.get("low_confidence") else "")
+                        + f". Select which part to reconstruct: {', '.join(_labels)}."
+                    )
+            except Exception as exc:
+                logger.warning("Multipart detection failed: %s", exc)
+            try:
+                from app.services.raster_dim_parser import calibrate_scale, parse_raster_dimensions
+                _rd = parse_raster_dimensions(str(preview_path), all_texts)
+                _cal = calibrate_scale(_rd.get("dimensions") or [])
+                if extra_pdf_meta is None:
+                    extra_pdf_meta = {}
+                extra_pdf_meta["raster_dimensions"] = {
+                    "dimensions": _rd.get("dimensions") or [],
+                    "lines_detected": _rd.get("lines_detected"),
+                    "arrowheads_detected": _rd.get("arrowheads_detected"),
+                    "unbound_tokens": _rd.get("unbound_tokens") or [],
+                    "scale_calibration": _cal,
+                    "evidence": _rd.get("evidence"),
+                }
+                for _d in _rd.get("dimensions") or []:
+                    if not _d.get("low_confidence") and _d.get("confidence", 0) >= 0.6:
+                        dims.append({
+                            "id": f"raster_dim_{len(dims) + 1}",
+                            "label": _d.get("text") or "raster dimension",
+                            "kind": _d.get("kind") or "linear",
+                            "value": float(_d["value_mm_or_raw"]),
+                            "unit": "mm",
+                            "raw_text": _d.get("text") or "",
+                            "source": "raster_dim_line",
+                            "confidence": float(_d.get("confidence") or 0.6),
+                            "verified": False,
+                            "notes": "Bound to detected raster dimension line/arrowheads.",
+                        })
+            except Exception as exc:
+                logger.warning("Raster dimension parsing failed: %s", exc)
 
             # Phase 3: Measure exact hole center coordinates & tight Top/Front view bounds from vector PDF
             # or sub-pixel raster contour calibration (ZERO `hole_margin` proportion placement!).
@@ -1167,6 +1250,27 @@ def analyze_drawing_blind(
                         missing_info.append(
                             f"Could not measure {exp_hc}× hole center positions from the drawing — confirm positions manually."
                         )
+
+    # Phase 9 Step 1: sanity-bound every extracted dimension/param.
+    # Implausible values -> NEEDS CLARIFICATION naming the suspect, never
+    # HTTP 422 / exception / silent clamp.
+    suspect_dimensions: List[Dict[str, Any]] = []
+    try:
+        from app.services.dimension_sanity import sanitize_dims, sanitize_suggested_params
+        suggested_params, _sus_p, _sus_msgs = sanitize_suggested_params(suggested_params)
+        dims, _sus_d = sanitize_dims(dims)
+        suspect_dimensions = list(_sus_p) + list(_sus_d)
+        for _m in _sus_msgs:
+            if _m not in missing_info:
+                missing_info.append(_m)
+        for _sd in _sus_d:
+            _m = (f"Suspect dimension value {_sd.get('value')} ({_sd.get('reason')}) "
+                  "requires engineer confirmation — not used.")
+            if _m not in missing_info:
+                missing_info.append(_m)
+    except Exception as exc:
+        logger.warning("Dimension sanity failed: %s", exc)
+        fallback_flags.append(f"SANITY_CHECK_FAILED: {exc}")
 
     if fdg is None:
         seed_feats: List[Dict[str, Any]] = [{
@@ -1254,6 +1358,7 @@ def analyze_drawing_blind(
         "inconsistencies": inconsistencies_out,
         "confidence_score": conf_score,
         "fallback_flags": fallback_flags,
+        "suspect_dimensions": suspect_dimensions,
         "multiview": {
             "projection": projection,
             "projection_label": projection_label,

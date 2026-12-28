@@ -115,7 +115,10 @@ def _merge_nearby_callout_lines(
     return lines
 
 
-def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
+def parse_vector_pdf_dimensions(
+    sheet: Dict[str, Any],
+    symbol_values: Optional[Dict[str, float]] = None,
+) -> Dict[str, Any]:
     """Parse linear dimensions, leader hole/radius/chamfer callouts, and calibrate `mm_per_pt` from geometry.
 
     Returns:
@@ -181,7 +184,18 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
             mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
             for ci, c in enumerate(callouts):
                 s_clean = c["text"].strip()
-                if not _NUM_RE.match(s_clean):
+                # Phase 9: engineer-selected parametric variant binds symbol
+                # labels (D, L, dH7, ØD) to concrete mm values.
+                sym = None
+                if symbol_values:
+                    cand = s_clean.lstrip("Øø∅Φφ⌀").strip()
+                    if cand in symbol_values:
+                        sym = cand
+                    else:
+                        m_fit = re.match(r"^([A-Za-z][A-Za-z0-9]?)[A-Za-z]\d{1,2}$", cand)
+                        if m_fit and m_fit.group(1) in symbol_values:
+                            sym = m_fit.group(1)
+                if not _NUM_RE.match(s_clean) and sym is None:
                     continue
                 perp = abs(c["cy"] - my) if axis == "H" else abs(c["cx"] - mx)
                 if perp > 16.0:
@@ -190,17 +204,17 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
                 if along_off <= max(16.0, span * 0.25):
                     # Text centered on this dimension line — strongly prefer tight perpendicular alignment!
                     score = perp * 1.4 + along_off * 0.25 + (0.0 if is_outward else 3.0)
-                    matched_triples.append((score, span, i, j, axis, ci, span))
+                    matched_triples.append((score, span, i, j, axis, ci, span, sym))
                 elif span <= 50.0:
                     # Narrow/short feature: allow text just outside one extension line
                     d_tip = min(math.hypot(c["cx"] - ti[0], c["cy"] - ti[1]), math.hypot(c["cx"] - tj[0], c["cy"] - tj[1]))
                     if d_tip <= 36.0:
                         score = perp * 1.5 + d_tip * 0.6 + (4.0 if is_outward else 2.0)
-                        matched_triples.append((score, span, i, j, axis, ci, span))
+                        matched_triples.append((score, span, i, j, axis, ci, span, sym))
 
     # Global best-first assignment (never let a nearby inner span steal an outer line's centered label!)
     matched_triples.sort(key=lambda t: (t[0], t[1]))
-    for _, _, i, j, axis, ci, span_pt in matched_triples:
+    for _, _, i, j, axis, ci, span_pt, sym in matched_triples:
         if i in used_arrows or j in used_arrows or ci in consumed_idxs:
             continue
         used_arrows.add(i)
@@ -209,11 +223,17 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
         ti, tj = arrows[i]["tip"], arrows[j]["tip"]
         mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
         c = callouts[ci]
-        val_raw = _to_float(c["text"].strip())
+        if sym is not None and symbol_values and sym in symbol_values:
+            val_raw = float(symbol_values[sym])
+            val_mm = round(val_raw, 4)  # already mm (variant binding converted)
+        else:
+            val_raw = _to_float(c["text"].strip())
+            val_mm = round(val_raw * unit_factor, 4)
         if val_raw > 0.0:
             linear_dims.append({
                 "value_raw": val_raw,
-                "value_mm": round(val_raw * unit_factor, 4),
+                "value_mm": val_mm,
+                "symbol": sym,
                 "unit": unit_used,
                 "axis": axis,
                 "tip1": ti,
@@ -230,6 +250,29 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
         if ci in consumed_idxs:
             continue
         txt = c["text"].strip()
+        # Phase 9: symbol diameter leader (Ød, dH7) bound by variant selection.
+        if symbol_values:
+            cand = txt.lstrip("Øø∅Φφ⌀").strip()
+            sym = cand if cand in symbol_values else None
+            if sym is None:
+                m_fit = re.match(r"^([A-Za-z][A-Za-z0-9]?)[A-Za-z]\d{1,2}$", cand)
+                if m_fit and m_fit.group(1) in symbol_values:
+                    sym = m_fit.group(1)
+            if sym is not None and ("Ø" in txt or "ø" in txt or "⌀" in txt or re.search(r"[A-Za-z]\d{1,2}$", cand)):
+                leader_callouts.append({
+                    "kind": "diameter",
+                    "quantity": 1,
+                    "value_raw": float(symbol_values[sym]),
+                    "value_mm": round(float(symbol_values[sym]), 4),
+                    "symbol": sym,
+                    "thru": True,
+                    "depth_mm": None,
+                    "raw_text": txt,
+                    "view_type": _nearest_view_type(c["cx"], c["cy"], views),
+                    "bbox": c["bbox"],
+                })
+                consumed_idxs.add(ci)
+                continue
         m_ch = _CHAMFER_RE.search(txt)
         if m_ch and ("°" in txt or "CHAM" in txt.upper()):
             qty = int(m_ch.group(1)) if m_ch.group(1) else 1

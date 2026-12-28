@@ -1928,6 +1928,8 @@ def reconstruct_cad_vector_pdf(
     prep: Dict[str, Any],
     page_index: int = 0,
     projection: str = "third_angle",
+    symbol_values: Optional[Dict[str, float]] = None,
+    selected_variant: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """Run Steps 1–4 on a CAD-exported vector PDF with arrowheads/title-block/assembly markers.
 
@@ -1938,10 +1940,71 @@ def reconstruct_cad_vector_pdf(
     if not sheet.get("is_assembly") and len(sheet.get("arrowheads") or []) < 2:
         return None
 
-    parsed = parse_vector_pdf_dimensions(sheet)
+    parsed = parse_vector_pdf_dimensions(sheet, symbol_values=symbol_values)
     classified = classify_remaining_callouts(parsed.get("remaining_callouts") or [], sheet.get("excluded_boxes") or [])
     non_geo = classified["non_geometric_callouts"]
     unclass = classified["unclassified_callouts"]
+
+    # Phase 9 Steps 3-4: parametric size-table + multi-part sheet detection.
+    parametric = None
+    multipart = None
+    try:
+        from app.services.parametric_table import detect_parametric_sheet, extract_text_elements
+        from app.services.multipart_sheet import detect_multipart_sheet
+        _els = extract_text_elements(str(pdf_path), page_index=page_index)
+        parametric = detect_parametric_sheet(_els)
+        _mp = detect_multipart_sheet(_els)
+        # Only strong multi-part evidence becomes a clarification question;
+        # title-only heuristics on catalog sheets are false positives.
+        if _mp and (_mp.get("confidence", 0) >= 0.8 or any(
+            pt.get("source") in ("numbered_label", "parts_list") for pt in _mp.get("parts", [])
+        )):
+            multipart = _mp
+    except Exception as exc:
+        logger.warning("Phase 9 sheet-type detection failed: %s", exc)
+
+    if parametric:
+        # Table cells are dimensional but handled by variant selection
+        # (Step 3): reclassify unclassified text inside a detected table
+        # region as variant_table_cell (recorded, non-blocking). The
+        # variant question below remains blocking until engineer selects.
+        _boxes = [t.get("bbox") for t in parametric.get("tables", []) if t.get("bbox")]
+        if parametric.get("bbox"):
+            _boxes.append(parametric["bbox"])
+        _kept = []
+        for u in unclass:
+            bb = u.get("bbox")
+            inside = False
+            if bb and _boxes:
+                cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+                inside = any(b[0] - 4 <= cx <= b[2] + 4 and b[1] - 4 <= cy <= b[3] + 4 for b in _boxes)
+            if inside:
+                non_geo.append({"text": u["text"], "category": "variant_table_cell",
+                                "reason": "Parametric size-table cell; bound via engineer variant selection.",
+                                "bbox": bb})
+            else:
+                _kept.append(u)
+        unclass = _kept
+        # Dense aligned rows of short/numeric cells on a parametric catalog
+        # sheet are size/spec table cells (handled by variant selection),
+        # not drawing dimensions. Drawing dimension labels are isolated.
+        _rows: Dict[int, list] = {}
+        for u in unclass:
+            bb = u.get("bbox")
+            if bb:
+                _rows.setdefault(round(0.5 * (bb[1] + bb[3]) / 7.0), []).append(u)
+        _kept2 = []
+        for u in unclass:
+            bb = u.get("bbox")
+            row = _rows.get(round(0.5 * (bb[1] + bb[3]) / 7.0), []) if bb else []
+            txt = str(u.get("text") or "")
+            if len(row) >= 4 and len(txt) <= 24:
+                non_geo.append({"text": txt, "category": "spec_table_cell",
+                                "reason": "Dense catalog/spec table row on parametric sheet; bound via variant selection.",
+                                "bbox": bb})
+            else:
+                _kept2.append(u)
+        unclass = _kept2
     unit_used = str(parsed.get("unit_used") or "mm")
     units_converted_from = "in" if unit_used == "in" else None
     views = sheet.get("views") or []
@@ -1952,6 +2015,20 @@ def reconstruct_cad_vector_pdf(
     if unclass:
         sample = ", ".join(f"'{u['text']}'" for u in unclass[:5])
         missing_info.append(f"{len(unclass)} unclassified annotation(s) require engineer review: {sample}.")
+    if parametric and not selected_variant:
+        _vids = [v["id"] for v in parametric.get("variants", [])][:12]
+        missing_info.append(
+            "Parametric drawing: dimensions are symbols "
+            f"({', '.join(parametric.get('symbols', []))}) keyed to a size table. "
+            f"Select a variant row to bind dimensions: {', '.join(_vids)}."
+        )
+    if multipart:
+        _labels = [pt["label"] for pt in multipart.get("parts", [])][:12]
+        missing_info.append(
+            "Multi-part detail sheet detected"
+            + (" (part isolation confidence low)" if multipart.get("low_confidence") else "")
+            + f". Select which part to reconstruct: {', '.join(_labels)}."
+        )
 
     # Multi-part assembly detection — honest stop, never fabricate a single solid!
     if sheet.get("is_assembly"):
@@ -1970,6 +2047,9 @@ def reconstruct_cad_vector_pdf(
             "units_converted_from": units_converted_from,
             "scale_calibrated": False,
             "scale_residual_rel": parsed.get("scale_residual_rel"),
+            "parametric": parametric,
+            "multipart": multipart,
+            "selected_variant": selected_variant,
             "sheet_summary": {
                 "excluded_kinds": sorted({e["kind"] for e in (sheet.get("excluded_boxes") or [])}),
                 "arrowheads": len(sheet.get("arrowheads") or []),
@@ -2033,6 +2113,9 @@ def reconstruct_cad_vector_pdf(
             "units_converted_from": units_converted_from,
             "scale_calibrated": scale_ok,
             "scale_residual_rel": parsed.get("scale_residual_rel"),
+            "parametric": parametric,
+            "multipart": multipart,
+            "selected_variant": selected_variant,
             "sheet_summary": {
                 "excluded_kinds": sorted({e["kind"] for e in (sheet.get("excluded_boxes") or [])}),
                 "arrowheads": len(sheet.get("arrowheads") or []),
@@ -2057,7 +2140,10 @@ def reconstruct_cad_vector_pdf(
         "units_converted_from": units_converted_from,
         "scale_calibrated": scale_ok,
         "scale_residual_rel": parsed.get("scale_residual_rel"),
-        "sheet_summary": {
+        "parametric": parametric,
+            "multipart": multipart,
+            "selected_variant": selected_variant,
+            "sheet_summary": {
             "excluded_kinds": sorted({e["kind"] for e in (sheet.get("excluded_boxes") or [])}),
             "arrowheads": len(sheet.get("arrowheads") or []),
             "unit_explicit": bool(parsed.get("unit_explicit")),
