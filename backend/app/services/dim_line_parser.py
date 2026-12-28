@@ -271,6 +271,8 @@ def _merge_nearby_callout_lines(
 def parse_vector_pdf_dimensions(
     sheet: Dict[str, Any],
     symbol_values: Optional[Dict[str, float]] = None,
+    pdf_path: Optional[Any] = None,
+    page_index: int = 0,
 ) -> Dict[str, Any]:
     """Parse linear dimensions, leader hole/radius/chamfer callouts, and calibrate `mm_per_pt` from geometry.
 
@@ -491,6 +493,22 @@ def parse_vector_pdf_dimensions(
                 })
                 consumed_idxs.add(ci)
                 continue
+        # Phase 11: bare angle callout (bevel/taper angle, e.g. "37.5°").
+        m_ang = re.match(r"^\s*(\d+(?:[.,]\d+)?)\s*(?:°|deg(?:rees?)?\.?)\s*$", txt, re.IGNORECASE)
+        if m_ang:
+            leader_callouts.append({
+                "kind": "angle",
+                "quantity": 1,
+                "value_raw": _to_float(m_ang.group(1)),
+                "value_mm": _to_float(m_ang.group(1)),
+                "angle_deg": _to_float(m_ang.group(1)),
+                "unit": "deg",
+                "raw_text": txt,
+                "view_type": _nearest_view_type(c["cx"], c["cy"], views),
+                "bbox": c["bbox"],
+            })
+            consumed_idxs.add(ci)
+            continue
         m_ch = _CHAMFER_RE.search(txt)
         if m_ch and ("°" in txt or "CHAM" in txt.upper()):
             qty = int(m_ch.group(1)) if m_ch.group(1) else 1
@@ -594,6 +612,73 @@ def parse_vector_pdf_dimensions(
                 })
                 consumed_idxs.add(ci)
                 continue
+
+    # 2b. Phase 11 glyph-label OCR: catalog sheets whose dimension labels
+    # are glyphs/images (no extractable text) leave arrowhead spans
+    # unmatched. OCR label regions bound to those spans, confidence-gated;
+    # bound numeric/symbol labels become linear dims, unbound spans become
+    # blocking clarifications. Gated to sheets with few text dims (or a
+    # bound variant) so normal sheets never pay OCR cost or risk.
+    glyph_labels: List[Dict[str, Any]] = []
+    if pdf_path is not None and arrows and (len(linear_dims) <= 2 or symbol_values):
+        try:
+            from app.services.glyph_label_ocr import ocr_glyph_labels, pair_arrowhead_spans
+            _spans = pair_arrowhead_spans(arrows)
+            _matched_tips = []
+            for _ld in linear_dims:
+                _matched_tips.extend([_ld.get("tip1"), _ld.get("tip2")])
+            def _span_unmatched(sp: Dict[str, Any]) -> bool:
+                for _k in ("tip1", "tip2", "p1", "p2"):
+                    _p = sp.get(_k)
+                    if _p and any(_t and abs(_p[0] - _t[0]) < 2.0 and abs(_p[1] - _t[1]) < 2.0
+                                  for _t in _matched_tips):
+                        return False
+                return True
+            _unmatched = [sp for sp in _spans if _span_unmatched(sp)][:24]
+            if len(_unmatched) >= 2:
+                import fitz as _fitz
+                _doc = _fitz.open(str(pdf_path))
+                _page = _doc[max(0, min(int(page_index), len(_doc) - 1))]
+                _res = ocr_glyph_labels(_page, _unmatched)
+                _doc.close()
+                glyph_labels = _res.get("labels") or []
+                for _lab in glyph_labels:
+                    if _lab.get("status") != "bound":
+                        continue
+                    _sym = _lab.get("symbol")
+                    _val = _lab.get("value")
+                    if _val is not None and float(_val) > 0:
+                        _val_raw, _val_mm = float(_val), round(float(_val) * unit_factor, 4)
+                    elif _sym and symbol_values and _sym in symbol_values:
+                        _val_raw = float(symbol_values[_sym])
+                        _val_mm = round(_val_raw, 4)  # variant values already mm
+                    else:
+                        issues.append(
+                            f"Glyph dimension label '{_lab.get('raw_text')}' is a symbol "
+                            "with no bound variant value; select a variant to bind it.")
+                        continue
+                    _ti, _tj = _lab.get("tip1"), _lab.get("tip2")
+                    if not _ti or not _tj:
+                        continue
+                    _mx, _my = 0.5 * (_ti[0] + _tj[0]), 0.5 * (_ti[1] + _tj[1])
+                    _v_idx, _v_near = _nearest_view(_mx, _my, views)
+                    linear_dims.append({
+                        "value_raw": _val_raw, "value_mm": _val_mm, "symbol": _sym,
+                        "unit": unit_used, "axis": _lab.get("axis") or "H",
+                        "tip1": tuple(_ti), "tip2": tuple(_tj),
+                        "measured_span_pt": round(float(_lab.get("measured_span_pt") or 0), 3),
+                        "view_type": _v_near.get("view_type") if _v_near else None,
+                        "view_index": _v_idx,
+                        "raw_text": _lab.get("raw_text") or "",
+                        "bbox": _lab.get("label_bbox_pt") or _lab.get("region_bbox_pt"),
+                        "source": "glyph_ocr",
+                        "ocr_confidence": _lab.get("confidence"),
+                    })
+                for _cl in _res.get("clarifications") or []:
+                    issues.append(
+                        "Glyph dimension label unreadable: " + str(_cl.get("question") or _cl.get("reason")))
+        except Exception as exc:
+            logger.warning("Phase 11 glyph OCR failed: %s", exc)
 
     # 3. Per-view scale calibration (Phase 10) & cross-check consistency!
     #    Dims group by view instance (bbox proximity via nearest view); named ortho views
@@ -816,7 +901,12 @@ def parse_vector_pdf_dimensions(
         _trace_extensions(ld, thin_segs, views)
 
     if unit_assumed:
-        issues.append("Units assumed mm — confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)")
+        _uctx = sheet.get("unit_context") or {}
+        _why = _uctx.get("reason") or "Drawing units not stated in title block"
+        issues.append(
+            f"Units assumed {unit_used} — confirm? ({_why}; "
+            "engineer confirmation required for VERIFIED.)"
+        )
 
     # Match leader Ø callouts against circles in their view, using that view's own
     # calibrated scale when available (detail views may differ from the primary scale).
@@ -855,5 +945,6 @@ def parse_vector_pdf_dimensions(
         "unit_explicit": units_explicit,
         "unit_assumed": unit_assumed,
         "issues": issues,
+        "glyph_labels": glyph_labels,
         "remaining_callouts": [c for ci, c in enumerate(callouts) if ci not in consumed_idxs],
     }

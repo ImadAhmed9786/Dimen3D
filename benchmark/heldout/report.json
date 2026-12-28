@@ -1,7 +1,7 @@
 {
   "summary": {
     "n": 22,
-    "elapsed_s": 362.7,
+    "elapsed_s": 626.9,
     "automatic": {
       "NEEDS CLARIFICATION": 22
     },
@@ -20,30 +20,32 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 94,
+        "unclassified": 16,
         "missing": [
-          "Linear dim 'A 3.2' (3.20 mm) disagrees with measured span (23.30 mm, \u0394=20.10 mm > 0.1 mm).",
-          "Linear dim '25' (25.00 mm) disagrees with measured span (13.42 mm, \u0394=11.58 mm > 0.1 mm).",
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "94 unclassified annotation(s) require engineer review: '6.3', '4-C2 or less 3.2', '6.3', '3.2', '25'.",
-          "Parametric drawing: dimensions are symbols (B, T, L, G) keyed to a size table. Select a variant row to bind dimensions: SSM.",
-          "Multi-part detail sheet detected (part isolation confidence low). Select which part to reconstruct: Hole, CC, Hole."
+          "Glyph dimension label 'T' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'G' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'G' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 5.406 pt V span at region [172.6, 483.23, 206.6, 512.63] (page points)? OCR candidates: 'q' (1.00).",
+          "Glyph dimension label unreadable: What is the dimension label for the 12.738 pt V span at region [172.62, 463.81, 206.62, 500.55] (page points)? OCR candidates: 'q' (0.77), 'b' (0.67), 'b.' (0.66).",
+          "Glyph dimension label unreadable: What is the dimension label for the 25.558 pt D span at region [125.69, 372.96, 184.8, 432.02] (page points)? OCR candidates: none."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 94,
+        "unclassified": 16,
         "confirmations": [
           "units",
           "variant",
           "part"
         ],
         "missing": [
-          "Linear dim 'B' (75.00 mm) is a scale outlier in view 'detail': ratio deviates 144.00% from view median (measured 30.74 mm, \u0394=44.26 mm); excluded from scale calibration.",
-          "Linear dim 'A 3.2' (3.20 mm) is a scale outlier in view 'detail': ratio deviates 94.00% from view median (measured 53.36 mm, \u0394=50.16 mm); excluded from scale calibration.",
-          "94 unclassified annotation(s) require engineer review: '6.3', '4-C2 or less 3.2', '25', '6.3', '3.2'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'G' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'G' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 5.406 pt V span at region [172.6, 483.23, 206.6, 512.63] (page points)? OCR candidates: 'q' (1.00).",
+          "Glyph dimension label unreadable: What is the dimension label for the 12.738 pt V span at region [172.62, 463.81, 206.62, 500.55] (page points)? OCR candidates: 'q' (0.77), 'b' (0.67), 'b.' (0.66).",
+          "Glyph dimension label unreadable: What is the dimension label for the 25.558 pt D span at region [125.69, 372.96, 184.8, 432.02] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 62.364 pt H span at region [117.34, 286.27, 187.71, 320.27] (page points)? OCR candidates: 'L' (1.00)."
         ]
       }
     },
@@ -57,10 +59,12 @@
         "check_a": "FAIL",
         "unclassified": 16,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "16 unclassified annotation(s) require engineer review: 'H7 reamed through hole.', '1 mm = 0.039 inch', 'mm', '80', '3.15'.",
-          "Parametric drawing: dimensions are symbols (D, L, d, h, d1, d2, d3, h2, l1, B) keyed to a size table. Select a variant row to bind dimensions: CE.28501, CE.28551, CE.28601, CE.28651, CE.28701, CE.28721, CE.28731.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'B' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'h' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'd1' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'H' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'L' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'D' is a symbol with no bound variant value; select a variant to bind it."
         ]
       },
       "confirmed": {
@@ -72,8 +76,12 @@
           "variant"
         ],
         "missing": [
-          "16 unclassified annotation(s) require engineer review: 'H7 reamed through hole.', '1 mm = 0.039 inch', 'mm', '80', '3.15'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'H' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 6.339 pt V span at region [270.86, 413.79, 304.86, 444.13] (page points)? OCR candidates: 'm' (1.00), '. NYN' (0.85), '=' (0.72).",
+          "Glyph dimension label unreadable: What is the dimension label for the 21.014 pt H span at region [244.43, 437.0, 289.52, 471.1] (page points)? OCR candidates: '1' (1.00).",
+          "Glyph dimension label unreadable: What is the dimension label for the 68.921 pt V span at region [201.09, 346.53, 235.09, 423.45] (page points)? OCR candidates: 'd3' (1.00), 'd1' (0.98).",
+          "Linear dim 'B' (13.00 mm) is a scale outlier in view 'front': ratio deviates 11.20% from view median (measured 11.69 mm, \u0394=1.31 mm); excluded from scale calibration.",
+          "Linear dim 'h' (16.00 mm) is a scale outlier in view 'front': ratio deviates 22.84% from view median (measured 20.74 mm, \u0394=4.74 mm); excluded from scale calibration."
         ]
       }
     },
@@ -85,25 +93,31 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 4,
+        "unclassified": 2,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "4 unclassified annotation(s) require engineer review: 'PA 0\u00b0', '+100\u00b0', 'Boss H7 reamed hole, fitting to shaft by means of a supplied grub', '1/2020'.",
-          "Parametric drawing: dimensions are symbols (D, L, d, h, d1, d2, d3, f, h1, l1, l3) keyed to a size table. Select a variant row to bind dimensions: CE.30251, CE.30351.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'd2' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'h' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'h' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'R' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'L' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'D' is a symbol with no bound variant value; select a variant to bind it."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 4,
+        "unclassified": 2,
         "confirmations": [
           "units",
           "variant"
         ],
         "missing": [
-          "4 unclassified annotation(s) require engineer review: 'PA 0\u00b0', '+100\u00b0', 'Boss H7 reamed hole, fitting to shaft by means of a supplied grub', '1/2020'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'R' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 8.055 pt H span at region [309.49, 463.06, 341.54, 497.06] (page points)? OCR candidates: '2' (0.99), '1' (0.98).",
+          "Glyph dimension label unreadable: What is the dimension label for the 14.305 pt H span at region [295.18, 486.27, 333.49, 520.27] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 20.545 pt V span at region [143.4, 413.39, 177.4, 457.93] (page points)? OCR candidates: 'd1' (0.99), 'd2' (0.99), 'd3' (1.00).",
+          "Glyph dimension label unreadable: What is the dimension label for the 21.465 pt V span at region [285.66, 412.93, 319.66, 458.39] (page points)? OCR candidates: 'p' (1.00), 'L' (0.80), '\u75c5' (0.56).",
+          "Glyph dimension label unreadable: What is the dimension label for the 27.862 pt H span at region [309.49, 474.82, 361.35, 508.82] (page points)? OCR candidates: 'L' (0.99), '3' (0.93), '11' (0.62)."
         ]
       }
     },
@@ -117,10 +131,12 @@
         "check_a": "FAIL",
         "unclassified": 11,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "11 unclassified annotation(s) require engineer review: '\u00ae', 'Ball - iglide\u00ae L280', 'iglide\u00ae R, iglide\u00ae J and iglide\u00ae J4', 'dB', 'd1'.",
-          "Parametric drawing: dimensions are symbols (d1, dB, H, L, J, A1, Ag, N) keyed to a size table. Select a variant row to bind dimensions: EFOI-03, EFOI-04, EFOI-05, EFOI-06, EFOI-07, EFOI-08, EFOI-10, EFOI-12, EFOI-16.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'L' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'A1' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'd1' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'Ag' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'dB' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'ng' is a symbol with no bound variant value; select a variant to bind it."
         ]
       },
       "confirmed": {
@@ -128,14 +144,15 @@
         "check_a": "FAIL",
         "unclassified": 11,
         "confirmations": [
-          "units",
           "variant"
         ],
         "missing": [
-          "Linear dim 'd1' (0.19 mm) is a scale outlier in view 'top': ratio deviates 31.03% from view median (measured 0.28 mm, \u0394=0.09 mm); excluded from scale calibration.",
-          "Linear dim 'J' (0.94 mm) is a scale outlier in view 'top': ratio deviates 5.90% from view median (measured 0.89 mm, \u0394=0.05 mm); excluded from scale calibration.",
-          "6 unclassified annotation(s) require engineer review: '\u00ae', 'Ball - iglide\u00ae L280', 'iglide\u00ae R, iglide\u00ae J and iglide\u00ae J4', '2 mounting holess', 'mm'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'ng' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 12.664 pt V span at region [194.26, 122.85, 228.36, 159.61] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 31.059 pt H span at region [105.9, 79.68, 144.96, 113.68] (page points)? OCR candidates: '1' (0.52).",
+          "Glyph dimension label unreadable: What is the dimension label for the 51.365 pt V span at region [428.54, 261.94, 462.54, 321.31] (page points)? OCR candidates: '1' (0.54).",
+          "Glyph dimension label unreadable: What is the dimension label for the 72.991 pt V span at region [212.04, 100.95, 246.04, 181.94] (page points)? OCR candidates: none.",
+          "Linear dim 'dB' (0.55 mm) is a scale outlier in view 'top': ratio deviates 2.87% from view median (measured 0.57 mm, \u0394=0.02 mm); excluded from scale calibration."
         ]
       }
     },
@@ -147,22 +164,22 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 60,
+        "unclassified": 4,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "60 unclassified annotation(s) require engineer review: 'Specific Product Precautions 4', '6, 8, 10 12, 16', '20', '10', 'KJS02-M3'.",
+          "Units assumed mm \u2014 confirm? (mm evidence 5.6 vs in 0.9; engineer confirmation required for VERIFIED.)",
+          "4 unclassified annotation(s) require engineer review: 'CU', 'RQ', 'MU', '651'.",
           "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 60,
+        "unclassified": 4,
         "confirmations": [
           "units"
         ],
         "missing": [
-          "60 unclassified annotation(s) require engineer review: 'Specific Product Precautions 4', '6, 8, 10 12, 16', '20', '10', 'KJS02-M3'.",
+          "4 unclassified annotation(s) require engineer review: 'CU', 'RQ', 'MU', '651'.",
           "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
@@ -175,29 +192,31 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 28,
+        "unclassified": 23,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "28 unclassified annotation(s) require engineer review: '2 x O through', 'N', 'BZ', 'CLM2', '\u00f8T'.",
-          "Parametric drawing: dimensions are symbols (A, AA, AG, AH, AI, AJ, AK, AL, AO, B, BZ, GC, GD, GK) keyed to a size table. Select a variant row to bind dimensions: 75,, 75,#2, 150,, row-4.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label 'AL' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'oT' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'GC' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'AP' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'AI' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label 'GD' is a symbol with no bound variant value; select a variant to bind it."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 28,
+        "unclassified": 23,
         "confirmations": [
           "units",
           "variant"
         ],
         "missing": [
-          "Linear dim 'AJ' (108.00 mm) is a scale outlier in view 'top': ratio deviates 3.33% from view median (measured 104.52 mm, \u0394=3.48 mm); excluded from scale calibration.",
-          "Linear dim 'AG' (134.00 mm) is a scale outlier in view 'top': ratio deviates 14.22% from view median (measured 117.31 mm, \u0394=16.69 mm); excluded from scale calibration.",
-          "Linear dim 'AI' (92.00 mm) is a scale outlier in view 'top': ratio deviates 14.09% from view median (measured 80.63 mm, \u0394=11.37 mm); excluded from scale calibration.",
-          "Linear dim 'AA' (11.00 mm) is a scale outlier in view 'top': ratio deviates 95.60% from view median (measured 249.74 mm, \u0394=238.74 mm); excluded from scale calibration.",
-          "Linear dim 'BZ' (73.50 mm) is a scale outlier in view 'top': ratio deviates 1.56% from view median (measured 72.37 mm, \u0394=1.13 mm); excluded from scale calibration.",
-          "Linear dim 'A' (94.00 mm) is a scale outlier in view 'top': ratio deviates 19.97% from view median (measured 117.46 mm, \u0394=23.46 mm); excluded from scale calibration."
+          "Glyph dimension label 'oT' is a symbol with no bound variant value; select a variant to bind it.",
+          "Glyph dimension label unreadable: What is the dimension label for the 5.068 pt H span at region [277.28, 204.08, 306.48, 238.19] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 6.37 pt V span at region [41.75, 281.75, 81.22, 318.4] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 7.114 pt V span at region [171.49, 152.62, 205.58, 183.83] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 7.363 pt H span at region [259.23, 213.21, 290.68, 247.29] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 12.35 pt D span at region [51.68, 289.37, 99.48, 336.14] (page points)? OCR candidates: \"View A-A'\" (0.99)."
         ]
       }
     },
@@ -209,21 +228,19 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 5,
+        "unclassified": 4,
         "missing": [
-          "Dimension-line scale residual 0.00% exceeds \u00b10.5% tolerance.",
-          "5 unclassified annotation(s) require engineer review: '4.50', '4X', '4X', '.75', '2X'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "4 unclassified annotation(s) require engineer review: '4X', '4X', '.75', '2X'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 5,
+        "unclassified": 4,
         "missing": [
-          "Dimension-line scale residual 0.00% exceeds \u00b10.5% tolerance.",
-          "5 unclassified annotation(s) require engineer review: '4.50', '4X', '4X', '.75', '2X'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "4 unclassified annotation(s) require engineer review: '4X', '4X', '.75', '2X'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
         ]
       }
     },
@@ -237,12 +254,12 @@
         "check_a": "FAIL",
         "unclassified": 17,
         "missing": [
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 0.41 mm, \u0394=0.34 mm); excluded from scale calibration.",
+          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 0.81 mm, \u0394=0.69 mm); excluded from scale calibration.",
+          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 98.45% from view median (measured 16.15 mm, \u0394=15.90 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 4.86 mm, \u0394=4.11 mm); excluded from scale calibration.",
           "Linear dim '1.62' (1.62 mm) is a scale outlier in view 'detail': ratio deviates 101.21% from view median (measured 0.81 mm, \u0394=0.81 mm); excluded from scale calibration.",
-          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration.",
-          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 1514.87% from view median (measured 0.09 mm, \u0394=1.41 mm); excluded from scale calibration.",
-          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 1.15 mm, \u0394=0.40 mm); excluded from scale calibration.",
-          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 86.45% from view median (measured 1.85 mm, \u0394=1.60 mm); excluded from scale calibration.",
-          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 0.56 mm, \u0394=0.19 mm); excluded from scale calibration."
+          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration."
         ]
       },
       "confirmed": {
@@ -253,12 +270,12 @@
           "units"
         ],
         "missing": [
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 0.41 mm, \u0394=0.34 mm); excluded from scale calibration.",
+          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 0.81 mm, \u0394=0.69 mm); excluded from scale calibration.",
+          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 98.45% from view median (measured 16.15 mm, \u0394=15.90 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 84.57% from view median (measured 4.86 mm, \u0394=4.11 mm); excluded from scale calibration.",
           "Linear dim '1.62' (1.62 mm) is a scale outlier in view 'detail': ratio deviates 101.21% from view median (measured 0.81 mm, \u0394=0.81 mm); excluded from scale calibration.",
-          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration.",
-          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 1514.87% from view median (measured 0.09 mm, \u0394=1.41 mm); excluded from scale calibration.",
-          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 1.15 mm, \u0394=0.40 mm); excluded from scale calibration.",
-          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 86.45% from view median (measured 1.85 mm, \u0394=1.60 mm); excluded from scale calibration.",
-          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 0.56 mm, \u0394=0.19 mm); excluded from scale calibration."
+          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration."
         ]
       }
     },
@@ -270,18 +287,20 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 12,
+        "unclassified": 10,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "12 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
-          "Parametric drawing: dimensions are symbols (B, D) keyed to a size table. Select a variant row to bind dimensions: -04, -05, -06, -07, -08, -09, -10, -11, -12, -14, -16, -18.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label unreadable: What is the dimension label for the 39.128 pt V span at region [254.47, 122.64, 288.47, 169.77] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 49.103 pt V span at region [370.47, 117.39, 404.47, 174.5] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 75.178 pt H span at region [286.31, 177.06, 369.48, 211.06] (page points)? OCR candidates: '(See Table)' (1.00).",
+          "Units assumed mm \u2014 confirm? (only weak evidence (in score 7.2); engineer confirmation required for VERIFIED.)",
+          "10 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
+          "Parametric drawing: dimensions are symbols (B, D) keyed to a size table. Select a variant row to bind dimensions: -04, -05, -06, -07, -08, -09, -10, -11, -12, -14, -16, -18."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 12,
+        "unclassified": 10,
         "confirmations": [
           "units",
           "variant"
@@ -289,7 +308,7 @@
         "missing": [
           "Linear dim 'B' (6.39 mm) disagrees with measured span (7.00 mm, \u0394=0.61 mm > 0.1 mm).",
           "Linear dim 'D' (9.55 mm) disagrees with measured span (8.78 mm, \u0394=0.77 mm > 0.1 mm).",
-          "12 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
+          "10 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
           "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
@@ -302,27 +321,31 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 27,
+        "unclassified": 24,
         "missing": [
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "27 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 (0.51mm)'.",
-          "Parametric drawing: dimensions are symbols (B, D, F, H) keyed to a size table. Select a variant row to bind dimensions: -04, -05, -06, -07, -08, -09, -10, -11, -12, -14, -16, -18.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label unreadable: What is the dimension label for the 5.461 pt H span at region [497.37, 94.31, 527.15, 128.58] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 8.891 pt H span at region [503.07, 104.06, 536.01, 138.11] (page points)? OCR candidates: '\u53e3' (0.52).",
+          "Glyph dimension label unreadable: What is the dimension label for the 31.895 pt V span at region [252.02, 120.79, 286.02, 160.69] (page points)? OCR candidates: '+M' (0.96), '11:B00V' (0.55).",
+          "Glyph dimension label unreadable: What is the dimension label for the 35.781 pt V span at region [241.65, 118.34, 275.65, 162.12] (page points)? OCR candidates: 'Max.' (0.99), '+M' (1.00), '+:100' (0.91).",
+          "Glyph dimension label unreadable: What is the dimension label for the 40.39 pt V span at region [342.67, 116.33, 376.67, 164.72] (page points)? OCR candidates: '8.8.' (0.82).",
+          "Glyph dimension label unreadable: What is the dimension label for the 61.828 pt H span at region [280.94, 162.96, 350.77, 196.96] (page points)? OCR candidates: '- L(SEE TABLE)-' (0.94), '\u4e00' (0.66), 'D' (0.70)."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 27,
+        "unclassified": 24,
         "confirmations": [
           "units",
           "variant"
         ],
         "missing": [
-          "Linear dim 'D' (9.55 mm) disagrees with measured span (5.78 mm, \u0394=3.77 mm > 0.1 mm).",
-          "Linear dim 'F' (1.59 mm) disagrees with measured span (4.56 mm, \u0394=2.98 mm > 0.1 mm).",
-          "27 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 (0.51mm)'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Glyph dimension label unreadable: What is the dimension label for the 5.461 pt H span at region [497.37, 94.31, 527.15, 128.58] (page points)? OCR candidates: none.",
+          "Glyph dimension label unreadable: What is the dimension label for the 8.891 pt H span at region [503.07, 104.06, 536.01, 138.11] (page points)? OCR candidates: '\u53e3' (0.52).",
+          "Glyph dimension label unreadable: What is the dimension label for the 35.781 pt V span at region [241.65, 118.34, 275.65, 162.12] (page points)? OCR candidates: 'Max.' (0.99), '+M' (1.00), '+:100' (0.91).",
+          "Glyph dimension label unreadable: What is the dimension label for the 61.828 pt H span at region [280.94, 162.96, 350.77, 196.96] (page points)? OCR candidates: '- L(SEE TABLE)-' (0.94), '\u4e00' (0.66), 'D' (0.70).",
+          "Linear dim 'D' (9.55 mm) is a scale outlier in view 'front': ratio deviates 374.90% from view median (measured 2.01 mm, \u0394=7.54 mm); excluded from scale calibration.",
+          "Linear dim '.100' (0.10 mm) is a scale outlier in view 'front': ratio deviates 96.57% from view median (measured 2.91 mm, \u0394=2.81 mm); excluded from scale calibration."
         ]
       }
     },
@@ -334,9 +357,8 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 1,
+        "unclassified": 0,
         "missing": [
-          "1 unclassified annotation(s) require engineer review: '37.5\u00b0'.",
           "Parametric drawing: dimensions are symbols (B, CS, SS) keyed to a size table. Select a variant row to bind dimensions: Sch, Sch#2, Sch#3, Sch#4, Sch#5, Sch#6, XXS.",
           "Ambiguous diameter 22.2 mm callout matches both 'bolt_hole_1' (score=0.000) and 'bolt_hole_2' (score=0.000)."
         ]
@@ -344,12 +366,11 @@
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 1,
+        "unclassified": 0,
         "confirmations": [
           "variant"
         ],
         "missing": [
-          "1 unclassified annotation(s) require engineer review: '37.5\u00b0'.",
           "Ambiguous diameter 22.2 mm callout matches both 'bolt_hole_1' (score=0.000) and 'bolt_hole_2' (score=0.000)."
         ]
       }
@@ -362,30 +383,27 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 25,
+        "unclassified": 17,
         "missing": [
-          "Linear dim '4' (4.00 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 12.00 mm, \u0394=8.00 mm); excluded from scale calibration.",
-          "Linear dim '1000' (1000.00 mm) is a scale outlier in view 'front': ratio deviates 8788.93% from view median (measured 11.25 mm, \u0394=988.75 mm); excluded from scale calibration.",
-          "Linear dim '8' (8.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 4.13 mm, \u0394=3.87 mm); excluded from scale calibration.",
-          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 97.27% from view median (measured 36.67 mm, \u0394=35.67 mm); excluded from scale calibration.",
-          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 16.31 mm, \u0394=15.31 mm); excluded from scale calibration.",
-          "Linear dim '7' (7.00 mm) is a scale outlier in view 'side': ratio deviates 213.82% from view median (measured 2.23 mm, \u0394=4.77 mm); excluded from scale calibration."
+          "Linear dim '4' (101.60 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 304.80 mm, \u0394=203.20 mm); excluded from scale calibration.",
+          "Linear dim '1000' (25400.00 mm) is a scale outlier in view 'front': ratio deviates 72385.18% from view median (measured 35.04 mm, \u0394=25364.96 mm); excluded from scale calibration.",
+          "Linear dim '8' (203.20 mm) is a scale outlier in view 'front': ratio deviates 1480.91% from view median (measured 12.85 mm, \u0394=190.35 mm); excluded from scale calibration.",
+          "Linear dim '1' (25.40 mm) is a scale outlier in view 'front': ratio deviates 61.38% from view median (measured 65.77 mm, \u0394=40.37 mm); excluded from scale calibration.",
+          "Linear dim '1' (25.40 mm) is a scale outlier in view 'front': ratio deviates 77.77% from view median (measured 114.23 mm, \u0394=88.83 mm); excluded from scale calibration.",
+          "Linear dim '8' (203.20 mm) is a scale outlier in view 'side': ratio deviates 100.89% from view median (measured 101.15 mm, \u0394=102.05 mm); excluded from scale calibration."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 25,
-        "confirmations": [
-          "units"
-        ],
+        "unclassified": 17,
         "missing": [
-          "Linear dim '4' (4.00 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 12.00 mm, \u0394=8.00 mm); excluded from scale calibration.",
-          "Linear dim '1000' (1000.00 mm) is a scale outlier in view 'front': ratio deviates 8788.93% from view median (measured 11.25 mm, \u0394=988.75 mm); excluded from scale calibration.",
-          "Linear dim '8' (8.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 4.13 mm, \u0394=3.87 mm); excluded from scale calibration.",
-          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 97.27% from view median (measured 36.67 mm, \u0394=35.67 mm); excluded from scale calibration.",
-          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 16.31 mm, \u0394=15.31 mm); excluded from scale calibration.",
-          "Linear dim '7' (7.00 mm) is a scale outlier in view 'side': ratio deviates 213.82% from view median (measured 2.23 mm, \u0394=4.77 mm); excluded from scale calibration."
+          "Linear dim '4' (101.60 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 304.80 mm, \u0394=203.20 mm); excluded from scale calibration.",
+          "Linear dim '1000' (25400.00 mm) is a scale outlier in view 'front': ratio deviates 72385.18% from view median (measured 35.04 mm, \u0394=25364.96 mm); excluded from scale calibration.",
+          "Linear dim '8' (203.20 mm) is a scale outlier in view 'front': ratio deviates 1480.91% from view median (measured 12.85 mm, \u0394=190.35 mm); excluded from scale calibration.",
+          "Linear dim '1' (25.40 mm) is a scale outlier in view 'front': ratio deviates 61.38% from view median (measured 65.77 mm, \u0394=40.37 mm); excluded from scale calibration.",
+          "Linear dim '1' (25.40 mm) is a scale outlier in view 'front': ratio deviates 77.77% from view median (measured 114.23 mm, \u0394=88.83 mm); excluded from scale calibration.",
+          "Linear dim '8' (203.20 mm) is a scale outlier in view 'side': ratio deviates 100.89% from view median (measured 101.15 mm, \u0394=102.05 mm); excluded from scale calibration."
         ]
       }
     },
@@ -402,9 +420,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "NEEDS CLARIFICATION: suspect dimension 'length' = 61010.8 (value 61010.8 for 'length' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed.",
-          "NEEDS CLARIFICATION: suspect dimension 'width' = 48503.59 (value 48503.6 for 'width' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed.",
-          "NEEDS CLARIFICATION: suspect dimension 'height' = 61010.8 (value 61010.8 for 'height' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed."
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a low-confidence view region.",
+          "Raster multi-part sheet: part region 1 isolation low-confidence: contains a low-confidence view region."
         ]
       },
       "confirmed": {
@@ -415,9 +433,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "NEEDS CLARIFICATION: suspect dimension 'length' = 61010.8 (value 61010.8 for 'length' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed.",
-          "NEEDS CLARIFICATION: suspect dimension 'width' = 48503.59 (value 48503.6 for 'width' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed.",
-          "NEEDS CLARIFICATION: suspect dimension 'height' = 61010.8 (value 61010.8 for 'height' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed."
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a low-confidence view region.",
+          "Raster multi-part sheet: part region 1 isolation low-confidence: contains a low-confidence view region."
         ]
       }
     },
@@ -435,7 +453,8 @@
           "Missing Top and Side orthographic projections for full cross-view verification.",
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
         ]
       },
       "confirmed": {
@@ -447,7 +466,8 @@
           "Missing Top and Side orthographic projections for full cross-view verification.",
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
         ]
       }
     },
@@ -465,8 +485,8 @@
           "Missing Top and Side orthographic projections for full cross-view verification.",
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 88.43% exceeds \u00b10.5% tolerance (sx=6.77966, sy=0.78466 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
         ]
       },
       "confirmed": {
@@ -478,8 +498,8 @@
           "Missing Top and Side orthographic projections for full cross-view verification.",
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 88.43% exceeds \u00b10.5% tolerance (sx=6.77966, sy=0.78466 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
         ]
       }
     },
@@ -495,7 +515,10 @@
         "missing": [
           "Part thickness / height not explicitly tagged.",
           "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+          "Bolt-circle PCD and hole diameters require explicit scale confirmation.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: view boundaries from provisional small-gap re-segmentation.",
+          "Raster multi-part sheet: part region 1 isolation low-confidence: view boundaries from provisional small-gap re-segmentation."
         ]
       },
       "confirmed": {
@@ -505,7 +528,10 @@
         "missing": [
           "Part thickness / height not explicitly tagged.",
           "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+          "Bolt-circle PCD and hole diameters require explicit scale confirmation.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: view boundaries from provisional small-gap re-segmentation.",
+          "Raster multi-part sheet: part region 1 isolation low-confidence: view boundaries from provisional small-gap re-segmentation."
         ]
       }
     },
@@ -522,8 +548,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Scale calibration residual 57.88% exceeds \u00b10.5% tolerance (sx=0.88136, sy=2.09242 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Scale calibration residual 57.88% exceeds \u00b10.5% tolerance (sx=0.88136, sy=2.09242 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
         ]
       },
       "confirmed": {
@@ -534,8 +561,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Scale calibration residual 57.88% exceeds \u00b10.5% tolerance (sx=0.88136, sy=2.09242 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Scale calibration residual 57.88% exceeds \u00b10.5% tolerance (sx=0.88136, sy=2.09242 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
         ]
       }
     },
@@ -552,8 +580,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 79.70% exceeds \u00b10.5% tolerance (sx=0.12881, sy=0.02616 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Scale calibration residual 79.70% exceeds \u00b10.5% tolerance (sx=0.12881, sy=0.02616 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
         ]
       },
       "confirmed": {
@@ -564,8 +593,9 @@
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
           "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 79.70% exceeds \u00b10.5% tolerance (sx=0.12881, sy=0.02616 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Scale calibration residual 79.70% exceeds \u00b10.5% tolerance (sx=0.12881, sy=0.02616 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
         ]
       }
     },
@@ -611,7 +641,10 @@
         "missing": [
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px)."
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 2 numeric OCR token(s) could not be bound to a dimension line."
         ]
       },
       "confirmed": {
@@ -621,7 +654,10 @@
         "missing": [
           "Primary length or outer diameter not explicitly tagged.",
           "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px)."
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 2 numeric OCR token(s) could not be bound to a dimension line."
         ]
       }
     },
@@ -668,7 +704,7 @@
           "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
           "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
           "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "Front width (659 px) and Top width (143 px) differ by 78% \u2014 check view pairing."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region."
         ]
       },
       "confirmed": {
@@ -681,7 +717,7 @@
           "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
           "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
           "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "Front width (659 px) and Top width (143 px) differ by 78% \u2014 check view pairing."
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region."
         ]
       }
     }

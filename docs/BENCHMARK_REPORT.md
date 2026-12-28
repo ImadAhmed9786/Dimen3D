@@ -1,7 +1,7 @@
 # DIMEN3D Honest Multi-Format Blind Benchmark Report
 
 - **Total parts evaluated**: `32` (`27` complete + `5` deliberate incomplete/ambiguous)
-- **Elapsed**: `246.1 s`
+- **Elapsed**: `236.2 s`
 - **Pipeline**: `reconstruct_blind_from_drawing()` → `analyze_drawing_blind()` (byte-for-byte identical to production upload path)
 - **Provenance**: All 32 parts are synthetic_non_template_procedural drawings (sandbox has no outbound network access for external GrabCAD/public STEP downloads). None reuse DIMEN3D's 9 legacy template generators.
 - **Denominator policy**: Failures/crashes score IoU=0.0, volume_err=100%, bbox_err=999mm and remain in EVERY denominator. watertight_sanity_count is a sanity check, NOT an accuracy metric.
@@ -10,15 +10,15 @@
 
 | Split | N | VERIFIED | PARTIALLY VERIFIED | NEEDS CLARIFICATION | FAILED | Silent Wrong VERIFIED | Watertight (sanity) | Mean IoU | Mean Vol Err % | Mean BBox Err (mm) | Mean Cyl Ø Err (mm) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `complete` | 27 | 23 | 2 | 2 | 0 | 0 | 27 | 0.9995 | 0.0 | 0.0 | 0.0 |
+| `complete` | 27 | 23 | 3 | 1 | 0 | 0 | 27 | 0.9995 | 0.0 | 0.0 | 0.0 |
 | `incomplete_ambiguous` | 5 | 0 | 0 | 5 | 0 | 0 | 0 | — | — | — | — |
 
 ## Summary by Input Format
 
 | Format | N | VERIFIED | PARTIALLY VERIFIED | NEEDS CLARIFICATION | FAILED | Silent Wrong VERIFIED | CHECK_A (P/W/F) | Watertight (sanity) | Mean IoU (complete only) | Mean Vol Err % | Mean BBox Err (mm) | Mean Cyl Ø Err (mm) | Hole Pos Mean / Max (mm) |
 |---|---:|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|
-| `dxf` | 13 | 8 | 0 | 5 | 0 | 0 | 11/2/0 | 10 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |
-| `vector_pdf` | 5 | 4 | 1 | 0 | 0 | 0 | 4/1/0 | 5 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |
+| `dxf` | 13 | 9 | 0 | 4 | 0 | 0 | 11/2/0 | 10 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |
+| `vector_pdf` | 5 | 3 | 2 | 0 | 0 | 0 | 4/1/0 | 5 | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |
 | `raster_pdf` | 5 | 4 | 1 | 0 | 0 | 0 | 4/1/0 | 5 | 0.9992 | 0.0 | 0.0 | 0.0 | 0.143 / 0.238 |
 | `png` | 5 | 4 | 0 | 1 | 0 | 0 | 5/0/0 | 4 | 0.9988 | 0.0 | 0.0 | 0.0 | 0.1963 / 0.284 |
 | `jpg` | 4 | 3 | 0 | 1 | 0 | 0 | 3/1/0 | 3 | 0.9988 | 0.0 | 0.0 | 0.0 | 0.1943 / 0.274 |
@@ -28,18 +28,18 @@
 | ID | Format | Split | Name | Verdict | CHECK_A | IoU | Vol Err % | BBox Err (mm) | Cyl Ø Err (mm) | Hole Pos Mean/Max (mm) | Error |
 |---|---|---|---|---|---|---:|---:|---:|---:|---:|---|
 | `HB_01` | `dxf` | `complete` | `offset_clamp_plate` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
-| `HB_02` | `dxf` | `complete` | `twin_slot_anchor` | `NEEDS CLARIFICATION` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
+| `HB_02` | `dxf` | `complete` | `twin_slot_anchor` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_03` | `dxf` | `complete` | `six_bolt_adapter` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_04` | `dxf` | `complete` | `central_pocket_block` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
-| `HB_05` | `dxf` | `complete` | `narrow_tie_bar` | `NEEDS CLARIFICATION` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
+| `HB_05` | `dxf` | `complete` | `narrow_tie_bar` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_06` | `dxf` | `complete` | `dual_bore_plate` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_07` | `dxf` | `complete` | `slotted_rail_base` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
-| `HB_08` | `dxf` | `complete` | `heavy_manifold_pad` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
+| `HB_08` | `dxf` | `complete` | `heavy_manifold_pad` | `NEEDS CLARIFICATION` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_09` | `dxf` | `complete` | `wide_sensor_strip` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_10` | `dxf` | `complete` | `corner_guide_plate` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_11` | `vector_pdf` | `complete` | `vpdf_shim_plate` | `PARTIALLY VERIFIED` | `WARN` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_12` | `vector_pdf` | `complete` | `vpdf_base_pad` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
-| `HB_13` | `vector_pdf` | `complete` | `vpdf_strap_link` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
+| `HB_13` | `vector_pdf` | `complete` | `vpdf_strap_link` | `PARTIALLY VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_14` | `vector_pdf` | `complete` | `vpdf_bearing_pad` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_15` | `vector_pdf` | `complete` | `vpdf_spacer_bar` | `VERIFIED` | `PASS` | 1.0 | 0.0 | 0.0 | 0.0 | 0.0 / 0.0 |  |
 | `HB_16` | `raster_pdf` | `complete` | `rpdf_cover_plate` | `VERIFIED` | `PASS` | 0.9996 | 0.0 | 0.0 | 0.0 | 0.057 / 0.071 |  |

@@ -370,6 +370,21 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     full_text = "\n".join(b[4] for b in blocks)
 
     units, units_explicit = _detect_units(full_text)
+    unit_context = None
+    if units is None:
+        # Phase 11: richer unit evidence (dual dims, suffixes, fractions,
+        # thread/tolerance conventions). Per-page call: multi-page catalogs
+        # alternate inch/mm product pages. Ambiguous -> stays None and the
+        # clarification is surfaced; never silently assumed here.
+        try:
+            from app.services.unit_context import detect_unit_context
+            unit_context = detect_unit_context([full_text])
+            if unit_context.get("unit"):
+                units = unit_context["unit"]
+                units_explicit = bool(unit_context.get("explicit")) and \
+                    float(unit_context.get("confidence") or 0) >= 0.9
+        except Exception as exc:
+            logger.warning("Phase 11 unit context failed: %s", exc)
     is_assembly = bool(_ASSEMBLY_RE.search(full_text)) and (
         bool(re.search(r"\b(parts\s+list|item\s+no\.?|exploded)\b", full_text, re.IGNORECASE))
     )
@@ -736,6 +751,7 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
         "page_height_pt": ph,
         "units": units,
         "units_explicit": units_explicit,
+        "unit_context": unit_context,
         "is_assembly": is_assembly,
         "thick_stroke_thresh_pt": round(thick_thresh, 3),
         "excluded_boxes": excluded_boxes,

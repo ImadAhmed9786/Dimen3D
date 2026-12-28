@@ -1148,9 +1148,16 @@ def analyze_drawing_blind(
             except Exception as exc:
                 logger.warning("Multipart detection failed: %s", exc)
             try:
-                from app.services.raster_dim_parser import calibrate_scale, parse_raster_dimensions
+                from app.services.raster_dim_parser import (
+                    calibrate_scale, parse_raster_dimensions, raster_verdict_input,
+                )
                 _rd = parse_raster_dimensions(str(preview_path), all_texts)
                 _cal = calibrate_scale(_rd.get("dimensions") or [])
+                # Phase 11: raster view pairing / per-view scale / part
+                # isolation wired into the verdict path. Multi-part sheets
+                # block reconstruction until one part is isolated; single-
+                # part sheets keep the existing dim-append behaviour.
+                _verdict = raster_verdict_input(_rd)
                 if extra_pdf_meta is None:
                     extra_pdf_meta = {}
                 extra_pdf_meta["raster_dimensions"] = {
@@ -1160,7 +1167,13 @@ def analyze_drawing_blind(
                     "unbound_tokens": _rd.get("unbound_tokens") or [],
                     "scale_calibration": _cal,
                     "evidence": _rd.get("evidence"),
+                    "verdict_input": _verdict,
                 }
+                if (_verdict.get("sheet") or {}).get("multi_part_suspected"):
+                    for _reason in _verdict.get("clarification_reasons") or []:
+                        _msg = f"Raster multi-part sheet: {_reason}."
+                        if _msg not in missing_info:
+                            missing_info.append(_msg)
                 for _d in _rd.get("dimensions") or []:
                     if not _d.get("low_confidence") and _d.get("confidence", 0) >= 0.6:
                         dims.append({

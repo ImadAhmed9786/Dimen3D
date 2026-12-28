@@ -123,18 +123,23 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
             ri = max(0.0, float(s.get("r_in", 0.0)))
             if ri >= ro - 1.5:
                 ri = max(0.0, ro - 3.0)
-            clean_segs.append((x0, x1, ri, ro))
+            # Phase 11: tapered/bevel segment ends (r_out0/r_out1, r_in0/r_in1)
+            ro0 = max(0.5, float(s.get("r_out0", ro)))
+            ro1 = max(0.5, float(s.get("r_out1", ro)))
+            ri0 = max(0.0, float(s.get("r_in0", ri)))
+            ri1 = max(0.0, float(s.get("r_in1", ri)))
+            clean_segs.append((x0, x1, ri, ro, ri0, ri1, ro0, ro1))
 
         if clean_segs:
             # Build closed half-section polygon around X axis in Plane.XY: outer forward, inner backward
-            outer_pts: List[Tuple[float, float]] = [(clean_segs[0][0], clean_segs[0][3])]
-            for x0, x1, _, ro in clean_segs:
-                outer_pts.append((x0, ro))
-                outer_pts.append((x1, ro))
+            outer_pts: List[Tuple[float, float]] = [(clean_segs[0][0], clean_segs[0][6])]
+            for x0, x1, _, ro, ri0, ri1, ro0, ro1 in clean_segs:
+                outer_pts.append((x0, ro0))
+                outer_pts.append((x1, ro1))
             inner_pts: List[Tuple[float, float]] = []
-            for x0, x1, ri, _ in reversed(clean_segs):
-                inner_pts.append((x1, ri))
-                inner_pts.append((x0, ri))
+            for x0, x1, ri, _, ri0, ri1, ro0, ro1 in reversed(clean_segs):
+                inner_pts.append((x1, ri1))
+                inner_pts.append((x0, ri0))
             # Remove consecutive duplicates
             raw_poly = outer_pts + inner_pts
             dedup: List[Tuple[float, float]] = []

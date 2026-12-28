@@ -30,6 +30,19 @@ per-view scale estimate with the same ±0.5% residual gate
 (``per_view_scale``).  ``parse_raster_dimensions`` returns these additively
 under ``views`` / ``view_pairing`` / ``per_view_scale``; existing keys and
 dimension fields are unchanged (each dimension gains a ``view_index``).
+
+Phase 11 (verdict-wiring prep): OCR tokens are ingested in the pipeline's own
+shape (``bbox_px`` dicts / ``x``-``y`` centres / OCR ``confidence`` — before
+this, every pipeline OCR token was unbound for lack of a ``bbox`` list);
+angle / chamfer / thread / holes-callout / fit-suffix tokens parse to their
+own kinds; ambiguous readings (Ø misread as a leading 0 or G, near-tie
+segment bindings, two values claiming one line) are flagged
+``low_confidence`` instead of being silently trusted; a single mega-view
+covering much of the sheet is flagged ``possibly_multi_part_merged`` (with a
+small-gap re-segmentation attempt) rather than reported as one confident
+view; and ``isolate_part_regions`` / ``raster_verdict_input`` package
+per-view bound dimensions, scales, part regions and honest
+``usable_for_verdict`` / ``clarification_reasons`` for the verdict path.
 """
 from __future__ import annotations
 
@@ -47,11 +60,32 @@ MAX_PLAUSIBLE_VALUE = 10000.0
 LOW_CONFIDENCE_BAR = 0.55
 SCALE_RESIDUAL_MAX = 0.005  # ±0.5%, same gate as the vector path
 
+_NUM = r"(\d+(?:[.,]\d+)?|\.\d+)"
 _TOKEN_RE = re.compile(
-    r"^\s*(?:(\d+)\s*[x×X]\s*)?"                # quantity, e.g. 4x
-    r"(Ø|ø|∅|⌀|DIA\.?|R)?\s*"                  # diameter / radius prefix
-    r"(\d+(?:[.,]\d+)?|\.\d+)"                  # the number itself
+    r"^\s*(?:(\d+)\s*[-x×X]\s*)?"               # quantity, e.g. 4x / 2-
+    r"(Ø|ø|∅|⌀|Φ|φ|DIA\.?|R|□)?\s*"             # diameter / radius / square
+    + _NUM +                                       # the number itself
     r"\s*(mm|cm|in|inch|\")?\s*$", re.IGNORECASE)
+_ANGLE_RE = re.compile(
+    r"^\s*(?:(\d+(?:[.,]\d+)?)\s*[x×X]\s*)?" + _NUM +
+    r"\s*(?:°|deg\.?|degrees?)\s*(?:±\s*" + _NUM + r"\s*°?)?\s*$",
+    re.IGNORECASE)
+_THREAD_RE = re.compile(
+    r"^\s*(?:(\d+)\s*[-x×X]\s*)?M\s*" + _NUM +
+    r"(?:\s*[x×X]\s*" + _NUM + r")?\s*$", re.IGNORECASE)
+_CHAMFER_RE = re.compile(
+    r"^\s*(?:CHAMFER\s*|C\s*)" + _NUM + r"\s*(mm)?\s*$", re.IGNORECASE)
+_HOLES_RE = re.compile(
+    r"^\s*(\d+)\s*(?:[-x×X]\s*)?HOLES?\s*(?:Ø|ø|∅|⌀|Φ|φ|0|G)?\s*"
+    + _NUM + r"\s*(mm|in|\")?\s*$", re.IGNORECASE)
+_FIT_RE = re.compile(
+    r"^\s*" + _NUM + r"\s*([A-Za-z]{1,2}\d{1,2})\s*$")
+_TOL_RE = re.compile(
+    r"^(.*?)\s*(?:±|\+/-)\s*" + _NUM + r"\s*$")
+# Ø misread by OCR as a leading 0 ("040") or G ("G10"): plausible diameter,
+# never a trustworthy plain linear value.
+_LEADING_ZERO_RE = re.compile(r"^\s*0(\d+(?:[.,]\d+)?)\s*(mm)?\s*$")
+_G_DIAM_RE = re.compile(r"^\s*G\s*" + _NUM + r"\s*(mm)?\s*$", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------
@@ -370,30 +404,172 @@ def _heads_at_ends(seg, heads) -> int:
 # --------------------------------------------------------------------------
 # token binding
 # --------------------------------------------------------------------------
-def _parse_token(tok: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-    text = str(tok.get("text") or "").strip()
-    m = _TOKEN_RE.match(text)
-    if not m:
-        return None
-    qty, prefix, number, unit = m.groups()
-    value = float(number.replace(",", "."))
-    kind = "linear"
-    if prefix:
-        kind = "radius" if prefix.upper() == "R" else "diameter"
-    bbox = tok.get("bbox")
+def _token_bbox(tok: Dict[str, Any]) -> Tuple[Optional[List[float]], str]:
+    """Token geometry in every shape the pipeline actually emits.
+
+    ``bbox`` [x0,y0,x1,y1] (tests / vector path), ``bbox_px``
+    {x,y,w,h} (RapidOCR + Tesseract via ocr_engine), a ``bbox`` dict of the
+    same shape, or bare ``x``/``y`` centre (vector PDF words, angled OCR
+    passes).  Centre-only geometry gets a nominal box and is reported as
+    such so binding confidence can be discounted — it is not invented
+    precision.
+    """
+    for key in ("bbox", "bbox_px"):
+        raw = tok.get(key)
+        if isinstance(raw, dict):
+            try:
+                x, y = float(raw["x"]), float(raw["y"])
+                w = float(raw.get("w", raw.get("width", 0)) or 0)
+                h = float(raw.get("h", raw.get("height", 0)) or 0)
+            except (KeyError, TypeError, ValueError):
+                continue
+            if w > 0 and h > 0:
+                return [x, y, x + w, y + h], key
+        elif raw is not None:
+            try:
+                box = [float(v) for v in raw]
+            except (TypeError, ValueError):
+                box = []
+            if len(box) == 4 and box[2] > box[0] and box[3] > box[1]:
+                return box, key
     try:
-        bbox = [float(v) for v in bbox] if bbox is not None else None
-        if bbox is not None and len(bbox) != 4:
-            bbox = None
+        cx, cy = float(tok["x"]), float(tok["y"])
+    except (KeyError, TypeError, ValueError):
+        return None, "none"
+    w = float(tok.get("w") or tok.get("width") or 44)
+    h = float(tok.get("h") or tok.get("height") or 18)
+    return [cx - w / 2.0, cy - h / 2.0, cx + w / 2.0, cy + h / 2.0], "center_only"
+
+
+def _token_ocr_confidence(tok: Dict[str, Any]) -> Optional[float]:
+    raw = tok.get("confidence", tok.get("ocr_confidence"))
+    try:
+        conf = float(raw)
     except (TypeError, ValueError):
-        bbox = None
-    return {"text": text, "value": value, "kind": kind,
-            "quantity": int(qty) if qty else 1,
-            "unit": unit.lower() if unit else None, "bbox": bbox}
+        return None
+    if conf > 1.0:  # Tesseract-style 0-100
+        conf /= 100.0
+    return max(0.0, min(1.0, conf)) if conf >= 0 else None
 
 
-def _bind(token, segs, heads) -> Optional[Tuple[Dict[str, Any], float, float]]:
-    """Best (segment, confidence, perp_distance) for a token, or None."""
+def _parse_token(tok: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Parse one OCR/vector token into a dimension candidate or None.
+
+    Kinds: linear, diameter, radius, angle, chamfer, thread.  Ambiguous
+    readings (Ø misread as leading 0 / G) keep their most plausible kind
+    but carry ``ambiguous=True`` + ``ambiguity_reason`` so every downstream
+    consumer must treat them as low-confidence.
+    """
+    text = str(tok.get("text") or "").strip()
+    if not text:
+        return None
+    bbox, bbox_source = _token_bbox(tok)
+    base: Dict[str, Any] = {
+        "text": text, "bbox": bbox, "bbox_source": bbox_source,
+        "ocr_confidence": _token_ocr_confidence(tok),
+        "ambiguous": False, "ambiguity_reason": None,
+        "quantity": 1, "unit": None, "fit": None, "tolerance": None,
+        "pitch": None, "square": False,
+    }
+
+    def num(raw: str) -> float:
+        return float(str(raw).replace(",", "."))
+
+    work = text
+    tol = _TOL_RE.match(work)
+    if tol and tol.group(1).strip():
+        work = tol.group(1).strip()
+        base["tolerance"] = num(tol.group(2))
+
+    m = _ANGLE_RE.match(work)
+    if m:
+        qty, value, _tol = m.groups()
+        # "2 x 45°" is a chamfer callout; a bare angle stays an angle.
+        kind = "chamfer" if qty else "angle"
+        return {**base, "value": num(value), "kind": kind, "unit": "deg",
+                "quantity": num(qty) if qty else 1}
+    m = _HOLES_RE.match(work.replace(" ", " ").strip()) or \
+        _HOLES_RE.match(re.sub(r"\s+", "", work))
+    if m:
+        qty, value, unit = m.groups()
+        return {**base, "value": num(value), "kind": "diameter",
+                "quantity": int(qty),
+                "unit": unit.lower() if unit else None}
+    m = _THREAD_RE.match(work)
+    if m:
+        qty, value, pitch = m.groups()
+        return {**base, "value": num(value), "kind": "thread",
+                "quantity": int(qty) if qty else 1,
+                "pitch": num(pitch) if pitch else None}
+    m = _CHAMFER_RE.match(work)
+    if m and re.search(r"[Cc]|CHAMFER", work):
+        value, unit = m.groups()
+        return {**base, "value": num(value), "kind": "chamfer",
+                "unit": unit.lower() if unit else None}
+    m = _LEADING_ZERO_RE.match(work)
+    if m:
+        value, unit = m.groups()
+        return {**base, "value": num(value), "kind": "diameter",
+                "unit": unit.lower() if unit else None,
+                "ambiguous": True,
+                "ambiguity_reason": "leading 0 may be a misread Ø; "
+                                    "diameter value is not certain"}
+    m = _G_DIAM_RE.match(work)
+    if m:
+        value, unit = m.groups()
+        return {**base, "value": num(value), "kind": "diameter",
+                "unit": unit.lower() if unit else None,
+                "ambiguous": True,
+                "ambiguity_reason": "leading G may be a misread Ø; "
+                                    "diameter value is not certain"}
+    m = _TOKEN_RE.match(work)
+    if m:
+        qty, prefix, number, unit = m.groups()
+        kind = "linear"
+        if prefix:
+            if prefix.upper() == "R":
+                kind = "radius"
+            elif prefix == "□":
+                base["square"] = True
+            else:
+                kind = "diameter"
+        quantity = int(qty) if qty else 1
+        if quantity > 12:
+            # "700-9" / "59x1" are OCR fusions, not 700-off quantities.
+            base["ambiguous"] = True
+            base["ambiguity_reason"] = (
+                f"quantity prefix {quantity} is implausible; token is "
+                "likely an OCR fusion/misread")
+        elif qty and kind == "linear" and num(number) in (30.0, 45.0, 60.0):
+            # "2x45" with the degree sign lost is a chamfer callout, not
+            # two 45mm lengths.
+            base["ambiguous"] = True
+            base["ambiguity_reason"] = (
+                f"'{text}' may be a chamfer angle callout with the "
+                "degree sign lost in OCR")
+        return {**base, "value": num(number), "kind": kind,
+                "quantity": quantity,
+                "unit": unit.lower() if unit else None}
+    m = _FIT_RE.match(work)
+    if m:
+        value, fit = m.groups()
+        # A fit suffix (36h7, 25H7) is a linear size with a tolerance
+        # class; require the class shape so prose like "3D" stays out.
+        if re.fullmatch(r"[A-Za-z]{1,2}\d{1,2}", fit) and \
+                fit.lower() not in ("d", "x"):
+            return {**base, "value": num(value), "kind": "linear",
+                    "fit": fit}
+    return None
+
+
+def _bind(token, segs, heads):
+    """Best (segment, confidence, perp_distance, runner_up_score) or None.
+
+    The runner-up score lets the caller flag near-tie bindings (two
+    plausible dimension lines) as low-confidence instead of silently
+    picking one.  OCR confidence, when present, discounts the geometric
+    score; centre-only token geometry is discounted further.
+    """
     if token["bbox"] is None:
         return None
     x0, y0, x1, y1 = token["bbox"]
@@ -401,6 +577,7 @@ def _bind(token, segs, heads) -> Optional[Tuple[Dict[str, Any], float, float]]:
     tok_h = max(8.0, y1 - y0)
     max_dist = max(70.0, 4.0 * tok_h)
     best = None
+    runner_up = 0.0
     for s in segs:
         ux, uy = s["x2"] - s["x1"], s["y2"] - s["y1"]
         norm = math.hypot(ux, uy) or 1.0
@@ -420,9 +597,22 @@ def _bind(token, segs, heads) -> Optional[Tuple[Dict[str, Any], float, float]]:
             score += 0.05
         elif (y1 - y0) > (x1 - x0) and s["orientation"] == "vertical":
             score += 0.05
+        score = min(0.98, score)
         if best is None or score > best[1]:
-            best = (s, min(0.98, score), perp)
-    return best
+            if best is not None:
+                runner_up = max(runner_up, best[1])
+            best = (s, score, perp)
+        else:
+            runner_up = max(runner_up, score)
+    if best is None:
+        return None
+    seg, conf, perp = best
+    ocr_conf = token.get("ocr_confidence")
+    if ocr_conf is not None:
+        conf *= 0.70 + 0.30 * float(ocr_conf)
+    if token.get("bbox_source") == "center_only":
+        conf *= 0.85
+    return seg, conf, perp, runner_up
 
 
 # --------------------------------------------------------------------------
@@ -565,7 +755,7 @@ def _long_line_fraction(crop) -> float:
     return float((long_mask & crop).sum()) / total
 
 
-def segment_raster_views(image_or_ink: Any,
+def _segment_raster_views_once(image_or_ink: Any,
                          merge_gap_px: Optional[float] = None) -> List[Dict[str, Any]]:
     """Segment a raster sheet into candidate view regions.
 
@@ -726,6 +916,15 @@ def segment_raster_views(image_or_ink: Any,
         if m["small_frac"] > 0.35:
             confidence -= 0.15
         confidence = max(0.05, min(0.97, confidence))
+        # A region covering a large share of the sheet is, on a detail
+        # sheet, almost certainly several parts/views merged through
+        # dimension/centre lines.  Never report it as one confident view.
+        possibly_merged = bool(
+            area_frac > 0.28
+            or (width > 0.65 * page_w and height > 0.25 * page_h)
+            or (height > 0.65 * page_h and width > 0.25 * page_w))
+        if possibly_merged:
+            confidence = min(confidence, 0.50)
         views.append({
             "view_index": -1,  # assigned after reading-order sort
             "bbox": [int(x0), int(y0), int(x1), int(y1)],
@@ -738,15 +937,74 @@ def segment_raster_views(image_or_ink: Any,
             "low_confidence": bool(confidence < LOW_CONFIDENCE_BAR),
             "long_line_fraction": round(m["long_line_fraction"], 3),
             "n_small_components": int(m["n_small"]),
+            "area_fraction": round(area_frac, 4),
+            "possibly_multi_part_merged": possibly_merged,
+            "segmentation_method": "ink_cluster",
             "evidence": [
                 f"ink cluster {width}x{height}px, density {density:.3f}, "
                 f"long-line fraction {m['long_line_fraction']:.2f}, "
-                f"{m['n_small']} glyph-sized components"],
+                f"{m['n_small']} glyph-sized components"]
+            + (["region covers "
+                f"{area_frac * 100:.0f}% of the sheet; multiple parts/views "
+                "may be merged through dimension/centre lines — part "
+                "isolation is NOT established"] if possibly_merged else []),
         })
     row_band = max(1.0, 0.20 * page_h)
     views.sort(key=lambda v: (int(v["cy"] // row_band), v["cx"]))
     for i, view in enumerate(views):
         view["view_index"] = i
+    return views
+
+
+def segment_raster_views(image_or_ink: Any,
+                         merge_gap_px: Optional[float] = None
+                         ) -> List[Dict[str, Any]]:
+    """Segment a raster sheet into candidate view regions.
+
+    Default-gap clustering first (see ``_segment_raster_views_once``).  If
+    that collapses the sheet into a single possibly-multi-part mega-view,
+    one retry at a much smaller merge gap is attempted; it is accepted
+    only when it yields at least two substantial regions, and those
+    regions are marked ``segmentation_method="small_gap_retry"`` with
+    capped confidence.  If the retry also fails, the mega-view is returned
+    flagged ``possibly_multi_part_merged`` / ``low_confidence`` — honest
+    non-isolation, never a confident single part.
+    """
+    views = _segment_raster_views_once(image_or_ink, merge_gap_px)
+    if merge_gap_px is not None or len(views) != 1 \
+            or not views[0].get("possibly_multi_part_merged"):
+        return views
+    try:
+        ink, _ev = _as_ink(image_or_ink)
+    except Exception:
+        return views
+    if ink is None or ink.ndim != 2:
+        return views
+    small_gap = max(6.0, 0.008 * float(min(ink.shape)))
+    retry = _segment_raster_views_once(ink, merge_gap_px=small_gap)
+    min_page_dim = float(min(ink.shape))
+    substantial = [
+        v for v in retry
+        if v.get("area_fraction", 0) >= 0.008
+        and min(v["width_px"], v["height_px"]) >= 0.06 * min_page_dim
+        and not (max(v["width_px"], v["height_px"])
+                 / max(1, min(v["width_px"], v["height_px"])) > 4.0
+                 and v.get("long_line_fraction", 0) > 0.7)]
+    if len(retry) >= 2 and len(substantial) >= 2:
+        for view in retry:
+            view["segmentation_method"] = "small_gap_retry"
+            view["confidence"] = round(min(view["confidence"], 0.65), 3)
+            view["low_confidence"] = bool(
+                view["confidence"] < LOW_CONFIDENCE_BAR
+                or view.get("possibly_multi_part_merged"))
+            view["evidence"] = list(view.get("evidence") or []) + [
+                "default-gap segmentation merged the sheet into one "
+                f"mega-view; small-gap ({small_gap:.0f}px) retry split it "
+                f"into {len(retry)} regions — boundaries are provisional"]
+        return retry
+    views[0]["evidence"] = list(views[0].get("evidence") or []) + [
+        f"small-gap ({small_gap:.0f}px) re-segmentation did not isolate "
+        "parts either; treat sheet as multi-part-unresolved"]
     return views
 
 
@@ -788,6 +1046,8 @@ def pair_dimensions_to_views(dimensions: Sequence[Dict[str, Any]],
             "value_mm_or_raw": dim.get("value_mm_or_raw",
                                        dim.get("value_mm", dim.get("value"))),
             "view_index": None, "distance_px": None, "inside_view": False,
+            "second_view_index": None, "second_distance_px": None,
+            "margin_px": None,
             "confidence": 0.0, "low_confidence": True, "reason": "",
         }
         anchor = _dim_anchor(dim)
@@ -821,6 +1081,11 @@ def pair_dimensions_to_views(dimensions: Sequence[Dict[str, Any]],
                 confidence = min(confidence, 0.45)
                 reasons.append(f"nearest view is {dist:.0f}px away "
                                f"(> {far_limit:.0f}px plausibility limit)")
+            if len(ranked) > 1:
+                entry["second_view_index"] = int(
+                    views[ranked[1][1]].get("view_index", ranked[1][1]))
+                entry["second_distance_px"] = round(ranked[1][0], 1)
+                entry["margin_px"] = round(ranked[1][0] - dist, 1)
             entry.update({
                 "view_index": int(view.get("view_index", best)),
                 "distance_px": round(dist, 1),
@@ -875,12 +1140,17 @@ def per_view_scale(dimensions: Sequence[Dict[str, Any]],
         view_index = int(view.get("view_index", i))
         evidence: List[str] = []
         candidates: List[float] = []
+        candidate_indices: List[int] = []
+        excluded_indices: List[int] = []
         n_excluded = 0
         for entry in by_view.get(view_index, []):
             dim = dimensions[entry["dimension_index"]]
-            if dim.get("kind") in ("diameter", "radius") \
+            if dim.get("kind") in ("diameter", "radius", "angle",
+                                   "chamfer", "thread") \
+                    or dim.get("ambiguous") \
                     or dim.get("low_confidence") or entry.get("low_confidence"):
                 n_excluded += 1
+                excluded_indices.append(int(entry["dimension_index"]))
                 continue
             value = dim.get("value_mm_or_raw",
                             dim.get("value_mm", dim.get("value")))
@@ -892,11 +1162,14 @@ def per_view_scale(dimensions: Sequence[Dict[str, Any]],
                 value, span = float(value), float(span)
             except (TypeError, ValueError):
                 n_excluded += 1
+                excluded_indices.append(int(entry["dimension_index"]))
                 continue
             if value > 0 and span > 0:
                 candidates.append(value / span)
+                candidate_indices.append(int(entry["dimension_index"]))
             else:
                 n_excluded += 1
+                excluded_indices.append(int(entry["dimension_index"]))
         if n_excluded:
             evidence.append(f"excluded {n_excluded} paired dimension(s) from "
                             "scale (diameter/radius leader, low-confidence "
@@ -904,11 +1177,14 @@ def per_view_scale(dimensions: Sequence[Dict[str, Any]],
 
         base = {"view_index": view_index, "bbox": view.get("bbox"),
                 "n": len(candidates),
-                "candidates": [round(c, 6) for c in candidates]}
+                "candidates": [round(c, 6) for c in candidates],
+                "dimension_indices": candidate_indices,
+                "excluded_dimension_indices": excluded_indices}
         if not candidates:
             results.append({**base, "mm_per_px": None, "residual": None,
                             "residual_pct": None, "residual_all_pct": None,
-                            "n_used": 0, "n_rejected_outliers": 0,
+                            "n_used": 0, "used_dimension_indices": [],
+                            "n_rejected_outliers": 0,
                             "rejected_candidates": [], "consistent": False,
                             "low_confidence": True,
                             "evidence": evidence + [
@@ -945,7 +1221,9 @@ def per_view_scale(dimensions: Sequence[Dict[str, Any]],
                             "paired dimensions disagree on scale")
         low = bool(len(used) < 2 or residual > SCALE_RESIDUAL_MAX
                    or rejected)
-        results.append({**base,
+        used_indices = [idx for idx, c in zip(candidate_indices, candidates)
+                        if c in used]
+        results.append({**base, "used_dimension_indices": used_indices,
                         "mm_per_px": median,
                         "residual": residual,
                         "residual_pct": round(residual * 100, 4),
@@ -960,6 +1238,244 @@ def per_view_scale(dimensions: Sequence[Dict[str, Any]],
 
 
 # --------------------------------------------------------------------------
+# Phase 11: multi-part isolation + verdict-ready packaging
+# --------------------------------------------------------------------------
+def _bbox_gap(a: Sequence[float], b: Sequence[float]) -> float:
+    dx = max(a[0] - b[2], b[0] - a[2], 0.0)
+    dy = max(a[1] - b[3], b[1] - a[3], 0.0)
+    return math.hypot(dx, dy)
+
+
+def isolate_part_regions(views: Sequence[Dict[str, Any]]
+                         ) -> List[Dict[str, Any]]:
+    """Group view regions into candidate part regions.
+
+    Views of one part sit close together (orthographic neighbours);
+    separate detail parts are separated by larger whitespace.  Views are
+    unioned when their bbox gap is at most ``max(48px, 0.30 * the smaller
+    view's larger side)``.  This is a heuristic grouping for the verdict
+    path, not proof of part identity: a region containing a
+    ``possibly_multi_part_merged`` mega-view, or formed by provisional
+    small-gap segmentation, is ``low_confidence`` with the reason named.
+    Returns [{part_index, view_indices, bbox, confidence,
+    low_confidence, reasons}] in reading order of first view.
+    """
+    views = list(views or [])
+    if not views:
+        return []
+    parent = list(range(len(views)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(views)):
+        for j in range(i + 1, len(views)):
+            a, b = views[i]["bbox"], views[j]["bbox"]
+            smaller = min(max(a[2] - a[0], a[3] - a[1]),
+                          max(b[2] - b[0], b[3] - b[1]))
+            if _bbox_gap(a, b) <= max(48.0, 0.30 * smaller):
+                parent[find(j)] = find(i)
+    groups: Dict[int, List[int]] = {}
+    for i in range(len(views)):
+        groups.setdefault(find(i), []).append(i)
+
+    regions: List[Dict[str, Any]] = []
+    for members in sorted(groups.values(), key=lambda ms: ms[0]):
+        boxes = [views[i]["bbox"] for i in members]
+        bbox = [min(b[0] for b in boxes), min(b[1] for b in boxes),
+                max(b[2] for b in boxes), max(b[3] for b in boxes)]
+        reasons: List[str] = []
+        low = False
+        if any(views[i].get("possibly_multi_part_merged") for i in members):
+            low = True
+            reasons.append("contains a possibly-multi-part merged "
+                           "mega-view; parts inside it are not isolated")
+        if any(views[i].get("segmentation_method") == "small_gap_retry"
+               for i in members):
+            low = True
+            reasons.append("view boundaries from provisional small-gap "
+                           "re-segmentation")
+        if any(views[i].get("low_confidence") for i in members):
+            low = True
+            reasons.append("contains a low-confidence view region")
+        confidence = min(float(views[i].get("confidence", 0.5))
+                         for i in members)
+        if low:
+            confidence = min(confidence, 0.50)
+        regions.append({
+            "part_index": len(regions),
+            "view_indices": [int(views[i].get("view_index", i))
+                             for i in members],
+            "bbox": [int(v) for v in bbox],
+            "confidence": round(confidence, 3),
+            "low_confidence": bool(low),
+            "reasons": reasons,
+        })
+    return regions
+
+
+def raster_verdict_input(parse_result: Dict[str, Any]) -> Dict[str, Any]:
+    """Package a ``parse_raster_dimensions`` result for the verdict path.
+
+    Per view: its bound dimensions (each with binding + pairing confidence
+    and a strict ``usable_for_verdict`` flag), its per-view scale, its part
+    region, and named reasons when the view is not verdict-usable.  A
+    dimension is usable only when binding and pairing are both confident,
+    the reading is unambiguous, and its kind carries a length/diameter/
+    radius.  A view is usable only when the view itself is confident, it
+    has >=2 usable dimensions, and its scale is consistent (n>=2 within
+    the ±0.5% residual gate, no rejected outliers).  ``verdict_ready`` is
+    the strict sheet-level flag: exactly one isolated part region, not
+    low-confidence, with at least one usable view.  Anything else yields
+    ``clarification_reasons`` naming exactly what blocks a verdict — the
+    coordinator should surface those as NEEDS CLARIFICATION rather than
+    reconstructing from un-isolated multi-part geometry.
+    """
+    result = parse_result or {}
+    dimensions = list(result.get("dimensions") or [])
+    views = list(result.get("views") or [])
+    pairing = list(result.get("view_pairing") or [])
+    scales = list(result.get("per_view_scale") or [])
+    if views and not pairing:
+        pairing = pair_dimensions_to_views(dimensions, views)
+    if views and not scales:
+        scales = per_view_scale(dimensions, views, pairing)
+    part_regions = isolate_part_regions(views)
+    part_of_view: Dict[int, int] = {}
+    for region in part_regions:
+        for vi in region["view_indices"]:
+            part_of_view[vi] = region["part_index"]
+    scale_of_view = {int(s.get("view_index", i)): s
+                     for i, s in enumerate(scales)}
+    pair_of_dim = {int(e.get("dimension_index", i)): e
+                   for i, e in enumerate(pairing)}
+
+    view_entries: List[Dict[str, Any]] = []
+    n_usable_dims = 0
+    for i, view in enumerate(views):
+        view_index = int(view.get("view_index", i))
+        dim_entries: List[Dict[str, Any]] = []
+        for idx, dim in enumerate(dimensions):
+            entry = pair_of_dim.get(idx, {})
+            if entry.get("view_index") != view_index:
+                continue
+            reasons = []
+            if dim.get("low_confidence"):
+                reasons.append("low-confidence dimension binding")
+            if entry.get("low_confidence"):
+                reasons.append("low-confidence view pairing: "
+                               + str(entry.get("reason") or ""))
+            if dim.get("ambiguous"):
+                reasons.append("ambiguous reading: "
+                               + str(dim.get("ambiguity_reason") or ""))
+            if dim.get("kind") not in ("linear", "diameter", "radius"):
+                reasons.append(f"kind {dim.get('kind')!r} is not a "
+                               "verdict length/diameter")
+            scale0 = scale_of_view.get(view_index) or {}
+            if dim.get("kind") == "linear" and scale0.get("mm_per_px") \
+                    and scale0.get("n", 0) >= 3 and dim.get("span_px"):
+                implied = float(dim["value_mm_or_raw"]) / float(
+                    dim["span_px"])
+                deviation = abs(implied - scale0["mm_per_px"]) \
+                    / scale0["mm_per_px"]
+                if deviation > 0.05:
+                    reasons.append(
+                        f"implied scale deviates {deviation * 100:.0f}% "
+                        "from per-view median (possible OCR misread, "
+                        "e.g. Ø read as a digit)")
+            usable = not reasons
+            n_usable_dims += int(usable)
+            dim_entries.append({
+                "dimension_index": idx,
+                "text": dim.get("text"),
+                "value_mm_or_raw": dim.get("value_mm_or_raw"),
+                "kind": dim.get("kind"),
+                "quantity": dim.get("quantity", 1),
+                "unit": dim.get("unit"),
+                "span_px": dim.get("span_px"),
+                "binding_confidence": dim.get("confidence"),
+                "pairing_confidence": entry.get("confidence"),
+                "usable_for_verdict": usable,
+                "reasons": reasons,
+            })
+        scale = scale_of_view.get(view_index)
+        view_reasons: List[str] = []
+        if view.get("low_confidence"):
+            view_reasons.append("low-confidence view region")
+        if view.get("possibly_multi_part_merged"):
+            view_reasons.append("possibly multi-part merged mega-view; "
+                                "part isolation not established")
+        n_usable = sum(1 for d in dim_entries if d["usable_for_verdict"])
+        if n_usable < 2:
+            view_reasons.append(f"only {n_usable} usable bound "
+                                "dimension(s); >=2 required")
+        if not scale or not scale.get("consistent"):
+            detail = "; ".join((scale or {}).get("evidence") or []) \
+                or "no per-view scale"
+            view_reasons.append("per-view scale not consistent: " + detail)
+        view_entries.append({
+            "view_index": view_index,
+            "part_index": part_of_view.get(view_index),
+            "bbox": view.get("bbox"),
+            "confidence": view.get("confidence"),
+            "low_confidence": bool(view.get("low_confidence")),
+            "possibly_multi_part_merged": bool(
+                view.get("possibly_multi_part_merged")),
+            "scale": scale,
+            "dimensions": dim_entries,
+            "n_dimensions": len(dim_entries),
+            "n_usable_dimensions": n_usable,
+            "usable_for_verdict": not view_reasons,
+            "reasons": view_reasons,
+        })
+
+    clarification: List[str] = []
+    if not views:
+        clarification.append("no raster view regions segmented")
+    if len(part_regions) > 1:
+        clarification.append(
+            f"{len(part_regions)} candidate part regions on one sheet; "
+            "select/isolate one part before reconstruction")
+    for region in part_regions:
+        if region["low_confidence"]:
+            clarification.append(
+                f"part region {region['part_index']} isolation "
+                "low-confidence: " + "; ".join(region["reasons"]))
+    if views and not any(v["usable_for_verdict"] for v in view_entries):
+        clarification.append("no view has >=2 usable bound dimensions "
+                             "with a consistent per-view scale")
+    unbound = list(result.get("unbound_tokens") or [])
+    if unbound:
+        clarification.append(f"{len(unbound)} numeric OCR token(s) could "
+                             "not be bound to a dimension line")
+    verdict_ready = bool(
+        len(part_regions) == 1 and not part_regions[0]["low_confidence"]
+        and any(v["usable_for_verdict"] for v in view_entries))
+    return {
+        "views": view_entries,
+        "part_regions": part_regions,
+        "unbound_tokens": unbound,
+        "sheet": {
+            "n_views": len(views),
+            "n_part_regions": len(part_regions),
+            "n_dimensions": len(dimensions),
+            "n_usable_dimensions": n_usable_dims,
+            "n_unbound_tokens": len(unbound),
+            "multi_part_suspected": bool(
+                len(part_regions) > 1
+                or any(v.get("possibly_multi_part_merged") for v in views)),
+            "isolation_low_confidence": bool(
+                any(r["low_confidence"] for r in part_regions)),
+        },
+        "verdict_ready": verdict_ready,
+        "clarification_reasons": clarification,
+    }
+
+
+# --------------------------------------------------------------------------
 # public API
 # --------------------------------------------------------------------------
 def parse_raster_dimensions(
@@ -970,18 +1486,21 @@ def parse_raster_dimensions(
 
     Returns {dimensions, lines_detected, arrowheads_detected, lines,
     arrowheads, unbound_tokens, evidence, views, view_pairing,
-    per_view_scale}.  Each dimension:
+    per_view_scale, part_regions, verdict_input}.  Each dimension:
     {value_mm_or_raw, text, bbox, line_bbox, orientation, confidence,
-     low_confidence, kind, quantity, unit, span_px, arrowheads_at_ends,
-     view_index}.  ``views`` / ``view_pairing`` / ``per_view_scale`` are the
-    Phase 10 additive keys (see ``segment_raster_views`` /
-    ``pair_dimensions_to_views`` / ``per_view_scale``).
+     low_confidence, low_confidence_reasons, kind, quantity, unit, span_px,
+     arrowheads_at_ends, view_index, part_index, pairing_confidence,
+     ocr_confidence, ambiguous}.  Tokens may carry ``bbox`` [x0,y0,x1,y1],
+    ``bbox_px`` {x,y,w,h} (ocr_engine shape), or ``x``/``y`` centre.
+    ``part_regions`` / ``verdict_input`` are the Phase 11 additive keys
+    (see ``isolate_part_regions`` / ``raster_verdict_input``).
     """
     evidence: List[str] = []
     empty = {"dimensions": [], "lines_detected": 0, "arrowheads_detected": 0,
              "lines": [], "arrowheads": [], "unbound_tokens": [],
              "evidence": evidence, "views": [], "view_pairing": [],
-             "per_view_scale": []}
+             "per_view_scale": [], "part_regions": [],
+             "verdict_input": None}
     try:
         gray, load_ev = _load_gray(image_path_or_array)
     except Exception as exc:  # numpy/PIL missing etc. — honest empty
@@ -1018,6 +1537,7 @@ def parse_raster_dimensions(
     dimensions: List[Dict[str, Any]] = []
     unbound: List[Dict[str, Any]] = []
     n_non_numeric = 0
+    parsed_tokens: List[Dict[str, Any]] = []
     for tok in ocr_tokens or []:
         if not isinstance(tok, dict):
             n_non_numeric += 1
@@ -1026,6 +1546,38 @@ def parse_raster_dimensions(
         if parsed is None:
             n_non_numeric += 1
             continue
+        parsed_tokens.append(parsed)
+    # Multi-pass OCR + vector text can report the same token twice at the
+    # same place; keep the highest-OCR-confidence copy, count the rest.
+    deduped: List[Dict[str, Any]] = []
+    n_dupes = 0
+    for parsed in parsed_tokens:
+        dupe_at = None
+        if parsed["bbox"]:
+            cx = (parsed["bbox"][0] + parsed["bbox"][2]) / 2.0
+            cy = (parsed["bbox"][1] + parsed["bbox"][3]) / 2.0
+            for i, kept in enumerate(deduped):
+                if kept["kind"] != parsed["kind"] \
+                        or kept["value"] != parsed["value"] \
+                        or not kept["bbox"]:
+                    continue
+                kx = (kept["bbox"][0] + kept["bbox"][2]) / 2.0
+                ky = (kept["bbox"][1] + kept["bbox"][3]) / 2.0
+                if math.hypot(cx - kx, cy - ky) <= 14.0:
+                    dupe_at = i
+                    break
+        if dupe_at is None:
+            deduped.append(parsed)
+        else:
+            n_dupes += 1
+            if (parsed.get("ocr_confidence") or 0) > \
+                    (deduped[dupe_at].get("ocr_confidence") or 0):
+                deduped[dupe_at] = parsed
+    if n_dupes:
+        evidence.append(f"dropped {n_dupes} duplicate numeric token(s) "
+                        "at the same location (kept highest OCR "
+                        "confidence)")
+    for parsed in deduped:
         if not (0 < parsed["value"] <= MAX_PLAUSIBLE_VALUE):
             unbound.append({**parsed, "reason":
                             f"implausible value {parsed['value']} "
@@ -1038,7 +1590,24 @@ def parse_raster_dimensions(
                             "no dimension line within binding distance"
                             if parsed["bbox"] else "token has no bbox"})
             continue
-        seg, conf, perp = bound
+        seg, conf, perp, runner_up = bound
+        reasons: List[str] = []
+        if conf < LOW_CONFIDENCE_BAR:
+            reasons.append(f"binding confidence {conf:.2f} below "
+                           f"{LOW_CONFIDENCE_BAR} bar")
+        if perp > 40:
+            reasons.append(f"token {perp:.0f}px from dimension line")
+        if runner_up >= conf - 0.08 and runner_up >= LOW_CONFIDENCE_BAR:
+            reasons.append("near-tie between two plausible dimension "
+                           f"lines (scores {conf:.2f} vs {runner_up:.2f})")
+            conf = min(conf, 0.50)
+        if parsed.get("ambiguous"):
+            reasons.append(str(parsed.get("ambiguity_reason")))
+        ocr_conf = parsed.get("ocr_confidence")
+        if ocr_conf is not None and ocr_conf < 0.60:
+            reasons.append(f"OCR confidence {ocr_conf:.2f} is low")
+        if parsed.get("bbox_source") == "center_only":
+            reasons.append("token geometry is centre-only (no bbox)")
         dimensions.append({
             "value_mm_or_raw": parsed["value"],
             "text": parsed["text"],
@@ -1046,14 +1615,39 @@ def parse_raster_dimensions(
             "line_bbox": [round(v, 1) for v in seg["bbox"]],
             "orientation": seg["orientation"],
             "confidence": round(conf, 3),
-            "low_confidence": bool(conf < LOW_CONFIDENCE_BAR or perp > 40),
+            "low_confidence": bool(reasons),
+            "low_confidence_reasons": reasons,
             "kind": parsed["kind"],
             "quantity": parsed["quantity"],
             "unit": parsed["unit"],
+            "fit": parsed.get("fit"),
+            "tolerance": parsed.get("tolerance"),
+            "pitch": parsed.get("pitch"),
+            "square": bool(parsed.get("square")),
+            "ambiguous": bool(parsed.get("ambiguous")),
+            "ambiguity_reason": parsed.get("ambiguity_reason"),
+            "ocr_confidence": ocr_conf,
+            "bbox_source": parsed.get("bbox_source"),
             "span_px": seg["length_px"],
             "arrowheads_at_ends": _heads_at_ends(seg, heads),
             "token_line_distance_px": round(perp, 1),
+            "runner_up_binding_score": round(runner_up, 3),
         })
+    # Two different values claiming the same dimension line: neither is
+    # trustworthy until a human/coordinator resolves the conflict.
+    by_line: Dict[Tuple[float, ...], List[Dict[str, Any]]] = {}
+    for dim in dimensions:
+        by_line.setdefault(tuple(dim["line_bbox"]), []).append(dim)
+    for line_dims in by_line.values():
+        values = {round(d["value_mm_or_raw"], 3) for d in line_dims}
+        if len(line_dims) > 1 and len(values) > 1:
+            for dim in line_dims:
+                dim["low_confidence"] = True
+                dim["low_confidence_reasons"].append(
+                    "conflicting values "
+                    f"{sorted(values)} bound to the same dimension line")
+            evidence.append("conflicting dimension values on one line: "
+                            f"{sorted(values)} (all flagged)")
     if n_non_numeric:
         evidence.append(f"ignored {n_non_numeric} non-numeric OCR tokens")
     if unbound:
@@ -1068,12 +1662,20 @@ def parse_raster_dimensions(
     views: List[Dict[str, Any]] = []
     view_pairing: List[Dict[str, Any]] = []
     view_scales: List[Dict[str, Any]] = []
+    part_regions: List[Dict[str, Any]] = []
     try:
         views = segment_raster_views(ink)
         view_pairing = pair_dimensions_to_views(dimensions, views)
         view_scales = per_view_scale(dimensions, views, view_pairing)
+        part_regions = isolate_part_regions(views)
+        part_of_view = {vi: region["part_index"]
+                        for region in part_regions
+                        for vi in region["view_indices"]}
         for dim, entry in zip(dimensions, view_pairing):
             dim["view_index"] = entry["view_index"]
+            dim["part_index"] = part_of_view.get(entry["view_index"])
+            dim["pairing_confidence"] = entry["confidence"]
+            dim["pairing_low_confidence"] = entry["low_confidence"]
         evidence.append(f"{len(views)} raster view region(s) segmented; "
                         f"{sum(1 for s in view_scales if s['low_confidence'])}"
                         f"/{len(view_scales)} per-view scale(s) "
@@ -1082,14 +1684,24 @@ def parse_raster_dimensions(
         evidence.append(f"view segmentation/pairing failed: {exc}")
         for dim in dimensions:
             dim.setdefault("view_index", None)
+            dim.setdefault("part_index", None)
+            dim.setdefault("pairing_confidence", None)
+            dim.setdefault("pairing_low_confidence", True)
 
-    return {"dimensions": dimensions,
+    result = {"dimensions": dimensions,
             "lines_detected": len(segs),
             "arrowheads_detected": len(heads),
             "lines": segs, "arrowheads": heads,
             "unbound_tokens": unbound, "evidence": evidence,
             "views": views, "view_pairing": view_pairing,
-            "per_view_scale": view_scales}
+            "per_view_scale": view_scales,
+            "part_regions": part_regions}
+    try:
+        result["verdict_input"] = raster_verdict_input(result)
+    except Exception as exc:
+        evidence.append(f"verdict-input packaging failed: {exc}")
+        result["verdict_input"] = None
+    return result
 
 
 def calibrate_scale(
@@ -1111,7 +1723,8 @@ def calibrate_scale(
     evidence: List[str] = []
     candidates: List[float] = []
     for d in dimensions or []:
-        if d.get("kind") in ("diameter", "radius"):
+        if d.get("kind") in ("diameter", "radius", "angle", "chamfer",
+                             "thread") or d.get("ambiguous"):
             continue
         value = d.get("value_mm_or_raw", d.get("value_mm", d.get("value")))
         span = d.get("span_px") or d.get("length_px")

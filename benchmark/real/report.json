@@ -1,7 +1,7 @@
 {
   "summary": {
     "staged_count": 23,
-    "elapsed_s": 195.1,
+    "elapsed_s": 192.2,
     "overall": {
       "count": 23,
       "VERIFIED": 5,
@@ -118,7 +118,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 9.82,
+      "elapsed_s": 8.67,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -184,7 +184,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/l-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 7.83,
+      "elapsed_s": 6.4,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -248,7 +248,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/stepped-shaft-keyway-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 6.03,
+      "elapsed_s": 5.7,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -319,7 +319,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flanged-bushing-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.89,
+      "elapsed_s": 5.92,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -385,7 +385,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/electronics-enclosure-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.43,
+      "elapsed_s": 8.91,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -452,7 +452,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/formed-u-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.54,
+      "elapsed_s": 7.91,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -520,7 +520,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/welded-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.17,
+      "elapsed_s": 5.16,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -587,14 +587,14 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.34,
+      "elapsed_s": 3.57,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)"
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -608,7 +608,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.83,
+      "elapsed_s": 1.86,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -617,7 +617,7 @@
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
       "unconsumed_callouts_count": 3,
@@ -632,14 +632,14 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.74,
+      "elapsed_s": 2.65,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)"
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -653,7 +653,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.88,
+      "elapsed_s": 2.69,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -661,7 +661,7 @@
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)"
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -675,14 +675,14 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.3,
+      "elapsed_s": 2.23,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)"
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -696,7 +696,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.91,
+      "elapsed_s": 1.8,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -707,7 +707,7 @@
       ],
       "missing_information": [
         "Linear dim '120' (120.00 mm) is a scale outlier in view 'front': ratio deviates 0.84% from view median (measured 119.00 mm, \u0394=1.00 mm); excluded from scale calibration.",
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "1 unclassified annotation(s) require engineer review: '1,3'.",
         "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
@@ -723,7 +723,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.98,
+      "elapsed_s": 1.84,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -735,7 +735,7 @@
       "missing_information": [
         "Linear dim '50' (50.00 mm) is a scale outlier in view 'top': ratio deviates 66.67% from view median (measured 30.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
         "Linear dim '30' (30.00 mm) is a scale outlier in view 'top': ratio deviates 40.00% from view median (measured 50.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "1 unclassified annotation(s) require engineer review: 'A-A'.",
         "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
@@ -751,14 +751,14 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.74,
+      "elapsed_s": 3.65,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)"
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -772,7 +772,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.73,
+      "elapsed_s": 2.63,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -784,7 +784,7 @@
       "missing_information": [
         "Linear dim '130' (130.00 mm) is a scale outlier in view 'top': ratio deviates 18.18% from view median (measured 110.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
         "Linear dim '110' (110.00 mm) is a scale outlier in view 'top': ratio deviates 15.38% from view median (measured 130.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
       "unconsumed_callouts_count": 8,
@@ -799,7 +799,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.73,
+      "elapsed_s": 1.76,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -808,7 +808,7 @@
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+        "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
       "unconsumed_callouts_count": 2,
@@ -823,7 +823,7 @@
       "source_url_or_ref": "https://dcc-lho.ligo.org/public/0098/D1201528/001/D1201528-v1.PDF",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.51,
+      "elapsed_s": 2.53,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -833,7 +833,7 @@
       ],
       "missing_information": [
         "Multi-part assembly drawing detected (not a single part). Separate individual part drawings are required.",
-        "8 unclassified annotation(s) require engineer review: 'v1 DEC 05', '2012', '-01', '-02', 'X-002'.",
+        "5 unclassified annotation(s) require engineer review: '-01', '-02', 'X-002', 'X-003,', 'D1201528_IR'.",
         "Parametric drawing: dimensions are symbols (B, v1) keyed to a size table. Select a variant row to bind dimensions: APPROVAL, row-2."
       ],
       "unconsumed_callouts_count": 0,
@@ -848,7 +848,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 22.5,
+      "elapsed_s": 23.77,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -864,7 +864,9 @@
         "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
         "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
         "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
       ],
       "unconsumed_callouts_count": 0,
       "error": null
@@ -878,7 +880,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 28.87,
+      "elapsed_s": 27.07,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -895,6 +897,9 @@
         "Primary length or outer diameter not explicitly tagged.",
         "Part thickness / height not explicitly tagged.",
         "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+        "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line.",
         "Scale calibration residual 47.16% exceeds \u00b10.5% tolerance (sx=3.49624, sy=1.84726 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
         "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
       ],
@@ -910,7 +915,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 24.47,
+      "elapsed_s": 24.75,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -924,9 +929,11 @@
       "missing_information": [
         "Part thickness / height not explicitly tagged.",
         "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
         "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
       ],
-      "unconsumed_callouts_count": 9,
+      "unconsumed_callouts_count": 12,
       "error": null
     },
     {
@@ -938,7 +945,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 24.17,
+      "elapsed_s": 24.67,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -953,9 +960,12 @@
         "Primary length or outer diameter not explicitly tagged.",
         "Part thickness / height not explicitly tagged.",
         "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+        "Raster multi-part sheet: part region 1 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
         "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
       ],
-      "unconsumed_callouts_count": 4,
+      "unconsumed_callouts_count": 7,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
@@ -1014,7 +1024,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 15.67,
+      "elapsed_s": 16.02,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -1030,7 +1040,9 @@
         "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
         "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
         "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+        "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
       ],
       "unconsumed_callouts_count": 0,
       "error": null

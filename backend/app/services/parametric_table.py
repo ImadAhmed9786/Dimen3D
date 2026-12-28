@@ -109,8 +109,15 @@ def symbol_of(token: str) -> Optional[str]:
     Accepts "D", "d1", "tf", "ØD", and fit-headed symbols "dH7" -> "d"
     (the fit class is a tolerance note on that symbol). Rejects units,
     words, numbers and model codes.
+
+    Phase 11: footnote-marked symbols ("AP∗", "U∗1") denote the bare
+    symbol; Greek angle symbols ("θ", "Wθ") are symbols too. Garbled
+    variant/header rows on SMC-style sheets carry both.
     """
     t = _clean(token)
+    t = re.sub(r"[∗*]\d*$", "", t)
+    if re.fullmatch(r"[A-Za-z]?[θφ°]", t) and t != "°":
+        return t
     fit = parse_fit_symbol(t)
     if fit and fit["symbolic"]:
         return str(fit["nominal"])
@@ -153,6 +160,23 @@ def numeric_value(token: str) -> Optional[float]:
     if m and int(m.group(2)) != 0:
         return int(m.group(1)) / int(m.group(2))
     return None
+
+
+_LIST_CELL_RE = re.compile(
+    r"^\d+(?:\.\d+)?(?:\s*[,·]\s*\d+(?:\.\d+)?)+$"
+)
+
+
+def is_range_or_list_cell(token: str) -> bool:
+    """Range ("15~32") or list ("9,10") table cell.
+
+    Phase 11: such cells are table-data evidence for row acceptance
+    (Misumi-style variant rows are mostly ranges/lists and were being
+    dropped as non-data), but they must never bind as a single value —
+    they are recorded as non-binding cells on the variant instead.
+    """
+    t = token.strip().strip("†*")
+    return bool(_RANGE_RE.match(t) or _LIST_CELL_RE.match(t))
 
 
 def _is_unit_token(token: str) -> Optional[str]:
@@ -273,7 +297,9 @@ def _parse_table(rows: list[dict[str, Any]], header_idx: int) -> Optional[dict[s
         row = rows[idx]
         units = [(c, _is_unit_token(c["text"])) for c in row["cells"]]
         units = [(c, u) for c, u in units if u]
-        numeric_cells = [c for c in row["cells"] if numeric_value(c["text"]) is not None]
+        numeric_cells = [c for c in row["cells"]
+                         if numeric_value(c["text"]) is not None
+                         or is_range_or_list_cell(c["text"])]
         tol_like = any(c["text"].startswith(("+", "±")) for c in row["cells"])
         if units and len(numeric_cells) <= len(units):
             by_symbol: dict[str, list[tuple[float, str]]] = {}
@@ -351,24 +377,40 @@ def _parse_table(rows: list[dict[str, Any]], header_idx: int) -> Optional[dict[s
                 values[sym] = (dev, v)
         deviations.extend(dev for dev, _ in values.values())
         values = {sym: v for sym, (dev, v) in values.items()}
-        if len(values) < min_numeric:
+        # Phase 11: range/list cells count as data evidence for row
+        # acceptance but never bind; record them as non-binding cells.
+        non_binding: dict[str, str] = {}
+        for c in row["cells"]:
+            if not is_range_or_list_cell(c["text"]):
+                continue
+            sym = min(symbols, key=lambda s_: abs(bind_x[s_] - c["cx"]))
+            if abs(bind_x[sym] - c["cx"]) <= tol and sym not in values:
+                non_binding.setdefault(sym, c["text"].strip())
+        if not values or len(values) + len(non_binding) < min_numeric:
             misses += 1
             continue
         misses = 0
         label_cells = [c["text"] for c in row["cells"]
                        if c["cx"] < first_col_x - tol / 2
-                       and numeric_value(c["text"]) is None]
+                       and numeric_value(c["text"]) is None
+                       and not is_range_or_list_cell(c["text"])
+                       and c["text"].strip() not in ("—", "–", "-", "∗", "*")
+                       and not re.fullmatch(r"[\ue000-\uf8ff\ufffd\s—–-]+",
+                                            c["text"].strip())]
         label = " ".join(label_cells).strip()
         vid = label_cells[0] if label_cells else f"row-{len(variants) + 1}"
         if vid in used_ids:
             vid = f"{vid}#{len(variants) + 1}"
         used_ids.add(vid)
         table_cells.extend(row["cells"])
-        variants.append({
+        variant: dict[str, Any] = {
             "id": vid,
             "label": label or vid,
             "values": {s: values[s] for s in symbols if s in values},
-        })
+        }
+        if non_binding:
+            variant["non_binding_cells"] = non_binding
+        variants.append(variant)
 
     if not variants:
         return None

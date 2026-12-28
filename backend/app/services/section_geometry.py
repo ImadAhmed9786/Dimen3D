@@ -528,3 +528,557 @@ def correlate_orthographic_extents(
         "d_over_w": round(depth_px / fw, 3) if (fw and depth_px and fw > 0) else None,
         "inconsistencies": discrepancies,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 11: angled-edge (bevel / chamfer / taper) extraction + silhouette
+# ---------------------------------------------------------------------------
+# A weld bevel is an angled edge at the axial end of a revolved profile:
+# e.g. a 37.5° bevel (angle measured from the end-face plane, ASME B16.25
+# style; 52.5° from the axis) with a short root face.  Stepped
+# (x0, x1, r_in, r_out) segments smear such an edge across one band, so
+# detection accepts three evidence shapes, in decreasing strength:
+#   1. profile polyline points [(x, r), ...] (outer and/or inner),
+#   2. explicit edges [(x1, r1, x2, r2), ...] in mm (e.g. transformed
+#      vector-PDF section edges),
+#   3. stepped segments (monotonic staircase run = smeared angled edge),
+# plus explicit angle dimensions, which are matched against BOTH angle
+# conventions (from-face and from-axis) and recorded with the convention
+# that matched.  Nothing here changes any verifier threshold; the spec
+# dicts are builder-ready evidence with honest confidence flags.
+
+def _profile_parts(profile: Any) -> Dict[str, Any]:
+    """Normalize profile inputs to segments / polylines / edges."""
+    parts: Dict[str, Any] = {"segments": [], "outer_points": [],
+                             "inner_points": [], "edges": []}
+    if profile is None:
+        return parts
+    if isinstance(profile, dict):
+        parts["segments"] = list(profile.get("segments") or [])
+        for key, dest in (("outer_profile", "outer_points"),
+                          ("outer_points", "outer_points"),
+                          ("profile_points", "outer_points"),
+                          ("inner_profile", "inner_points"),
+                          ("inner_points", "inner_points")):
+            if profile.get(key):
+                parts[dest] = [tuple(map(float, pt[:2]))
+                               for pt in profile[key]]
+        for edge in profile.get("edges") or []:
+            parts["edges"].append(tuple(map(float, edge[:4])))
+        return parts
+    items = list(profile)
+    if items and isinstance(items[0], dict):
+        parts["segments"] = items
+    elif items and len(items[0]) == 4:
+        parts["edges"] = [tuple(map(float, e[:4])) for e in items]
+    elif items and len(items[0]) == 2:
+        parts["outer_points"] = [tuple(map(float, pt[:2])) for pt in items]
+    return parts
+
+
+def _explicit_angle_dims(explicit_dims: Optional[List[Dict[str, Any]]]
+                         ) -> List[Dict[str, Any]]:
+    """Angle dimensions from explicit dim dicts (kind/unit/text evidence)."""
+    out = []
+    for dim in explicit_dims or []:
+        if not isinstance(dim, dict):
+            continue
+        value = dim.get("value", dim.get("value_mm_or_raw"))
+        text = str(dim.get("text") or dim.get("label") or "")
+        is_angle = (dim.get("kind") == "angle"
+                    or dim.get("unit") in ("deg", "degree", "degrees", "°")
+                    or "°" in text)
+        if not is_angle:
+            continue
+        try:
+            angle = float(value)
+        except (TypeError, ValueError):
+            continue
+        if 0.0 < angle < 90.0:
+            out.append({"angle_deg": angle, "text": text,
+                        "confidence": float(dim.get("confidence", 0.8))})
+    return out
+
+
+def _angled_edge_candidates(parts: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Raw angled edges {x_start, x_end, r_start, r_end, surface, source}."""
+    candidates: List[Dict[str, Any]] = []
+
+    def add(x1, r1, x2, r2, surface, source):
+        if abs(x2 - x1) < 0.2 or abs(r2 - r1) < 0.2:
+            return  # axial or radial edge, not angled
+        candidates.append({"x_start": float(x1), "x_end": float(x2),
+                           "r_start": float(r1), "r_end": float(r2),
+                           "surface": surface, "source": source})
+
+    for surface, points in (("outer", parts["outer_points"]),
+                            ("inner", parts["inner_points"])):
+        for (x1, r1), (x2, r2) in zip(points, points[1:]):
+            add(x1, r1, x2, r2, surface, "profile_polyline")
+    for x1, r1, x2, r2 in parts["edges"]:
+        add(x1, r1, x2, r2, "outer", "explicit_edge")
+
+    # Stepped segments: a monotonic staircase in r_out (or r_in) across
+    # >=3 segments is a smeared angled edge; fit it by its endpoints.
+    segs = sorted(parts["segments"], key=lambda s: float(s.get("x0", 0)))
+    for key, surface in (("r_out", "outer"), ("r_in", "inner")):
+        run: List[Dict[str, Any]] = []
+
+        def flush(run):
+            if len(run) < 4:
+                return
+            r_start = float(run[0].get(key, 0))
+            r_end = float(run[-1].get(key, 0))
+            if abs(r_end - r_start) < 1.0:
+                return
+            steps = [abs(float(b.get(key, 0)) - float(a.get(key, 0)))
+                     for a, b in zip(run, run[1:])]
+            if steps and max(steps) > 0.6 * abs(r_end - r_start):
+                return  # one big shoulder step, not a smeared slope
+            add(float(run[0]["x0"]), r_start, float(run[-1]["x1"]), r_end,
+                surface, "stepped_profile_staircase")
+
+        direction = 0
+        for seg in segs:
+            if not run:
+                run = [seg]
+                continue
+            step = float(seg.get(key, 0)) - float(run[-1].get(key, 0))
+            step_dir = (step > 0.05) - (step < -0.05)
+            if step_dir and direction in (0, step_dir):
+                direction = step_dir
+                run.append(seg)
+            elif step_dir == 0 and direction:
+                run.append(seg)  # flat tread inside the staircase
+            else:
+                flush(run)
+                run, direction = [seg], 0
+        flush(run)
+    return candidates
+
+
+def extract_bevel_features(
+    profile: Any,
+    explicit_dims: Optional[List[Dict[str, Any]]] = None,
+    *,
+    min_angle_deg: float = 5.0,
+    max_angle_deg: float = 85.0,
+    min_face_mm: float = 0.5,
+) -> Dict[str, Any]:
+    """Detect bevel/chamfer/taper angled edges in a section profile.
+
+    ``profile``: stepped segments, a dict with ``segments`` /
+    ``outer_profile`` / ``inner_profile`` point lists / ``edges``, a bare
+    [(x, r)] outer polyline, or [(x1, r1, x2, r2)] edges — all in mm,
+    x axial, r radial.  ``explicit_dims``: dimension dicts; angle dims
+    (kind ``angle``, unit ``deg``, or ``°`` in text) are matched to
+    detected edges under both conventions.
+
+    Returns {bevels, tapers, features, explicit_angles, low_confidence,
+    evidence}.  Each feature is a builder-ready spec: {feature_type
+    ("bevel" at an axial end with short axial extent, else "taper"),
+    angle_deg (the explicit drawing angle when matched, else
+    angle_from_face_deg), angle_from_face_deg, angle_from_axis_deg,
+    angle_convention, explicit_angle_deg, angle_residual_deg,
+    axial_length_mm, radial_depth_mm, face_width_mm, x_start_mm,
+    x_end_mm, r_start_mm, r_end_mm, surface, at_axial_end,
+    profile_points [[x, r], [x, r]], root_face_mm (when an explicit
+    root-face dim or the end wall makes it derivable, else None),
+    confidence, low_confidence, source, evidence,
+    builder_hint {op, ...}}.  An explicit angle with no detected edge
+    still yields a bevel spec (source ``explicit_angle_only``,
+    low-confidence, lengths None unless wall+root are known) so the
+    feature is never silently dropped.
+    """
+    parts = _profile_parts(profile)
+    segs = parts["segments"]
+    all_x = [float(s["x0"]) for s in segs] + [float(s["x1"]) for s in segs]
+    all_x += [pt[0] for pt in parts["outer_points"] + parts["inner_points"]]
+    if not all_x:  # edges-only input: dimension lines may extend past ends
+        all_x = [e[0] for e in parts["edges"]] + [e[2] for e in parts["edges"]]
+    x_min = min(all_x) if all_x else 0.0
+    x_max = max(all_x) if all_x else 0.0
+    total_len = max(0.0, x_max - x_min)
+    angles = _explicit_angle_dims(explicit_dims)
+    root_face = None
+    for dim in explicit_dims or []:
+        if isinstance(dim, dict) and "root" in str(
+                dim.get("text") or dim.get("label") or "").lower():
+            try:
+                root_face = float(dim.get("value",
+                                          dim.get("value_mm_or_raw")))
+            except (TypeError, ValueError):
+                pass
+
+    # Boundary radius lookup (when segments / outer polyline are known):
+    # hatching, leader and arrowhead edges do not lie on the profile
+    # boundary and must not become bevel/taper specs.
+    max_r = max([float(sg.get("r_out", 0)) for sg in segs]
+                + [pt[1] for pt in parts["outer_points"]] + [0.0])
+    boundary_tol = max(2.5, 0.03 * max_r)
+
+    def boundary_r(x: float) -> Optional[float]:
+        if segs:
+            covering = [float(sg["r_out"]) for sg in segs
+                        if float(sg["x0"]) - 1.0 <= x <= float(sg["x1"]) + 1.0]
+            if covering:
+                return min(covering)  # step corner: angled edge leaves the lower surface
+            nearest = min(segs, key=lambda sg: min(
+                abs(x - float(sg["x0"])), abs(x - float(sg["x1"]))))
+            return float(nearest["r_out"])
+        pts = sorted(parts["outer_points"])
+        if len(pts) >= 2:
+            if x <= pts[0][0]:
+                return pts[0][1]
+            if x >= pts[-1][0]:
+                return pts[-1][1]
+            for (x1, r1), (x2, r2) in zip(pts, pts[1:]):
+                if x1 <= x <= x2 and x2 > x1:
+                    return r1 + (r2 - r1) * (x - x1) / (x2 - x1)
+        return None
+
+    def on_boundary(cand: Dict[str, Any]) -> bool:
+        if cand["surface"] != "outer" or max_r <= 0:
+            return True
+        for x, r in ((cand["x_start"], cand["r_start"]),
+                     (cand["x_end"], cand["r_end"])):
+            bound = boundary_r(x)
+            if bound is None:
+                return True
+            if abs(r - bound) <= boundary_tol:
+                continue
+            # Bevel root endpoint sits inside the boundary (by the bevel
+            # radial depth); leader/hatch endpoints sit outside it or
+            # deep inside the wall.
+            if bound - max(6.0, 0.10 * max_r) <= r <= bound + boundary_tol \
+                    and (abs(x - x_min) <= max(2.0, 0.10 * total_len)
+                         or abs(x - x_max) <= max(2.0, 0.10 * total_len)):
+                continue
+            return False
+        return True
+
+    candidates = _angled_edge_candidates(parts)
+    # Hatch signature: many parallel angled edges at one angle (45°
+    # section hatching).  A real bevel appears once per profile side.
+    angle_counts: Dict[int, int] = {}
+    for cand in candidates:
+        if cand["source"] == "explicit_edge":
+            ang = round(math.degrees(math.atan2(
+                abs(cand["r_end"] - cand["r_start"]),
+                abs(cand["x_end"] - cand["x_start"]))))
+            angle_counts[ang] = angle_counts.get(ang, 0) + 1
+    explicit_values = [a["angle_deg"] for a in angles]
+    hatch_angles = {ang for ang, n in angle_counts.items() if n >= 5
+                    and all(abs(ang - ev) > 3.0
+                            and abs((90 - ang) - ev) > 3.0
+                            for ev in explicit_values)}
+    n_hatch = n_off_boundary = 0
+    kept: List[Dict[str, Any]] = []
+    for cand in candidates:
+        if cand["source"] == "explicit_edge":
+            ang = round(math.degrees(math.atan2(
+                abs(cand["r_end"] - cand["r_start"]),
+                abs(cand["x_end"] - cand["x_start"]))))
+            if ang in hatch_angles:
+                n_hatch += 1
+                continue
+        if cand["source"] == "explicit_edge" and not on_boundary(cand):
+            n_off_boundary += 1
+            continue
+        kept.append(cand)
+
+    features: List[Dict[str, Any]] = []
+    seen = set()
+    for cand in kept:
+        dx = abs(cand["x_end"] - cand["x_start"])
+        dr = abs(cand["r_end"] - cand["r_start"])
+        face = math.hypot(dx, dr)
+        if face < min_face_mm:
+            continue
+        angle_axis = math.degrees(math.atan2(dr, dx))
+        angle_face = 90.0 - angle_axis
+        if not (min_angle_deg <= angle_axis <= max_angle_deg):
+            continue
+        key = (round(cand["x_start"], 1), round(cand["x_end"], 1),
+               round(cand["r_start"], 1), round(cand["r_end"], 1),
+               cand["surface"])
+        if key in seen:
+            continue
+        seen.add(key)
+        at_end = (min(abs(cand["x_start"] - x_min),
+                      abs(cand["x_end"] - x_min),
+                      abs(cand["x_start"] - x_max),
+                      abs(cand["x_end"] - x_max))
+                  <= max(1.0, 0.05 * total_len))
+        is_bevel = bool(at_end and (total_len == 0
+                                    or dx <= 0.30 * total_len))
+        # Match an explicit angle under either convention.
+        explicit_angle = residual = convention = None
+        for entry in angles:
+            for conv, measured in (("from_face", angle_face),
+                                   ("from_axis", angle_axis)):
+                res = abs(entry["angle_deg"] - measured)
+                if residual is None or res < residual:
+                    explicit_angle = entry["angle_deg"]
+                    residual, convention = res, conv
+        matched = residual is not None and residual <= 3.0
+        confidence = {"profile_polyline": 0.85, "explicit_edge": 0.85,
+                      "stepped_profile_staircase": 0.55}[cand["source"]]
+        evidence = [f"angled {cand['surface']} edge "
+                    f"({cand['x_start']:.2f},{cand['r_start']:.2f})->"
+                    f"({cand['x_end']:.2f},{cand['r_end']:.2f}) mm via "
+                    f"{cand['source']}: {angle_face:.1f}° from face / "
+                    f"{angle_axis:.1f}° from axis"]
+        if matched:
+            confidence = min(0.97, confidence + 0.12)
+            evidence.append(
+                f"explicit angle {explicit_angle:g}° matches "
+                f"{convention} convention (residual {residual:.2f}°)")
+        elif explicit_angle is not None:
+            evidence.append(
+                f"explicit angle {explicit_angle:g}° does not match this "
+                f"edge (best residual {residual:.1f}°)")
+        features.append({
+            "feature_type": "bevel" if is_bevel else "taper",
+            "angle_deg": round(explicit_angle if matched else angle_face, 3),
+            "angle_from_face_deg": round(angle_face, 3),
+            "angle_from_axis_deg": round(angle_axis, 3),
+            "angle_convention": convention if matched else "from_face",
+            "explicit_angle_deg": explicit_angle,
+            "angle_residual_deg": (round(residual, 3)
+                                   if residual is not None else None),
+            "axial_length_mm": round(dx, 3),
+            "radial_depth_mm": round(dr, 3),
+            "face_width_mm": round(face, 3),
+            "x_start_mm": round(cand["x_start"], 3),
+            "x_end_mm": round(cand["x_end"], 3),
+            "r_start_mm": round(cand["r_start"], 3),
+            "r_end_mm": round(cand["r_end"], 3),
+            "surface": cand["surface"],
+            "at_axial_end": bool(at_end),
+            "profile_points": [[round(cand["x_start"], 3),
+                                round(cand["r_start"], 3)],
+                               [round(cand["x_end"], 3),
+                                round(cand["r_end"], 3)]],
+            "root_face_mm": root_face if is_bevel else None,
+            "confidence": round(confidence, 3),
+            "low_confidence": bool(confidence < 0.60),
+            "source": cand["source"],
+            "evidence": evidence,
+            "builder_hint": {
+                "op": "revolve_profile_bevel" if is_bevel
+                      else "revolve_profile_taper",
+                "replace_profile_span_mm": [round(cand["x_start"], 3),
+                                            round(cand["x_end"], 3)],
+                "with_points": [[round(cand["x_start"], 3),
+                                 round(cand["r_start"], 3)],
+                                [round(cand["x_end"], 3),
+                                 round(cand["r_end"], 3)]],
+            },
+        })
+
+    # Explicit angle but no matching detected edge: keep the feature,
+    # honestly low-confidence, lengths only if wall + root are known.
+    matched_angles = {f["explicit_angle_deg"] for f in features
+                      if f["angle_residual_deg"] is not None
+                      and f["angle_residual_deg"] <= 3.0}
+    for entry in angles:
+        if entry["angle_deg"] in matched_angles:
+            continue
+        wall = None
+        if segs:
+            end_seg = max(segs, key=lambda s: float(s["x1"]))
+            wall = float(end_seg["r_out"]) - float(end_seg.get("r_in", 0))
+        radial = axial = None
+        if wall and root_face is not None and wall > root_face:
+            radial = wall - root_face
+            axial = radial * math.tan(math.radians(entry["angle_deg"]))
+        features.append({
+            "feature_type": "bevel",
+            "angle_deg": entry["angle_deg"],
+            "angle_from_face_deg": entry["angle_deg"],
+            "angle_from_axis_deg": round(90.0 - entry["angle_deg"], 3),
+            "angle_convention": "from_face_assumed",
+            "explicit_angle_deg": entry["angle_deg"],
+            "angle_residual_deg": None,
+            "axial_length_mm": round(axial, 3) if axial else None,
+            "radial_depth_mm": round(radial, 3) if radial else None,
+            "face_width_mm": (round(math.hypot(axial, radial), 3)
+                              if axial and radial else None),
+            "x_start_mm": None, "x_end_mm": None,
+            "r_start_mm": None, "r_end_mm": None,
+            "surface": "outer", "at_axial_end": True,
+            "profile_points": None,
+            "root_face_mm": root_face,
+            "confidence": 0.45, "low_confidence": True,
+            "source": "explicit_angle_only",
+            "evidence": [f"explicit angle {entry['angle_deg']:g}° with no "
+                         "matching angled edge in the profile; bevel "
+                         "kept as low-confidence spec, geometry "
+                         + ("derived from end wall + root face"
+                            if radial else "not derivable")],
+            "builder_hint": {"op": "revolve_profile_bevel",
+                             "angle_from_face_deg": entry["angle_deg"],
+                             "root_face_mm": root_face},
+        })
+
+    bevels = [f for f in features if f["feature_type"] == "bevel"]
+    tapers = [f for f in features if f["feature_type"] == "taper"]
+    return {
+        "bevels": bevels, "tapers": tapers, "features": features,
+        "explicit_angles": angles,
+        "low_confidence": bool(not features
+                               or any(f["low_confidence"] for f in bevels)),
+        "evidence": ([f"{len(bevels)} bevel(s), {len(tapers)} taper(s) "
+                      "detected"] if features else
+                     ["no angled edge and no explicit angle dimension; "
+                      "no bevel spec invented"])
+        + ([f"excluded {n_hatch} hatch-like parallel edge(s)"]
+           if n_hatch else [])
+        + ([f"excluded {n_off_boundary} off-boundary edge(s) "
+            "(hatching/leader/arrowhead)"] if n_off_boundary else []),
+    }
+
+
+def expected_section_silhouette(
+    profile: Any,
+    bevels: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Expected silhouette of a revolved section profile, bevel-aware.
+
+    Builds the outer silhouette polygon (x, ±r) from stepped segments or
+    an outer polyline, substituting bevel profile points at the axial
+    ends when bevel specs are supplied, so the end-face diameter reflects
+    the bevel instead of the full hub OD.  Returns {outer_polygon,
+    bore_polygon, envelope {length_mm, outer_diameter_mm,
+    end_diameters_mm {x_min, x_max}, bore_diameter_mm}, view_extents
+    {section/side {width_mm, height_mm}, face {width_mm, height_mm}},
+    area_mm2, low_confidence, evidence}.  Extents are what a section-vs-
+    silhouette check should compare against; this helper imposes no
+    pass/fail threshold of its own.
+    """
+    parts = _profile_parts(profile)
+    segs = sorted(parts["segments"], key=lambda s: float(s.get("x0", 0)))
+    outer: List[Tuple[float, float]] = list(parts["outer_points"])
+    inner: List[Tuple[float, float]] = list(parts["inner_points"])
+    if not outer and segs:
+        stepped: List[Tuple[float, float]] = []
+        for seg in segs:
+            stepped.append((float(seg["x0"]), float(seg["r_out"])))
+            stepped.append((float(seg["x1"]), float(seg["r_out"])))
+        outer = [pt for i, pt in enumerate(stepped)
+                 if i == 0 or pt != stepped[i - 1]]
+    if not inner and segs and any(float(s.get("r_in", 0)) > 0 for s in segs):
+        inner = []
+        for seg in segs:
+            inner.append((float(seg["x0"]), float(seg.get("r_in", 0))))
+            inner.append((float(seg["x1"]), float(seg.get("r_in", 0))))
+        inner = [pt for i, pt in enumerate(inner)
+                 if i == 0 or pt != inner[i - 1]]
+
+    evidence: List[str] = []
+    if bevels and outer:
+        x_lo = min(pt[0] for pt in outer)
+        x_hi = max(pt[0] for pt in outer)
+        for bevel in bevels:
+            pts = bevel.get("profile_points")
+            if not pts or bevel.get("surface") != "outer":
+                continue
+            (bx1, br1), (bx2, br2) = pts
+            if abs(bx2 - x_hi) <= 1.0 or abs(bx1 - x_hi) <= 1.0:
+                outer = [pt for pt in outer if pt[0] < min(bx1, bx2) - 1e-6]
+                outer += [(float(bx1), float(br1)), (float(bx2), float(br2))]
+                evidence.append("bevel slope substituted at x_max end; "
+                                "end diameter is the bevel root diameter, "
+                                "not full OD")
+            elif abs(bx1 - x_lo) <= 1.0 or abs(bx2 - x_lo) <= 1.0:
+                outer = [pt for pt in outer if pt[0] > max(bx1, bx2) + 1e-6]
+                outer = [(float(bx1), float(br1)),
+                         (float(bx2), float(br2))] + outer
+                evidence.append("bevel slope substituted at x_min end")
+        outer.sort(key=lambda pt: pt[0])
+
+    if not outer:
+        return {"outer_polygon": [], "bore_polygon": [],
+                "envelope": None, "view_extents": {},
+                "area_mm2": None, "low_confidence": True,
+                "evidence": ["no profile geometry; silhouette not guessed"]}
+    xs = [pt[0] for pt in outer]
+    rs = [pt[1] for pt in outer]
+    length = max(xs) - min(xs)
+    od = 2.0 * max(rs)
+    end_diams = {"x_min": round(2.0 * outer[0][1], 3),
+                 "x_max": round(2.0 * outer[-1][1], 3)}
+    bore_d = round(2.0 * max((pt[1] for pt in inner), default=0.0), 3)
+    polygon = [[round(x, 3), round(r, 3)] for x, r in outer] + \
+              [[round(x, 3), round(-r, 3)] for x, r in reversed(outer)]
+    bore_polygon = ([[round(x, 3), round(r, 3)] for x, r in inner] +
+                    [[round(x, 3), round(-r, 3)]
+                     for x, r in reversed(inner)]) if inner else []
+    area = 0.0
+    for (x1, r1), (x2, r2) in zip(outer, outer[1:]):
+        area += abs(x2 - x1) * (r1 + r2)  # trapezoid, both halves
+    return {
+        "outer_polygon": polygon,
+        "bore_polygon": bore_polygon,
+        "envelope": {"length_mm": round(length, 3),
+                     "outer_diameter_mm": round(od, 3),
+                     "end_diameters_mm": end_diams,
+                     "bore_diameter_mm": bore_d},
+        "view_extents": {
+            "section": {"width_mm": round(length, 3),
+                        "height_mm": round(od, 3)},
+            "side": {"width_mm": round(length, 3),
+                     "height_mm": round(od, 3)},
+            "face": {"width_mm": round(od, 3), "height_mm": round(od, 3)},
+        },
+        "area_mm2": round(area, 2),
+        "low_confidence": False,
+        "evidence": evidence + [
+            f"silhouette from {len(outer)} outer profile points; "
+            f"length {length:.2f}mm, OD {od:.2f}mm, end diameters "
+            f"{end_diams}"],
+    }
+
+
+def compare_silhouette_extents(
+    expected: Dict[str, Any],
+    observed_extents_mm: Dict[str, Dict[str, float]],
+    tol_pct: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Residuals between expected silhouette extents and observed extents.
+
+    ``observed_extents_mm``: {view: {width_mm, height_mm}} measured from
+    the drawing/model.  Returns per-view residuals in mm and %, the max
+    absolute % residual, and ``within_tol`` only when the caller supplies
+    ``tol_pct`` — this helper deliberately imposes no threshold of its
+    own (CHECK_A gates stay with the verifier).
+    """
+    extents = (expected or {}).get("view_extents") or {}
+    per_view: Dict[str, Any] = {}
+    max_resid = None
+    for view, observed in (observed_extents_mm or {}).items():
+        exp = extents.get(view)
+        if not exp or not isinstance(observed, dict):
+            per_view[view] = {"error": "no expected extent for view"}
+            continue
+        entry: Dict[str, Any] = {}
+        for dim in ("width_mm", "height_mm"):
+            if observed.get(dim) is None or not exp.get(dim):
+                continue
+            resid_mm = float(observed[dim]) - float(exp[dim])
+            resid_pct = resid_mm / float(exp[dim]) * 100.0
+            entry[dim] = {"expected": exp[dim],
+                          "observed": float(observed[dim]),
+                          "residual_mm": round(resid_mm, 3),
+                          "residual_pct": round(resid_pct, 4)}
+            max_resid = max(max_resid or 0.0, abs(resid_pct))
+        per_view[view] = entry
+    return {
+        "per_view": per_view,
+        "max_abs_residual_pct": (round(max_resid, 4)
+                                 if max_resid is not None else None),
+        "within_tol": (bool(max_resid is not None and max_resid <= tol_pct)
+                       if tol_pct is not None else None),
+        "tol_pct": tol_pct,
+    }

@@ -1153,6 +1153,50 @@ def _try_build_flange_with_bolt_circle(
             missing_info.append(f"Flange diameter leader '{lc['raw_text']}' ({val:g} mm) did not match any stepped face.")
             return None
 
+    # Phase 11: weld bevel / taper at axial end. Explicit angle callout +
+    # diagonal front-view geometry whose angle matches -> tapered end
+    # segment (measured radii), bevel feature recorded. No angle callout
+    # or no matching diagonal -> untouched (never invent a bevel).
+    bevel_meta = None
+    _angle_leaders = [lc for lc in leaders if lc.get("kind") == "angle"]
+    if _angle_leaders:
+        _ang = float(_angle_leaders[0].get("angle_deg") or 0)
+        for sx1, sy1, sx2, sy2 in (front_v.get("segs") or []):
+            _dx = abs(sx2 - sx1) * mm_per_pt
+            _dy = abs(sy2 - sy1) * mm_per_pt
+            if _dx < 1.5 or _dy < 1.0:
+                continue
+            _geo_ang = math.degrees(math.atan2(_dy, _dx))
+            if abs(_geo_ang - _ang) > 4.0 and abs((90.0 - _geo_ang) - _ang) > 4.0:
+                continue
+            _r1 = abs((sx1 - x0_f) * mm_per_pt - f_cx_mm)
+            _r2 = abs((sx2 - x0_f) * mm_per_pt - f_cx_mm)
+            _z1 = (y1_f - sy1) * mm_per_pt
+            _z2 = (y1_f - sy2) * mm_per_pt
+            if min(_r1, _r2) < bore_d / 2.0 - 0.5:
+                continue
+            # Taper the segment overlapping the diagonal's axial range.
+            _zlo, _zhi = min(_z1, _z2), max(_z1, _z2)
+            for _s in segs:
+                if _s["x0"] - 1.0 <= _zlo and _zhi <= _s["x1"] + 1.0 and _s["x1"] >= fh_mm - 1.0:
+                    _r_at_top = _r1 if _z1 > _z2 else _r2
+                    _r_at_bot = _r2 if _z1 > _z2 else _r1
+                    if _r_at_top < _s["r_out"] - 0.5:
+                        _s["r_out0"] = round(max(_r_at_bot, _s["r_out"]), 3)
+                        _s["r_out1"] = round(_r_at_top, 3)
+                        bevel_meta = {
+                            "id": "weld_bevel", "feature_type": "bevel",
+                            "position_mm": [0.0, 0.0, round(_zhi - fh_mm / 2.0, 3)],
+                            "orientation": [0.0, 0.0, 1.0], "source_view": "front",
+                            "explicit_or_inferred": "explicit",
+                            "params": {"angle_deg": _ang,
+                                       "axial_length_mm": round(_dy, 3),
+                                       "radial_depth_mm": round(_dx, 3)},
+                        }
+                    break
+            if bevel_meta:
+                break
+
     features_meta: List[Dict[str, Any]] = [
         {
             "id": "outer_envelope",
@@ -1164,6 +1208,8 @@ def _try_build_flange_with_bolt_circle(
             "params": {"length_mm": max_od, "width_mm": max_od, "height_mm": round(fh_mm, 3)},
         }
     ]
+    if bevel_meta:
+        features_meta.append(bevel_meta)
     for si, s in enumerate(segs):
         features_meta.append({
             "id": f"step_{si + 1}",
@@ -2030,7 +2076,8 @@ def reconstruct_cad_vector_pdf(
     if not sheet.get("is_assembly") and len(sheet.get("arrowheads") or []) < 2:
         return None
 
-    parsed = parse_vector_pdf_dimensions(sheet, symbol_values=symbol_values)
+    parsed = parse_vector_pdf_dimensions(sheet, symbol_values=symbol_values,
+                                         pdf_path=pdf_path, page_index=page_index)
     classified = classify_remaining_callouts(parsed.get("remaining_callouts") or [], sheet.get("excluded_boxes") or [])
     non_geo = classified["non_geometric_callouts"]
     unclass = classified["unclassified_callouts"]
