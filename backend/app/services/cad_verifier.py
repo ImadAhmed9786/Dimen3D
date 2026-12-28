@@ -1069,8 +1069,18 @@ def verify_cad_against_drawing(
     )
     check_b_ok = (side_cmp.get("status") == "PASS") if side_cmp.get("available") else True
     check_c_ok = (top_cmp.get("status") == "PASS") if top_cmp.get("available") else True
+    # Phase 6 Step 1: legacy_global_pool mode NEVER qualifies for VERIFIED!
+    if dim_check.get("mode") != "feature_linked":
+        legacy_msg = (
+            "Feature-to-dimension graph missing (legacy_global_pool mode cannot issue VERIFIED — "
+            "bind explicit dimensions to envelope axes and features)."
+        )
+        if legacy_msg not in missing_list:
+            missing_list.append(legacy_msg)
+
     deterministic_verified = (
         critic_verdict is None
+        and dim_check.get("mode") == "feature_linked"
         and check_a_status == "PASS"
         and check_b_ok
         and check_c_ok
@@ -1097,7 +1107,15 @@ def verify_cad_against_drawing(
         accuracy_status = "NEEDS_CORRECTION"
     elif deterministic_verified:
         accuracy_status = "VERIFIED"
-    elif critic_verdict == "VERIFIED" and section["status"] == "PASS" and not missing_list:
+    elif (
+        critic_verdict == "VERIFIED"
+        and dim_check.get("mode") == "feature_linked"
+        and section["status"] == "PASS"
+        and integrity["status"] == "PASS"
+        and int(dim_check.get("failed_count", 0)) == 0
+        and len(unconsumed_callouts) == 0
+        and not missing_list
+    ):
         accuracy_status = "VERIFIED"
     elif critic_verdict == "INSUFFICIENT_INFO" or (not explicit_dims and not critic_verdict):
         accuracy_status = "INSUFFICIENT_INFO"
