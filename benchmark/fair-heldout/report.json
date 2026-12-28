@@ -1,0 +1,534 @@
+{
+  "summary": {
+    "n": 18,
+    "elapsed_s": 357.5,
+    "automatic": {
+      "NEEDS CLARIFICATION": 18
+    },
+    "confirmed": {
+      "NEEDS CLARIFICATION": 18
+    },
+    "failed_auto": 0,
+    "failed_confirmed": 0
+  },
+  "results": [
+    {
+      "id": "FAIR_01",
+      "file": "drawings/FAIR_01_thorlabs_ap90rl_m.pdf",
+      "format": "vector_pdf",
+      "part_type": "bracket (large rotational angle bracket, AP90RL/M)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Scale calibration residual 93.65% exceeds \u00b10.5% tolerance (sx=8.37006, sy=0.53154 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 20 hole(s) inside Top view, but callout specifies 4\u00d7."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Scale calibration residual 93.65% exceeds \u00b10.5% tolerance (sx=8.37006, sy=0.53154 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 20 hole(s) inside Top view, but callout specifies 4\u00d7."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_02",
+      "file": "drawings/FAIR_02_thorlabs_ab90cv_m.pdf",
+      "format": "vector_pdf",
+      "part_type": "bracket (slim right-angle bracket, AB90CV/M)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 21 numeric OCR token(s) could not be bound to a dimension line.",
+          "Scale calibration residual 98.20% exceeds \u00b10.5% tolerance (sx=18.55046, sy=0.33311 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 21 numeric OCR token(s) could not be bound to a dimension line.",
+          "Scale calibration residual 98.20% exceeds \u00b10.5% tolerance (sx=18.55046, sy=0.33311 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_03",
+      "file": "drawings/FAIR_03_thorlabs_mt401_m.pdf",
+      "format": "vector_pdf",
+      "part_type": "plate (MT-series base plate, MT401/M)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 4 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 4 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_04",
+      "file": "drawings/FAIR_04_thorlabs_ba2_m.pdf",
+      "format": "vector_pdf",
+      "part_type": "plate (mounting base, BA2/M)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Scale calibration residual 94.43% exceeds \u00b10.5% tolerance (sx=4.73882, sy=0.26408 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 5 hole(s) inside Top view, but callout specifies 4\u00d7."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Scale calibration residual 94.43% exceeds \u00b10.5% tolerance (sx=4.73882, sy=0.26408 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 5 hole(s) inside Top view, but callout specifies 4\u00d7."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_05",
+      "file": "drawings/FAIR_05_essentra_012a2e_catch_plate.pdf",
+      "format": "vector_pdf",
+      "part_type": "plate/bracket (catch plate, Essentra 012A2E)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 17,
+        "missing": [
+          "17 unclassified annotation(s) require engineer review: '6.2', 'X', 'X', '(0) (0.0) (0.00)', '1:2'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 17,
+        "missing": [
+          "17 unclassified annotation(s) require engineer review: '6.2', 'X', 'X', '(0) (0.0) (0.00)', '1:2'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_06",
+      "file": "drawings/FAIR_06_fairb01_am0089_flanged_oillite_bushing.pdf",
+      "format": "vector_pdf",
+      "part_type": "flanged_bushing",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 12 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 12 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_07",
+      "file": "drawings/FAIR_07_fairb02_am1289_flanged_nylon_bushing.pdf",
+      "format": "vector_pdf",
+      "part_type": "flanged_bushing",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_08",
+      "file": "drawings/FAIR_08_fairb03_am0134a_key_hub.pdf",
+      "format": "vector_pdf",
+      "part_type": "flanged_key_hub",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 19,
+        "missing": [
+          "19 unclassified annotation(s) require engineer review: '.239', '.250', '.235', '.098', '.094'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 19,
+        "missing": [
+          "19 unclassified annotation(s) require engineer review: '.239', '.250', '.235', '.098', '.094'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_09",
+      "file": "drawings/FAIR_09_fairb04_am4124_hex_hub.pdf",
+      "format": "vector_pdf",
+      "part_type": "flanged_hex_hub",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 31,
+        "missing": [
+          "31 unclassified annotation(s) require engineer review: '0.005 B C', '6/18/2019 N. LAWRENCE', '5/28/2021 N. MASSOUDA', '.201 THRU (6)', '1/13/2022 N. LAWRENCE'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 31,
+        "missing": [
+          "31 unclassified annotation(s) require engineer review: '0.005 B C', '6/18/2019 N. LAWRENCE', '5/28/2021 N. MASSOUDA', '.201 THRU (6)', '1/13/2022 N. LAWRENCE'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_10",
+      "file": "drawings/FAIR_10_fairb05_wcp1396_roller_hub_hex_insert.pdf",
+      "format": "vector_pdf",
+      "part_type": "hex_shaft_insert_hub",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 12,
+        "missing": [
+          "12 unclassified annotation(s) require engineer review: '10.99', '.433', '13.72', '.500', '3.000'."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 12,
+        "missing": [
+          "12 unclassified annotation(s) require engineer review: '10.99', '.433', '13.72', '.500', '3.000'."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_11",
+      "file": "drawings/FAIR_11_fairb06_wcp0801_hex_shaft_coupler.pdf",
+      "format": "vector_pdf",
+      "part_type": "hex_shaft_coupler_hub",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 17,
+        "missing": [
+          "Linear dim '.750' (19.05 mm) is a scale outlier in view 'top': ratio deviates 50.04% from view median (measured 38.13 mm, \u0394=19.08 mm); excluded from scale calibration.",
+          "Linear dim '19.59' (497.59 mm) is a scale outlier in view 'top': ratio deviates 1168.90% from view median (measured 39.21 mm, \u0394=458.37 mm); excluded from scale calibration.",
+          "Linear dim '.375' (9.53 mm) is a scale outlier in view 'top': ratio deviates 91.91% from view median (measured 117.68 mm, \u0394=108.15 mm); excluded from scale calibration.",
+          "Linear dim '9.53' (242.06 mm) is a scale outlier in view 'top': ratio deviates 80.99% from view median (measured 133.75 mm, \u0394=108.32 mm); excluded from scale calibration.",
+          "17 unclassified annotation(s) require engineer review: '9.79', '4.76', '.386', '.188', '19.05'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 17,
+        "missing": [
+          "Linear dim '.750' (19.05 mm) is a scale outlier in view 'top': ratio deviates 50.04% from view median (measured 38.13 mm, \u0394=19.08 mm); excluded from scale calibration.",
+          "Linear dim '19.59' (497.59 mm) is a scale outlier in view 'top': ratio deviates 1168.90% from view median (measured 39.21 mm, \u0394=458.37 mm); excluded from scale calibration.",
+          "Linear dim '.375' (9.53 mm) is a scale outlier in view 'top': ratio deviates 91.91% from view median (measured 117.68 mm, \u0394=108.15 mm); excluded from scale calibration.",
+          "Linear dim '9.53' (242.06 mm) is a scale outlier in view 'top': ratio deviates 80.99% from view median (measured 133.75 mm, \u0394=108.32 mm); excluded from scale calibration.",
+          "17 unclassified annotation(s) require engineer review: '9.79', '4.76', '.386', '.188', '19.05'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_12",
+      "file": "drawings/FAIR_12_fairb07_rev411327_shaft_collar.pdf",
+      "format": "vector_pdf",
+      "part_type": "shaft_collar",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 13,
+        "missing": [
+          "Glyph dimension label unreadable: What is the dimension label for the 85.04 pt V span at region [406.15, 471.37, 440.15, 561.37] (page points)? OCR candidates: '0.24i' (1.00), '5.0mm' (0.97).",
+          "Glyph dimension label unreadable: What is the dimension label for the 113.386 pt V span at region [406.96, 174.38, 440.96, 264.38] (page points)? OCR candidates: '3.0mm' (1.00), '0.31in' (1.00), '\u4e00' (0.71).",
+          "Units assumed mm \u2014 confirm? (conflicting evidence (mm 2.1 vs in 2.1); engineer confirmation required for VERIFIED.)",
+          "13 unclassified annotation(s) require engineer review: '8.0mm', '0.31in', '6.0mm 13.0mm', '0.24in 0.51in', 'X \u00b1 0.50 MM'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 13,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "Glyph dimension label unreadable: What is the dimension label for the 85.04 pt V span at region [406.15, 471.37, 440.15, 561.37] (page points)? OCR candidates: '0.24i' (1.00), '5.0mm' (0.97).",
+          "Glyph dimension label unreadable: What is the dimension label for the 113.386 pt V span at region [406.96, 174.38, 440.96, 264.38] (page points)? OCR candidates: '3.0mm' (1.00), '0.31in' (1.00), '\u4e00' (0.71).",
+          "13 unclassified annotation(s) require engineer review: '8.0mm', '0.31in', '6.0mm 13.0mm', '0.24in 0.51in', 'X \u00b1 0.50 MM'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_13",
+      "file": "drawings/FAIR_13_lulzbot_x-end-plate_PP-FP0031.pdf",
+      "format": "vector_pdf",
+      "part_type": "mount/end plate (machined plate, holes + thread callouts)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 38 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 38 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_14",
+      "file": "drawings/FAIR_14_lulzbot_frame-connector-gusset_v2.0.pdf",
+      "format": "vector_pdf",
+      "part_type": "gusset/frame connector mount plate (triangular cutout, R100/R111 radii)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
+          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
+          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_15",
+      "file": "drawings/FAIR_15_lulzbot_lcd-cover-front_PP-FP0008.pdf",
+      "format": "vector_pdf",
+      "part_type": "cover plate (flat cover with rectangular window)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 17 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 17 numeric OCR token(s) could not be bound to a dimension line."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_16",
+      "file": "drawings/FAIR_16_lulzbot_electronics-case-mini_PP-FP0056.pdf",
+      "format": "vector_pdf",
+      "part_type": "housing/enclosure cover (bent sheet metal, vent slots, sections)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 35,
+        "missing": [
+          "35 unclassified annotation(s) require engineer review: '65.00', '85.0', '128.0', '135.0', '142.0'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 35,
+        "missing": [
+          "35 unclassified annotation(s) require engineer review: '65.00', '85.0', '128.0', '135.0', '142.0'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_17",
+      "file": "drawings/FAIR_17_thorlabs_cage-plate_CP02-M.pdf",
+      "format": "vector_pdf",
+      "part_type": "block/cage plate, bearing-seat-like (square plate, central SM1 threaded bore, 4 rod holes)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 9 numeric OCR token(s) could not be bound to a dimension line.",
+          "Front width (580 px) and Top width (868 px) differ by 33% \u2014 check view pairing."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Part thickness / height not explicitly tagged.",
+          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
+          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
+          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
+          "Raster multi-part sheet: 9 numeric OCR token(s) could not be bound to a dimension line.",
+          "Front width (580 px) and Top width (868 px) differ by 33% \u2014 check view pairing."
+        ]
+      }
+    },
+    {
+      "id": "FAIR_18",
+      "file": "drawings/FAIR_18_essentra_clevis-joint-4x16-m4_20210328.pdf",
+      "format": "vector_pdf",
+      "part_type": "clevis/fork joint (turned stem + fork, cross hole)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 27,
+        "missing": [
+          "27 unclassified annotation(s) require engineer review: '4X16', '8 h11', '8 \u00b10.5', 'H9', '4 \u00b10.5'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 27,
+        "missing": [
+          "27 unclassified annotation(s) require engineer review: '4X16', '8 h11', '8 \u00b10.5', 'H9', '4 \u00b10.5'.",
+          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        ]
+      }
+    }
+  ]
+}
