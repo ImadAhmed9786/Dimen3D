@@ -1,23 +1,23 @@
 {
   "summary": {
     "staged_count": 23,
-    "elapsed_s": 327.7,
+    "elapsed_s": 144.7,
     "overall": {
       "count": 23,
       "VERIFIED": 0,
-      "PARTIALLY VERIFIED": 0,
-      "NEEDS CLARIFICATION": 23,
+      "PARTIALLY VERIFIED": 3,
+      "NEEDS CLARIFICATION": 20,
       "FAILED": 0,
-      "CHECK_A_PASS": 0,
-      "CHECK_A_WARN": 12,
-      "CHECK_A_FAIL": 11,
-      "watertight_sanity_count": 0,
+      "CHECK_A_PASS": 3,
+      "CHECK_A_WARN": 7,
+      "CHECK_A_FAIL": 13,
+      "watertight_sanity_count": 8,
       "silent_wrong_verified_count": 0,
-      "mean_boolean_iou_3d": 0.0,
-      "mean_volume_error_pct": 100.0,
-      "mean_max_bbox_err_mm": 28.2,
-      "mean_cyl_diam_err_mm": 18.8,
-      "mean_hole_pos_err_mm": 386.0394,
+      "mean_boolean_iou_3d": 0.646,
+      "mean_volume_error_pct": 16.2734,
+      "mean_max_bbox_err_mm": 13.439,
+      "mean_cyl_diam_err_mm": 10.0625,
+      "mean_hole_pos_err_mm": 501.3804,
       "max_hole_pos_err_mm": 999.0
     },
     "by_format": {
@@ -30,10 +30,10 @@
         "CHECK_A_PASS": 0,
         "CHECK_A_WARN": 1,
         "CHECK_A_FAIL": 0,
-        "watertight_sanity_count": 0,
+        "watertight_sanity_count": 1,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.0,
-        "mean_volume_error_pct": 100.0,
+        "mean_boolean_iou_3d": 0.6276,
+        "mean_volume_error_pct": 10.539,
         "mean_max_bbox_err_mm": 24.0,
         "mean_cyl_diam_err_mm": 24.0,
         "mean_hole_pos_err_mm": 15.043,
@@ -78,33 +78,34 @@
       "vector_pdf": {
         "count": 19,
         "VERIFIED": 0,
-        "PARTIALLY VERIFIED": 0,
-        "NEEDS CLARIFICATION": 19,
+        "PARTIALLY VERIFIED": 3,
+        "NEEDS CLARIFICATION": 16,
         "FAILED": 0,
-        "CHECK_A_PASS": 0,
-        "CHECK_A_WARN": 11,
-        "CHECK_A_FAIL": 8,
-        "watertight_sanity_count": 0,
+        "CHECK_A_PASS": 3,
+        "CHECK_A_WARN": 6,
+        "CHECK_A_FAIL": 10,
+        "watertight_sanity_count": 7,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.0,
-        "mean_volume_error_pct": 100.0,
-        "mean_max_bbox_err_mm": 28.8,
-        "mean_cyl_diam_err_mm": 18.0571,
-        "mean_hole_pos_err_mm": 439.0389,
+        "mean_boolean_iou_3d": 0.6486,
+        "mean_volume_error_pct": 17.0926,
+        "mean_max_bbox_err_mm": 11.9303,
+        "mean_cyl_diam_err_mm": 8.0714,
+        "mean_hole_pos_err_mm": 570.8571,
         "max_hole_pos_err_mm": 999.0
       }
     },
     "blocker_taxonomy": {
-      "MISSING_THICKNESS": 23,
-      "ORPHAN_FEATURE": 23,
-      "UNCONSUMED_CALLOUT": 21,
-      "SECTION_VIEW_MISSING": 19,
-      "CHECK_A_WARN": 12,
-      "HOLE_COUNT_MISMATCH": 11,
-      "SCALE_CALIBRATION_RESIDUAL": 11,
-      "CHECK_A_FAIL": 11,
-      "FALLBACK_USED": 10,
-      "MISSING_OR_AMBIGUOUS_INFO": 9
+      "MISSING_OR_AMBIGUOUS_INFO": 20,
+      "UNCONSUMED_CALLOUT": 18,
+      "CHECK_A_FAIL": 13,
+      "CHECK_A_WARN": 7,
+      "ORPHAN_FEATURE": 7,
+      "MISSING_THICKNESS": 5,
+      "SECTION_VIEW_MISSING": 5,
+      "CALLOUT_DISAGREEMENT": 3,
+      "FALLBACK_USED": 2,
+      "HOLE_COUNT_MISMATCH": 1,
+      "SCALE_CALIBRATION_RESIDUAL": 1
     }
   },
   "results": [
@@ -117,27 +118,17 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 23.08,
-      "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
-      "blockers": [
-        "CHECK_A_WARN",
-        "FALLBACK_USED",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
-        "UNCONSUMED_CALLOUT"
-      ],
-      "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
-      ],
-      "unconsumed_callouts_count": 13,
+      "elapsed_s": 9.96,
+      "verification_status": "PARTIALLY VERIFIED",
+      "check_a_status": "PASS",
+      "blockers": [],
+      "missing_information": [],
+      "unconsumed_callouts_count": 0,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         100.0,
         100.0,
@@ -145,40 +136,44 @@
       ],
       "rec_bbox_mm": [
         100.0,
-        76.0,
+        100.0,
         10.0
       ],
       "bbox_error_axis_mm": [
         0.0,
-        24.0,
+        0.0,
         0.0
       ],
       "bbox_error_sorted_mm": [
         0.0,
-        24.0,
+        0.0,
         0.0
       ],
-      "max_bbox_error_mm": 24.0,
+      "max_bbox_error_mm": 0.0,
       "ref_volume_mm3": 84339.6,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 19.025,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 84339.6,
+      "volume_error_pct": 0.0,
+      "surface_area_error_pct": 0.0,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 0.012,
+      "p95_surface_dist_mm": 0.053,
+      "hausdorff_dist_mm": 0.54,
       "ref_cylinder_count": 3,
-      "rec_cylinder_count": 0,
+      "rec_cylinder_count": 3,
       "ref_diameters_mm": [
         40.0,
         16.0,
         9.0
       ],
-      "rec_diameters_mm": [],
-      "max_cylinder_diam_error_mm": 40.0,
-      "hole_pos_err_mean_mm": 999.0,
-      "hole_pos_err_max_mm": 999.0
+      "rec_diameters_mm": [
+        40.0,
+        16.0,
+        9.0
+      ],
+      "max_cylinder_diam_error_mm": 0.0,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.001
     },
     {
       "id": "REAL_02",
@@ -189,70 +184,63 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/l-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 15.81,
+      "elapsed_s": 7.41,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
         "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "Scale calibration residual 23.58% exceeds \u00b10.5% tolerance (sx=0.03207, sy=0.02451 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Sheet-metal bend fillet radius detected; verify sharp-corner vs bent-radius geometry before manufacturing."
       ],
-      "unconsumed_callouts_count": 19,
+      "unconsumed_callouts_count": 2,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         60.0,
         40.0,
         50.0
       ],
       "rec_bbox_mm": [
-        101.6,
         60.0,
-        50.0
+        40.0,
+        49.84
       ],
       "bbox_error_axis_mm": [
-        41.6,
-        20.0,
-        0.0
+        0.001,
+        0.0,
+        0.16
       ],
       "bbox_error_sorted_mm": [
-        41.6,
-        10.0,
-        10.0
+        0.001,
+        0.16,
+        0.0
       ],
-      "max_bbox_error_mm": 41.6,
+      "max_bbox_error_mm": 0.16,
       "ref_volume_mm3": 20453.1,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 181.807,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 23852.9,
+      "volume_error_pct": 16.623,
+      "surface_area_error_pct": 48.968,
+      "boolean_iou_3d": 0.8249,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 1.479,
+      "p95_surface_dist_mm": 2.175,
+      "hausdorff_dist_mm": 27.145,
       "ref_cylinder_count": 2,
-      "rec_cylinder_count": 1,
+      "rec_cylinder_count": 0,
       "ref_diameters_mm": [
         8.0,
         6.6
       ],
-      "rec_diameters_mm": [
-        8.0
-      ],
-      "max_cylinder_diam_error_mm": 1.4,
-      "hole_pos_err_mean_mm": 28.817,
-      "hole_pos_err_max_mm": 35.598
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 8.0,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
     },
     {
       "id": "REAL_03",
@@ -263,70 +251,65 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/stepped-shaft-keyway-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 19.05,
+      "elapsed_s": 5.72,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "FAIL",
+      "check_a_status": "WARN",
       "blockers": [
-        "CHECK_A_FAIL",
-        "FALLBACK_USED",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
+        "CHECK_A_WARN",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "1 unclassified annotation(s) require engineer review: '20'.",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 13,
+      "unconsumed_callouts_count": 3,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         25.0,
         25.0,
         120.0
       ],
       "rec_bbox_mm": [
-        120.0,
-        40.0,
-        30.0
+        100.0,
+        60.0,
+        12.0
       ],
       "bbox_error_axis_mm": [
-        95.0,
-        15.0,
-        90.0
+        75.0,
+        35.0,
+        108.0
       ],
       "bbox_error_sorted_mm": [
-        0.0,
-        15.0,
-        5.0
+        20.0,
+        35.0,
+        13.0
       ],
-      "max_bbox_error_mm": 15.0,
+      "max_bbox_error_mm": 35.0,
       "ref_volume_mm3": 44121.3,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 127.468,
-      "boolean_iou_3d": 0.0,
-      "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "rec_volume_mm3": 72000.0,
+      "volume_error_pct": 63.187,
+      "surface_area_error_pct": 70.884,
+      "boolean_iou_3d": 0.2656,
+      "alignment_used": "Y90",
+      "mean_surface_dist_mm": 6.831,
+      "p95_surface_dist_mm": 18.102,
+      "hausdorff_dist_mm": 22.48,
       "ref_cylinder_count": 3,
-      "rec_cylinder_count": 1,
+      "rec_cylinder_count": 0,
       "ref_diameters_mm": [
         25.0,
         20.0,
         6.0
       ],
-      "rec_diameters_mm": [
-        20.0
-      ],
-      "max_cylinder_diam_error_mm": 14.0,
-      "hole_pos_err_mean_mm": 25.098,
-      "hole_pos_err_max_mm": 26.196
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 25.0,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
     },
     {
       "id": "REAL_04",
@@ -337,70 +320,62 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flanged-bushing-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 18.92,
-      "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "FAIL",
-      "blockers": [
-        "CHECK_A_FAIL",
-        "FALLBACK_USED",
-        "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
-        "UNCONSUMED_CALLOUT"
-      ],
-      "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Front width (1150 px) and Top width (391 px) differ by 66% \u2014 check view pairing."
-      ],
-      "unconsumed_callouts_count": 13,
+      "elapsed_s": 7.68,
+      "verification_status": "PARTIALLY VERIFIED",
+      "check_a_status": "PASS",
+      "blockers": [],
+      "missing_information": [],
+      "unconsumed_callouts_count": 0,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         45.0,
         45.0,
         30.0
       ],
       "rec_bbox_mm": [
-        69.0,
-        8.0,
-        7.0
+        45.0,
+        45.0,
+        30.0
       ],
       "bbox_error_axis_mm": [
-        24.0,
-        37.0,
-        23.0
+        0.0,
+        0.0,
+        0.0
       ],
       "bbox_error_sorted_mm": [
-        24.0,
-        37.0,
-        23.0
+        0.0,
+        0.0,
+        0.0
       ],
-      "max_bbox_error_mm": 37.0,
+      "max_bbox_error_mm": 0.0,
       "ref_volume_mm3": 16148.6,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 70.62,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 16148.6,
+      "volume_error_pct": 0.0,
+      "surface_area_error_pct": 0.0,
+      "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 0.007,
+      "p95_surface_dist_mm": 0.021,
+      "hausdorff_dist_mm": 0.084,
       "ref_cylinder_count": 3,
-      "rec_cylinder_count": 0,
+      "rec_cylinder_count": 3,
       "ref_diameters_mm": [
         45.0,
         30.0,
         20.0
       ],
-      "rec_diameters_mm": [],
-      "max_cylinder_diam_error_mm": 45.0,
-      "hole_pos_err_mean_mm": 999.0,
-      "hole_pos_err_max_mm": 999.0
+      "rec_diameters_mm": [
+        45.0,
+        30.0,
+        20.0
+      ],
+      "max_cylinder_diam_error_mm": 0.0,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0
     },
     {
       "id": "REAL_05",
@@ -411,29 +386,19 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/electronics-enclosure-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 16.35,
-      "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "FAIL",
+      "elapsed_s": 10.44,
+      "verification_status": "PARTIALLY VERIFIED",
+      "check_a_status": "PASS",
       "blockers": [
-        "CHECK_A_FAIL",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
         "UNCONSUMED_CALLOUT"
       ],
-      "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-        "Scale calibration residual 3.41% exceeds \u00b10.5% tolerance (sx=0.02525, sy=0.02614 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
-      ],
-      "unconsumed_callouts_count": 18,
+      "missing_information": [],
+      "unconsumed_callouts_count": 1,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         80.0,
         60.0,
@@ -441,31 +406,31 @@
       ],
       "rec_bbox_mm": [
         80.0,
-        64.0,
-        12.0
+        60.0,
+        30.0
       ],
       "bbox_error_axis_mm": [
         0.0,
-        4.0,
-        18.0
+        0.0,
+        0.0
       ],
       "bbox_error_sorted_mm": [
         0.0,
-        4.0,
-        18.0
+        0.0,
+        0.0
       ],
-      "max_bbox_error_mm": 18.0,
+      "max_bbox_error_mm": 0.0,
       "ref_volume_mm3": 26592.6,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 49.43,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 26684.2,
+      "volume_error_pct": 0.344,
+      "surface_area_error_pct": 1.195,
+      "boolean_iou_3d": 0.9805,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 1.192,
+      "p95_surface_dist_mm": 2.063,
+      "hausdorff_dist_mm": 4.589,
       "ref_cylinder_count": 4,
-      "rec_cylinder_count": 1,
+      "rec_cylinder_count": 3,
       "ref_diameters_mm": [
         10.0,
         7.0,
@@ -473,11 +438,13 @@
         2.5
       ],
       "rec_diameters_mm": [
-        10.0
+        10.0,
+        7.0,
+        2.5
       ],
-      "max_cylinder_diam_error_mm": 7.5,
-      "hole_pos_err_mean_mm": 3.915,
-      "hole_pos_err_max_mm": 5.831
+      "max_cylinder_diam_error_mm": 1.0,
+      "hole_pos_err_mean_mm": 0.0,
+      "hole_pos_err_max_mm": 0.0
     },
     {
       "id": "REAL_06",
@@ -488,73 +455,65 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/formed-u-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 15.6,
+      "elapsed_s": 6.1,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-        "Scale calibration residual 21.49% exceeds \u00b10.5% tolerance (sx=0.01604, sy=0.02042 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Sheet-metal bend fillet radius detected; verify sharp-corner vs bent-radius geometry before manufacturing."
       ],
-      "unconsumed_callouts_count": 17,
+      "unconsumed_callouts_count": 2,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         50.0,
         40.0,
         30.0
       ],
       "rec_bbox_mm": [
-        50.8,
         50.0,
-        12.0
+        40.0,
+        29.65
       ],
       "bbox_error_axis_mm": [
-        0.8,
-        10.0,
-        18.0
+        0.001,
+        0.001,
+        0.352
       ],
       "bbox_error_sorted_mm": [
-        0.8,
-        10.0,
-        18.0
+        0.001,
+        0.001,
+        0.352
       ],
-      "max_bbox_error_mm": 18.0,
+      "max_bbox_error_mm": 0.352,
       "ref_volume_mm3": 7952.0,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 14.371,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 6003.2,
+      "volume_error_pct": 24.507,
+      "surface_area_error_pct": 19.74,
+      "boolean_iou_3d": 0.4306,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 0.773,
+      "p95_surface_dist_mm": 1.61,
+      "hausdorff_dist_mm": 17.386,
       "ref_cylinder_count": 4,
-      "rec_cylinder_count": 1,
+      "rec_cylinder_count": 0,
       "ref_diameters_mm": [
         8.5,
         8.0,
         5.5,
         4.0
       ],
-      "rec_diameters_mm": [
-        4.0
-      ],
-      "max_cylinder_diam_error_mm": 4.5,
-      "hole_pos_err_mean_mm": 18.442,
-      "hole_pos_err_max_mm": 32.811
+      "rec_diameters_mm": [],
+      "max_cylinder_diam_error_mm": 8.5,
+      "hole_pos_err_mean_mm": 999.0,
+      "hole_pos_err_max_mm": 999.0
     },
     {
       "id": "REAL_07",
@@ -565,29 +524,23 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/welded-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 16.41,
+      "elapsed_s": 6.83,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-        "Scale calibration residual 3.41% exceeds \u00b10.5% tolerance (sx=0.03157, sy=0.03268 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 3 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 17,
+      "unconsumed_callouts_count": 2,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         100.0,
         60.0,
@@ -595,29 +548,29 @@
       ],
       "rec_bbox_mm": [
         100.0,
-        80.0,
+        60.0,
         12.0
       ],
       "bbox_error_axis_mm": [
         0.0,
-        20.0,
+        0.0,
         68.0
       ],
       "bbox_error_sorted_mm": [
         0.0,
-        0.0,
+        20.0,
         48.0
       ],
       "max_bbox_error_mm": 48.0,
       "ref_volume_mm3": 84692.7,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
-      "surface_area_error_pct": 22.975,
-      "boolean_iou_3d": 0.0,
+      "rec_volume_mm3": 72000.0,
+      "volume_error_pct": 14.987,
+      "surface_area_error_pct": 39.957,
+      "boolean_iou_3d": 0.0388,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 26.938,
+      "p95_surface_dist_mm": 34.0,
+      "hausdorff_dist_mm": 38.0,
       "ref_cylinder_count": 2,
       "rec_cylinder_count": 0,
       "ref_diameters_mm": [
@@ -638,22 +591,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 13.73,
+      "elapsed_s": 2.78,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
-        "FALLBACK_USED",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "1 unclassified annotation(s) require engineer review: '16'.",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 15,
+      "unconsumed_callouts_count": 4,
       "error": null
     },
     {
@@ -665,24 +616,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 11.04,
+      "elapsed_s": 2.9,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
-        "FALLBACK_USED",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "1 unclassified annotation(s) require engineer review: '60 40'.",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 12,
+      "unconsumed_callouts_count": 3,
       "error": null
     },
     {
@@ -694,25 +641,23 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 10.18,
+      "elapsed_s": 2.66,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
+        "CALLOUT_DISAGREEMENT",
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 93.02% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.08399 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Linear dim '25' (25.00 mm) disagrees with measured span (13.04 mm, \u0394=11.96 mm > 0.1 mm).",
+        "Linear dim '12' (12.00 mm) disagrees with measured span (13.56 mm, \u0394=1.56 mm > 0.1 mm).",
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "6 unclassified annotation(s) require engineer review: '20', '35', '10', '12', '10'.",
+        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
-      "unconsumed_callouts_count": 18,
+      "unconsumed_callouts_count": 1,
       "error": null
     },
     {
@@ -724,22 +669,21 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 12.49,
+      "elapsed_s": 3.65,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
         "CHECK_A_WARN",
-        "FALLBACK_USED",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "1 unclassified annotation(s) require engineer review: '12'.",
+        "Low-confidence diameter 25 mm callout could not be safely linked (best candidate 'central_boss_step', score=0.375 > 0.25).",
+        "Low-confidence diameter 9 mm callout could not be safely linked (best candidate 'central_boss_step', score=0.775 > 0.25)."
       ],
-      "unconsumed_callouts_count": 16,
+      "unconsumed_callouts_count": 2,
       "error": null
     },
     {
@@ -751,25 +695,19 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 9.5,
+      "elapsed_s": 3.03,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 96.51% exceeds \u00b10.5% tolerance (sx=1.70173, sy=0.05939 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 17,
+      "unconsumed_callouts_count": 1,
       "error": null
     },
     {
@@ -781,25 +719,19 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 10.33,
+      "elapsed_s": 2.8,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 95.81% exceeds \u00b10.5% tolerance (sx=1.70173, sy=0.07127 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 19,
+      "unconsumed_callouts_count": 4,
       "error": null
     },
     {
@@ -811,25 +743,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 10.92,
+      "elapsed_s": 2.91,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 93.02% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.08399 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "2 unclassified annotation(s) require engineer review: '50', '10'.",
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
-      "unconsumed_callouts_count": 20,
+      "unconsumed_callouts_count": 2,
       "error": null
     },
     {
@@ -841,22 +768,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 11.41,
+      "elapsed_s": 2.64,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
         "CHECK_A_WARN",
-        "FALLBACK_USED",
-        "MISSING_THICKNESS",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view."
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
-      "unconsumed_callouts_count": 17,
+      "unconsumed_callouts_count": 6,
       "error": null
     },
     {
@@ -868,25 +793,22 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 14.34,
+      "elapsed_s": 3.24,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
+        "CALLOUT_DISAGREEMENT",
+        "CHECK_A_FAIL",
+        "MISSING_OR_AMBIGUOUS_INFO",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 90.93% exceeds \u00b10.5% tolerance (sx=1.20325, sy=0.10919 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 1\u00d7."
+        "Linear dim '130' (130.00 mm) disagrees with measured span (110.00 mm, \u0394=20.00 mm > 0.1 mm).",
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "4 unclassified annotation(s) require engineer review: '20', '20', '90 70', '110'.",
+        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
-      "unconsumed_callouts_count": 17,
+      "unconsumed_callouts_count": 8,
       "error": null
     },
     {
@@ -898,24 +820,22 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 12.65,
+      "elapsed_s": 2.35,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "FAIL",
+      "check_a_status": "WARN",
       "blockers": [
-        "CHECK_A_FAIL",
-        "FALLBACK_USED",
+        "CALLOUT_DISAGREEMENT",
+        "CHECK_A_WARN",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Bolt-circle PCD and hole diameters require explicit scale confirmation."
+        "Linear dim '90' (90.00 mm) disagrees with measured span (74.00 mm, \u0394=16.00 mm > 0.1 mm).",
+        "Drawing units not stated in title block (assumed mm \u2014 engineer confirmation required for VERIFIED).",
+        "1 unclassified annotation(s) require engineer review: '6,6'.",
+        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
-      "unconsumed_callouts_count": 19,
+      "unconsumed_callouts_count": 2,
       "error": null
     },
     {
@@ -927,27 +847,19 @@
       "source_url_or_ref": "https://dcc-lho.ligo.org/public/0098/D1201528/001/D1201528-v1.PDF",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 21.93,
+      "elapsed_s": 3.41,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
+        "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
-        "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
-        "UNCONSUMED_CALLOUT"
+        "ORPHAN_FEATURE"
       ],
       "missing_information": [
-        "Primary length or outer diameter not explicitly tagged.",
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Scale calibration residual 33.63% exceeds \u00b10.5% tolerance (sx=1.56211, sy=1.03673 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 52 hole(s) inside Top view, but callout specifies 4\u00d7."
+        "Multi-part assembly drawing detected (not a single part). Separate individual part drawings are required.",
+        "23 unclassified annotation(s) require engineer review: 'DCN #', 'DRAWING TREE #', 'v1 DEC 05 2012', 'E1200247-x0', 'E1200248-v1'."
       ],
-      "unconsumed_callouts_count": 12,
+      "unconsumed_callouts_count": 0,
       "error": null
     },
     {
@@ -959,7 +871,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 9.48,
+      "elapsed_s": 9.97,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -989,7 +901,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 16.78,
+      "elapsed_s": 15.27,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -1021,7 +933,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 13.1,
+      "elapsed_s": 11.42,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -1049,7 +961,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 14.89,
+      "elapsed_s": 13.32,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -1071,7 +983,7 @@
       "ref_valid": true,
       "rec_valid": true,
       "ref_solids": 1,
-      "rec_solids": 0,
+      "rec_solids": 1,
       "ref_bbox_mm": [
         100.0,
         100.0,
@@ -1094,14 +1006,14 @@
       ],
       "max_bbox_error_mm": 24.0,
       "ref_volume_mm3": 84339.6,
-      "rec_volume_mm3": 0.0,
-      "volume_error_pct": 100.0,
+      "rec_volume_mm3": 75450.6,
+      "volume_error_pct": 10.539,
       "surface_area_error_pct": 20.094,
-      "boolean_iou_3d": 0.0,
+      "boolean_iou_3d": 0.6276,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": null,
-      "p95_surface_dist_mm": null,
-      "hausdorff_dist_mm": null,
+      "mean_surface_dist_mm": 4.742,
+      "p95_surface_dist_mm": 10.883,
+      "hausdorff_dist_mm": 19.587,
       "ref_cylinder_count": 3,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1125,7 +1037,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 9.64,
+      "elapsed_s": 8.12,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
