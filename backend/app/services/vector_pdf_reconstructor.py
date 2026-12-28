@@ -783,11 +783,23 @@ def _try_build_l_or_u_bracket(
     if r_leaders:
         r_in = round(float(r_leaders[0]["value_mm"]), 3)
         if 0.2 <= r_in <= min(L_mm, H_mm) * 0.25:
+            # Check actual vector endpoints in `front_v`: if thick edges meet directly at the
+            # outer bend corner (within 0.6 mm), it is a SHARP outer corner (fillet inner only);
+            # otherwise it is a curved sheet-metal outer bend (r_out = r_in + t)!
+            fx0, _, fx1, fy1 = front_v["bbox"]
+            tol_pt = 0.6 / max(mm_per_pt, 1e-6)
+            check_corners = [(fx0, fy1)] if is_l_left else ([(fx1, fy1)] if is_l_right else [(fx0, fy1), (fx1, fy1)])
+            is_sharp_outer = any(
+                math.hypot(sx - cx_p, sy - cy_p) <= tol_pt
+                for cx_p, cy_p in check_corners
+                for sx1, sy1, sx2, sy2 in (front_v.get("segs") or [])
+                for sx, sy in ((sx1, sy1), (sx2, sy2))
+            )
             fg_extra["bend_fillets"] = {
                 "inner_radius": r_in,
-                "outer_radius": round(r_in + t, 3),
+                "outer_radius": 0.0 if is_sharp_outer else round(r_in + t, 3),
                 "inner_pts": inner_bend_pts,
-                "outer_pts": outer_bend_pts,
+                "outer_pts": [] if is_sharp_outer else outer_bend_pts,
             }
         else:
             missing_info.append(f"Bend radius R{r_in:g} mm out of geometric range for bracket thickness {t:g} mm.")

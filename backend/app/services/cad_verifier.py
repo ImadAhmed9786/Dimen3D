@@ -670,13 +670,17 @@ def _compute_aligned_view_comparison(
             for gi in _children_of(main_int_idx):
                 if _is_compact_hole(gi, max_area_frac=0.88):
                     cv2.drawContours(dm_raw, [cnts[gi] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
-        pad = int(canvas_size * 0.08)
-        usable = canvas_size - 2 * pad
+        # Use the exact same float padding (6%) as `_project_silhouette_mask()` so thin-walled
+        # brackets/channels align pixel-for-pixel instead of shifting by 4% (8 px) across scales!
+        pad = canvas_size * 0.06
+        usable = canvas_size - 2.0 * pad
         sd = usable / float(max(bw, bh))
         rw, rh = max(1, int(round(bw * sd))), max(1, int(round(bh * sd)))
         d_res = cv2.resize(dm_raw, (rw, rh), interpolation=cv2.INTER_NEAREST)
         canvas_d = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
-        canvas_d[(canvas_size - rh) // 2:(canvas_size - rh) // 2 + rh, (canvas_size - rw) // 2:(canvas_size - rw) // 2 + rw] = d_res
+        ox = (canvas_size - rw) // 2
+        oy = (canvas_size - rh) // 2
+        canvas_d[oy:oy + rh, ox:ox + rw] = d_res
 
         verts = np.array(cad_result["mesh"]["vertices"], dtype=np.float64).reshape(-1, 3)
         idxs = np.array(cad_result["mesh"]["indices"], dtype=np.int32).reshape(-1, 3)
@@ -762,17 +766,15 @@ def compare_solids_ocp(ref_part: Any, rec_part: Any, sample_pts: int = 1200) -> 
     ref_c = ref_part.moved(bd.Location((-float(rs["center"][0]), -float(rs["center"][1]), -float(rs["center"][2]))))
     rec_c = rec_part.moved(bd.Location((-float(cs["center"][0]), -float(cs["center"][1]), -float(cs["center"][2]))))
 
-    # Candidate rotations mapping rec axes onto ref axes (handles Front/Top/Side axis swaps + 180° flips!)
+    # Test all 24 right-handed 3D cube orientations (exact proper rotation group SO(3) ∩ S_4)
     rot_candidates = [
         [],
-        [("Z", 180)],
-        [("Z", 90)],
-        [("Z", -90)],
-        [("X", 90)],
-        [("X", -90)],
-        [("Y", 90)],
-        [("X", 90), ("Z", 90)],
-        [("Y", 90), ("Z", 90)],
+        [("Z", 90)], [("Z", 180)], [("Z", -90)],
+        [("X", 90)], [("X", 90), ("Z", 90)], [("X", 90), ("Z", 180)], [("X", 90), ("Z", -90)],
+        [("X", -90)], [("X", -90), ("Z", 90)], [("X", -90), ("Z", 180)], [("X", -90), ("Z", -90)],
+        [("X", 180)], [("X", 180), ("Z", 90)], [("X", 180), ("Z", 180)], [("X", 180), ("Z", -90)],
+        [("Y", 90)], [("Y", 90), ("Z", 90)], [("Y", 90), ("Z", 180)], [("Y", 90), ("Z", -90)],
+        [("Y", -90)], [("Y", -90), ("Z", 90)], [("Y", -90), ("Z", 180)], [("Y", -90), ("Z", -90)],
     ]
     best_iou = 0.0
     best_rot_label = "identity"
@@ -794,6 +796,18 @@ def compare_solids_ocp(ref_part: Any, rec_part: Any, sample_pts: int = 1200) -> 
         try:
             inter = ref_c & cand
             iv = float(getattr(inter, "volume", 0.0) or 0.0)
+            if iv <= 1e-3:
+                # Fallback to OCP fuzzy Boolean common to avoid coplanar identical-solid dropouts
+                from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+                from OCP.BRepGProp import BRepGProp
+                from OCP.GProp import GProp_GProps
+                fop = BRepAlgoAPI_Common(ref_c.wrapped, cand.wrapped)
+                fop.SetFuzzyValue(1e-2)
+                fop.Build()
+                if fop.IsDone():
+                    gp = GProp_GProps()
+                    BRepGProp.VolumeProperties_s(fop.Shape(), gp)
+                    iv = max(0.0, float(gp.Mass()))
             uv = max(rs["volume"] + cs["volume"] - iv, 1e-6)
             iou = iv / uv
             if iou > best_iou + 1e-4:

@@ -204,3 +204,35 @@ def test_unit_confirmation_clears_only_unit_prompt_not_unclassified(tmp_path: Pa
         assert (body.get("report") or {}).get("verification_status") != "VERIFIED", "Unclassified '42' must STILL block VERIFIED"
     finally:
         client.delete(f"/api/conversions/{cid}")
+
+
+def test_check_a_u_bracket_exact_pass_and_wrong_leg_height_fail(tmp_path: Path) -> None:
+    """Exact U-bracket front view passes CHECK_A; wrong leg height (45 mm vs 30 mm) fails CHECK_A."""
+    from app.services.cad_engine import tessellate_solid
+    from app.services.cad_verifier import _compute_aligned_view_comparison
+
+    # Draw 50x30x2 mm U-profile front view at 10 px/mm
+    w_px, h_px, t_px, pad = 500, 300, 20, 20
+    img = np.full((h_px + 2 * pad, w_px + 2 * pad), 255, dtype=np.uint8)
+    pts = np.array([
+        [pad, pad], [pad + t_px, pad], [pad + t_px, pad + h_px - t_px],
+        [pad + w_px - t_px, pad + h_px - t_px], [pad + w_px - t_px, pad],
+        [pad + w_px, pad], [pad + w_px, pad + h_px], [pad, pad + h_px],
+    ], dtype=np.int32)
+    cv2.polylines(img, [pts], True, 0, thickness=3)
+    png_p = tmp_path / "u_front.png"
+    cv2.imwrite(str(png_p), img)
+    bounds = {"x": pad - 5, "y": pad - 5, "w": w_px + 10, "h": h_px + 10}
+
+    def _u_solid(leg_h: float) -> dict:
+        poly = [(-25, -15), (25, -15), (25, -15 + leg_h), (23, -15 + leg_h), (23, -13), (-23, -13), (-23, -15 + leg_h), (-25, -15 + leg_h)]
+        with bd.BuildPart() as bp:
+            with bd.BuildSketch(bd.Plane.XZ):
+                bd.Polygon(*poly, align=None)
+            bd.extrude(amount=40.0)
+        return tessellate_solid(bp.part)
+
+    ok_res = _compute_aligned_view_comparison(png_p, bounds, _u_solid(30.0), proj_axes=(0, 2))
+    assert ok_res["status"] == "PASS", f"Exact U-bracket should PASS CHECK_A, got {ok_res}"
+    bad_res = _compute_aligned_view_comparison(png_p, bounds, _u_solid(45.0), proj_axes=(0, 2))
+    assert bad_res["status"] == "FAIL", f"Wrong leg height U-bracket should FAIL CHECK_A, got {bad_res}"

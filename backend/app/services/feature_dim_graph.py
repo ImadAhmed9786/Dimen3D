@@ -294,14 +294,32 @@ def build_feature_dim_graph(
             qty = _extract_callout_qty(d) if role == "diameter" else None
             if qty is not None and cands:
                 hole_cands = [c for c in cands if c["feature_type"] in ("through_hole", "blind_hole", "counterbore", "central_bore")]
+                dim_vt = str(d.get("view_type") or "").strip().lower()
+                view_pool = (
+                    [hc for hc in hole_cands if str(hc.get("source_view") or "").strip().lower() == dim_vt]
+                    if dim_vt else []
+                )
+                active_pool = view_pool if view_pool else hole_cands
                 matching_grp: List[Tuple[float, Dict[str, Any]]] = []
-                for hc in hole_cands:
+                for hc in active_pool:
                     cp = hc.get("params", {}) or {}
                     cd = float(cp.get("diameter_mm") or 0.0)
                     if cd > 0.0:
                         dv = abs(cd - val_mm) / max(val_mm, cd, 1.0)
                         if dv <= MATCH_SCORE_THRESHOLD:
                             matching_grp.append((dv, hc))
+                # If view-scoped group didn't match qty, check full pool ONLY when total == qty
+                if len(matching_grp) != qty and active_pool is not hole_cands:
+                    full_grp: List[Tuple[float, Dict[str, Any]]] = []
+                    for hc in hole_cands:
+                        cp = hc.get("params", {}) or {}
+                        cd = float(cp.get("diameter_mm") or 0.0)
+                        if cd > 0.0:
+                            dv = abs(cd - val_mm) / max(val_mm, cd, 1.0)
+                            if dv <= MATCH_SCORE_THRESHOLD:
+                                full_grp.append((dv, hc))
+                    if len(full_grp) == qty:
+                        matching_grp = full_grp
                 if len(matching_grp) == qty:
                     grp_note = f"Shared {qty}× callout Ø{val_mm:g} mm bound to equal-diameter hole group ({', '.join(hc['id'] for _, hc in matching_grp)})."
                     for dv, hc in matching_grp:
