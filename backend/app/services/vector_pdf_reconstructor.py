@@ -731,20 +731,21 @@ def _try_build_l_or_u_bracket(
             if hd < 1.0:
                 continue
             hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
-            hy = round((top_v["cy"] - c["cy"]) * mm_per_pt, 3)
+            # Plane.XZ extrudes along -Y (0 -> -W_mm), so center Y sits at -W_mm / 2.0!
+            hy = round((top_v["cy"] - c["cy"]) * mm_per_pt - W_mm / 2.0, 3)
             ops.append({
                 "id": f"top_hole_{hi + 1}",
                 "name": f"Top Flange Hole Ø{hd:g} mm",
                 "op_type": "extrude_cut",
                 "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(y0 + t + 1.0, 3), "origin": [0, 0, round(y0 + t + 1.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
-                "entities": [{"id": f"th_{hi}", "kind": "circle", "cx": hx, "cy": round(hy + W_mm / 2.0, 3), "r": round(hd / 2.0, 3)}],
+                "entities": [{"id": f"th_{hi}", "kind": "circle", "cx": hx, "cy": hy, "r": round(hd / 2.0, 3)}],
                 "constraints": [],
                 "params": {"depth": t + 4.0, "direction": "-", "both": False},
             })
             features_meta.append({
                 "id": f"top_hole_{hi + 1}",
                 "feature_type": "through_hole",
-                "position_mm": [hx, round(hy + W_mm / 2.0, 3), 0.0],
+                "position_mm": [hx, hy, 0.0],
                 "orientation": [0.0, 0.0, 1.0],
                 "source_view": "top",
                 "explicit_or_inferred": "explicit",
@@ -755,7 +756,7 @@ def _try_build_l_or_u_bracket(
             hd = round(c["diameter"] * mm_per_pt, 3)
             if hd < 1.0:
                 continue
-            sy = round((c["cx"] - side_v["cx"]) * mm_per_pt + W_mm / 2.0, 3)
+            sy = round((c["cx"] - side_v["cx"]) * mm_per_pt - W_mm / 2.0, 3)
             sz = round((side_v["cy"] - c["cy"]) * mm_per_pt, 3)
             ops.append({
                 "id": f"side_hole_{hi + 1}",
