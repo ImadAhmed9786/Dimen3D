@@ -1243,9 +1243,10 @@ def _try_build_pillow_block(
     if r_lds:
         arch_r = round(float(r_lds[0]["value_mm"]), 3)
     # Find base thickness from Front H levels matching a vertical linear dim
+    # (Use h_lvls[1:] because semicircular arch tops have no flat horizontal line at H_mm!)
     h_lvls, _ = _view_hv_levels(front_v, mm_per_pt)
     base_t = None
-    for lv in h_lvls[1:-1]:
+    for lv in h_lvls[1:]:
         if 2.0 <= lv < bore_z - bore_d * 0.3:
             ld_bt = _match_linear_dim(parsed.get("linear_dims") or [], lv, view_type="front", axis="V", tol_mm=0.35)
             if ld_bt:

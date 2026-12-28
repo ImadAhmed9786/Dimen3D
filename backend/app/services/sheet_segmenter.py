@@ -433,7 +433,18 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
         for it in items:
             if it[0] == "re":
                 r = it[1]
-                rects.append((float(r.x0), float(r.y0), float(r.x1), float(r.y1)))
+                rx0, ry0, rx1, ry1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
+                rects.append((rx0, ry0, rx1, ry1))
+                # Expand stroked CAD rectangles into their 4 boundary segments (full-sheet borders are filtered below).
+                all_line_items.append((rx0, ry0, rx1, ry0, sw))
+                all_line_items.append((rx1, ry0, rx1, ry1, sw))
+                all_line_items.append((rx1, ry1, rx0, ry1, sw))
+                all_line_items.append((rx0, ry1, rx0, ry0, sw))
+            elif it[0] == "qu":
+                q = it[1]
+                qpts = [(float(p.x), float(p.y)) for p in (q.ul, q.ur, q.lr, q.ll)]
+                for qa, qb in zip(qpts, qpts[1:] + qpts[:1]):
+                    all_line_items.append((qa[0], qa[1], qb[0], qb[1], sw))
             elif it[0] == "l":
                 all_line_items.append((float(it[1].x), float(it[1].y), float(it[2].x), float(it[2].y), sw))
 
