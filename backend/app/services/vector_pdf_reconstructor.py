@@ -1634,6 +1634,9 @@ def _try_build_stepped_block(
         return None
     if list(front_v.get("circles") or []):
         return None
+    # Don't steal thin sheet-metal / L-brackets (which carry thickness or bend fillet leaders!)
+    if any(lc["kind"] in ("thickness", "wall_thickness", "floor_thickness", "fillet_radius") for lc in (parsed.get("leader_callouts") or [])):
+        return None
     L_mm = round(front_v["w"] * mm_per_pt, 3)
     H_mm = round(front_v["h"] * mm_per_pt, 3)
     W_mm = round(top_v["h"] * mm_per_pt, 3)
@@ -1791,10 +1794,19 @@ def _try_build_single_view_stepped_shaft(
 ) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
     """General Detector F: Single-view stepped revolved shaft from horizontal/vertical thick lines & Ø/chamfer leaders."""
     front_v = views_by_type.get("front")
-    if not front_v or "top" in views_by_type or "side" in views_by_type:
+    if not front_v or "side" in views_by_type:
         return None
     L_mm = round(front_v["w"] * mm_per_pt, 3)
     H_mm = round(front_v["h"] * mm_per_pt, 3)
+    # Allow a companion circular/square end cross-section view (e.g. SECTION A-A of a stepped shaft),
+    # while rejecting true 2-view plates/flanges whose top view spans the full shaft length!
+    if "top" in views_by_type:
+        tv = views_by_type["top"]
+        tw_mm = tv["w"] * mm_per_pt
+        th_mm = tv["h"] * mm_per_pt
+        is_end_section = abs(tw_mm - th_mm) <= max(2.0, max(tw_mm, th_mm) * 0.12) and max(tw_mm, th_mm) <= H_mm * 1.15
+        if not is_end_section:
+            return None
     if L_mm < H_mm * 1.5 or L_mm < 15.0:
         return None
     leaders = parsed.get("leader_callouts") or []
@@ -1984,8 +1996,8 @@ def reconstruct_cad_vector_pdf(
             _try_build_shell_enclosure,
             _try_build_pillow_block,
             _try_build_clevis,
-            _try_build_stepped_block,
             _try_build_l_or_u_bracket,
+            _try_build_stepped_block,
             _try_build_base_with_cyl_boss,
             _try_build_single_view_stepped_shaft,
             _try_build_plate_with_holes,
