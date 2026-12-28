@@ -617,7 +617,27 @@ def _compute_aligned_view_comparison(
         outer_idx = max(top_idxs, key=lambda i: cv2.contourArea(cnts[i]))
         best_c = cnts[outer_idx]
         outer_area = max(float(cv2.contourArea(best_c)), 1.0)
-        bx, by, bw, bh = cv2.boundingRect(best_c)
+        # Split section views (two halves separated by the bore) and other
+        # multi-body projections: silhouette is the UNION of substantial
+        # top-level contours in the view crop, not only the largest half.
+        # Thresholds below are unchanged.
+        _ob = cv2.boundingRect(best_c)
+        body_idxs = []
+        for i in top_idxs:
+            if float(cv2.contourArea(cnts[i])) < 0.08 * outer_area:
+                continue
+            _r = cv2.boundingRect(cnts[i])
+            # Split-section halves share the outer contour's row (similar
+            # height, vertically overlapping) or column; dimension text and
+            # other furniture in the crop do not.
+            _row = _r[3] >= 0.5 * _ob[3] and _r[1] < _ob[1] + _ob[3] and _ob[1] < _r[1] + _r[3]
+            _col = _r[2] >= 0.5 * _ob[2] and _r[0] < _ob[0] + _ob[2] and _ob[0] < _r[0] + _r[2]
+            if i == outer_idx or _row or _col:
+                body_idxs.append(i)
+        rects = [cv2.boundingRect(cnts[i]) for i in body_idxs]
+        bx = min(r[0] for r in rects); by = min(r[1] for r in rects)
+        bw = max(r[0] + r[2] for r in rects) - bx
+        bh = max(r[1] + r[3] for r in rects) - by
         if bw < 14 or bh < 14:
             return out
 
@@ -627,7 +647,8 @@ def _compute_aligned_view_comparison(
             out["aspect_deviation_pct"] = round(abs(model_ar - draw_ar) / draw_ar * 100.0, 1)
 
         dm_raw = np.zeros((bh, bw), dtype=np.uint8)
-        cv2.drawContours(dm_raw, [best_c - np.array([[[bx, by]]])], -1, 255, thickness=-1)
+        for i in body_idxs:
+            cv2.drawContours(dm_raw, [cnts[i] - np.array([[[bx, by]]])], -1, 255, thickness=-1)
 
         # Punch out closed internal holes/bores from the drawing itself (hollow-vs-hollow comparison).
         # Handles BOTH:

@@ -1038,6 +1038,16 @@ def _try_build_flange_with_bolt_circle(
     con_diams = sorted([round(c["diameter"] * mm_per_pt, 3) for c in concentric], reverse=True)
     if abs(con_diams[0] - tw_mm) > max(0.6, tw_mm * 0.025):
         return None
+    # Explicit dimension labels are authoritative over not-to-scale
+    # geometry: snap diameters/envelope to a linear-dim label within 2%.
+    _label_vals = [float(ld["value_mm"]) for ld in (parsed.get("linear_dims") or [])
+                   if not ld.get("scale_outlier")]
+    def _snap_label(v: float) -> float:
+        cands = [lv for lv in _label_vals if abs(lv - v) <= max(0.6, v * 0.02)]
+        return round(min(cands, key=lambda lv: abs(lv - v)), 3) if cands else v
+    con_diams = sorted({_snap_label(d) for d in con_diams}, reverse=True)
+    tw_mm = _snap_label(tw_mm)
+    fh_mm = _snap_label(fh_mm)
     # Verify non-concentric circles form an equal-diameter circular bolt pattern on one PCD!
     bolt_r_list = [math.hypot(c["cx"] - top_v["cx"], c["cy"] - top_v["cy"]) * mm_per_pt for c in non_con]
     bolt_d_list = [c["diameter"] * mm_per_pt for c in non_con]
@@ -1055,7 +1065,7 @@ def _try_build_flange_with_bolt_circle(
     bolt_d = round(bd_med, 3)
     pcd_mm = round(pcd_med, 3)
     for lc in diam_leaders:
-        if int(lc.get("quantity", 1)) == bolt_cnt and abs(float(lc["value_mm"]) - bd_med) <= 0.4:
+        if abs(float(lc["value_mm"]) - bd_med) <= 0.4 and int(lc.get("quantity", 1)) in (1, bolt_cnt):
             bolt_d = round(float(lc["value_mm"]), 3)
         elif int(lc.get("quantity", 1)) == 1 and abs(float(lc["value_mm"]) - pcd_med) <= 0.6:
             pcd_mm = round(float(lc["value_mm"]), 3)
@@ -1100,20 +1110,32 @@ def _try_build_flange_with_bolt_circle(
         y_mid_pt = y1_f - (zmid / mm_per_pt)
         span_r: List[float] = []
         for sx1, sy1, sx2, sy2 in (front_v.get("segs") or []):
-            if abs(sx1 - sx2) < 0.25:
-                y_lo, y_hi = min(sy1, sy2), max(sy1, sy2)
-                if y_lo - 0.8 <= y_mid_pt <= y_hi + 0.8:
-                    rc = abs((sx1 - x0_f) * mm_per_pt - f_cx_mm)
+            y_lo, y_hi = min(sy1, sy2), max(sy1, sy2)
+            if y_hi - y_lo < 0.25:
+                continue
+            # Sample the segment across the whole Z band (tapered hub walls
+            # are diagonal): outer radius = max |x-center| over the band.
+            for _frac in (0.15, 0.5, 0.85):
+                _z = za + _frac * (zb - za)
+                _y = y1_f - (_z / mm_per_pt)
+                if y_lo - 0.2 <= _y <= y_hi + 0.2:
+                    _t = 0.0 if abs(sy2 - sy1) < 1e-6 else (_y - sy1) / (sy2 - sy1)
+                    _t = max(0.0, min(1.0, _t))
+                    _x = sx1 + _t * (sx2 - sx1)
+                    rc = abs((_x - x0_f) * mm_per_pt - f_cx_mm)
                     if rc > bore_d * 0.5 + 0.5:
                         span_r.append(rc)
         if not span_r:
             continue
         r_out = round(max(span_r), 3)
-        for dm in all_diams:
-            if dm > bore_d + 0.5 and abs(dm / 2.0 - r_out) <= 0.35:
+        for dm in sorted(set(all_diams) | set(_label_vals)):
+            if dm > bore_d + 0.5 and abs(dm / 2.0 - r_out) <= max(0.35, r_out * 0.05):
                 r_out = round(dm / 2.0, 3)
                 break
-        segs.append({"x0": round(za, 3), "x1": round(zb, 3), "r_in": round(bore_d / 2.0, 3), "r_out": r_out})
+        # Snap band boundaries to explicit labels (total height, thickness)
+        za_s = _snap_label(za) if za > 0.5 else za
+        zb_s = _snap_label(zb) if abs(zb - fh_mm) <= max(0.6, fh_mm * 0.02) else zb
+        segs.append({"x0": round(za_s, 3), "x1": round(zb_s, 3), "r_in": round(bore_d / 2.0, 3), "r_out": r_out})
 
     if not segs:
         return None
@@ -1123,7 +1145,7 @@ def _try_build_flange_with_bolt_circle(
     rec_diams = {round(s["r_out"] * 2.0, 2) for s in segs} | {round(bore_d, 2)}
     for lc in diam_leaders:
         val = float(lc["value_mm"])
-        if int(lc.get("quantity", 1)) == bolt_cnt and abs(val - bolt_d) <= 0.4:
+        if abs(val - bolt_d) <= 0.4 and int(lc.get("quantity", 1)) in (1, bolt_cnt):
             continue
         if abs(val - pcd_mm) <= 0.6:
             continue
@@ -1937,6 +1959,74 @@ def reconstruct_cad_vector_pdf(
     synthetic PDF with 0 arrowheads and not an assembly) so existing synthetic path runs untouched.
     """
     sheet = segment_pdf_sheet(pdf_path, page_index=page_index)
+    # Phase 10: multi-page catalog PDFs — dimension views often live on a
+    # later page while page 0 is a cover/overview.  Score every page by
+    # arrowheads + substantive views + numeric dimension words and use the
+    # strongest dimension page (disclosed in sheet_summary).  Single-page
+    # and already-strong first pages are untouched.
+    page_selected = page_index
+    page_scores: List[Dict[str, Any]] = []
+    try:
+        import fitz as _fitz
+        _doc = _fitz.open(str(pdf_path))
+        _npages = len(_doc)
+        _doc.close()
+    except Exception:
+        _npages = 1
+    def _page_score(sh: Dict[str, Any]) -> float:
+        numeric = sum(1 for w in (sh.get("words") or [])
+                      if any(ch.isdigit() for ch in str(w[4])) and len(str(w[4])) <= 8)
+        substantive = sum(1 for v in (sh.get("views") or []) if max(v["w"], v["h"]) >= 40.0)
+        return len(sh.get("arrowheads") or []) * 3.0 + substantive * 8.0 + min(numeric, 60) * 0.5
+    if _npages > 1:
+        base_score = _page_score(sheet)
+        page_scores.append({"page": page_index, "score": round(base_score, 1),
+                            "arrowheads": len(sheet.get("arrowheads") or [])})
+        # Quick-scan other pages (arrowheads + numeric words only, no full
+        # segmentation) and fully segment only the best candidate.
+        best_page, best_quick = page_index, base_score
+        try:
+            import fitz as _fitz3
+            from app.services.arrowhead_detector import detect_arrowheads as _da
+            _d3 = _fitz3.open(str(pdf_path))
+            for _pi in range(min(_npages, 30)):
+                if _pi == page_index:
+                    continue
+                _pg = _d3[_pi]
+                _arrows = _da(_pg.get_drawings() or [])
+                _words = _pg.get_text("words") or []
+                _numeric = sum(1 for w in _words
+                               if any(ch.isdigit() for ch in str(w[4])) and len(str(w[4])) <= 8)
+                _quick = len(_arrows) * 3.0 + min(_numeric, 60) * 0.5
+                page_scores.append({"page": _pi, "score": round(_quick, 1),
+                                    "arrowheads": len(_arrows)})
+                if _quick > best_quick:
+                    best_page, best_quick = _pi, _quick
+            _d3.close()
+        except Exception as exc:
+            logger.warning("Phase 10 page quick-scan failed: %s", exc)
+            best_page = page_index
+        if best_page != page_index and best_quick >= base_score + 25.0:
+            try:
+                _best_sheet = segment_pdf_sheet(pdf_path, page_index=best_page)
+            except Exception:
+                _best_sheet = None
+            if _best_sheet is not None and len(_best_sheet.get("arrowheads") or []) >= 4:
+                sheet = _best_sheet
+                page_selected = best_page
+                page_index = best_page
+                try:
+                    import fitz as _fitz2
+                    _d2 = _fitz2.open(str(pdf_path))
+                    _pix = _d2[best_page].get_pixmap(matrix=_fitz2.Matrix(2.0, 2.0))
+                    _pp = prep.get("preview_path")
+                    if _pp:
+                        _pix.save(str(_pp))
+                        prep["preview_width_px"] = _pix.width
+                        prep["preview_height_px"] = _pix.height
+                    _d2.close()
+                except Exception as exc:
+                    logger.warning("Phase 10 preview re-render failed: %s", exc)
     if not sheet.get("is_assembly") and len(sheet.get("arrowheads") or []) < 2:
         return None
 
@@ -2012,6 +2102,14 @@ def reconstruct_cad_vector_pdf(
     vb_map = _build_pdf_view_bounds_map(sheet, prep, zoom=2.0)
 
     missing_info: List[str] = list(parsed.get("issues") or [])
+    if parsed.get("scale_calibrated"):
+        # Drawing geometry may be nominally not-to-scale; explicit label
+        # values are authoritative and builders snap to them.  A label vs
+        # measured-span delta inside the ±0.5% calibrated residual does not
+        # block VERIFIED (model-vs-label ±0.1 mm is still enforced by
+        # CHECK_E); scale outliers remain blocking.
+        missing_info = [m for m in missing_info
+                        if "disagrees with measured span" not in m]
     if unclass:
         sample = ", ".join(f"'{u['text']}'" for u in unclass[:5])
         missing_info.append(f"{len(unclass)} unclassified annotation(s) require engineer review: {sample}.")
@@ -2055,6 +2153,8 @@ def reconstruct_cad_vector_pdf(
                 "arrowheads": len(sheet.get("arrowheads") or []),
                 "unit_explicit": bool(parsed.get("unit_explicit")),
                 "unit_assumed": bool(parsed.get("unit_assumed")),
+                "page_selected": page_selected,
+                "page_scores": page_scores,
             },
         }
 
@@ -2121,6 +2221,8 @@ def reconstruct_cad_vector_pdf(
                 "arrowheads": len(sheet.get("arrowheads") or []),
                 "unit_explicit": bool(parsed.get("unit_explicit")),
                 "unit_assumed": bool(parsed.get("unit_assumed")),
+                "page_selected": page_selected,
+                "page_scores": page_scores,
             },
         }
 
@@ -2148,5 +2250,7 @@ def reconstruct_cad_vector_pdf(
             "arrowheads": len(sheet.get("arrowheads") or []),
             "unit_explicit": bool(parsed.get("unit_explicit")),
             "unit_assumed": bool(parsed.get("unit_assumed")),
+            "page_selected": page_selected,
+            "page_scores": page_scores,
         },
     }

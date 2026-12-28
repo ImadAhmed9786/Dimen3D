@@ -1,7 +1,7 @@
 {
   "summary": {
     "staged_count": 23,
-    "elapsed_s": 209.0,
+    "elapsed_s": 195.1,
     "overall": {
       "count": 23,
       "VERIFIED": 5,
@@ -13,9 +13,9 @@
       "CHECK_A_FAIL": 10,
       "watertight_sanity_count": 8,
       "silent_wrong_verified_count": 0,
-      "mean_boolean_iou_3d": 0.8289,
-      "mean_volume_error_pct": 3.4076,
-      "mean_max_bbox_err_mm": 9.0005,
+      "mean_boolean_iou_3d": 0.8288,
+      "mean_volume_error_pct": 3.4081,
+      "mean_max_bbox_err_mm": 9.0006,
       "mean_cyl_diam_err_mm": 6.625,
       "mean_hole_pos_err_mm": 132.2086,
       "max_hole_pos_err_mm": 999.0
@@ -87,8 +87,8 @@
         "watertight_sanity_count": 7,
         "silent_wrong_verified_count": 0,
         "mean_boolean_iou_3d": 0.8576,
-        "mean_volume_error_pct": 2.3889,
-        "mean_max_bbox_err_mm": 6.8577,
+        "mean_volume_error_pct": 2.3894,
+        "mean_max_bbox_err_mm": 6.8579,
         "mean_cyl_diam_err_mm": 4.1429,
         "mean_hole_pos_err_mm": 148.9466,
         "max_hole_pos_err_mm": 999.0
@@ -102,11 +102,10 @@
       "MISSING_THICKNESS": 5,
       "SECTION_VIEW_MISSING": 5,
       "CHECK_A_WARN": 4,
-      "CALLOUT_DISAGREEMENT": 2,
+      "SCALE_CALIBRATION_RESIDUAL": 4,
       "FALLBACK_USED": 2,
       "HOLE_DEPTH_UNCONFIRMED": 1,
-      "HOLE_COUNT_MISMATCH": 1,
-      "SCALE_CALIBRATION_RESIDUAL": 1
+      "HOLE_COUNT_MISMATCH": 1
     }
   },
   "results": [
@@ -119,7 +118,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 13.65,
+      "elapsed_s": 9.82,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -157,9 +156,9 @@
       "surface_area_error_pct": 0.0,
       "boolean_iou_3d": 1.0,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.012,
-      "p95_surface_dist_mm": 0.053,
-      "hausdorff_dist_mm": 0.31,
+      "mean_surface_dist_mm": 0.011,
+      "p95_surface_dist_mm": 0.05,
+      "hausdorff_dist_mm": 0.313,
       "ref_cylinder_count": 3,
       "rec_cylinder_count": 3,
       "ref_diameters_mm": [
@@ -174,7 +173,7 @@
       ],
       "max_cylinder_diam_error_mm": 0.0,
       "hole_pos_err_mean_mm": 0.0,
-      "hole_pos_err_max_mm": 0.001
+      "hole_pos_err_max_mm": 0.0
     },
     {
       "id": "REAL_02",
@@ -185,7 +184,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/l-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.43,
+      "elapsed_s": 7.83,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -207,21 +206,21 @@
         50.0
       ],
       "bbox_error_axis_mm": [
-        0.0,
-        0.0,
-        0.001
-      ],
-      "bbox_error_sorted_mm": [
-        0.0,
+        0.001,
         0.001,
         0.0
       ],
+      "bbox_error_sorted_mm": [
+        0.001,
+        0.0,
+        0.001
+      ],
       "max_bbox_error_mm": 0.001,
       "ref_volume_mm3": 20453.1,
-      "rec_volume_mm3": 20453.3,
-      "volume_error_pct": 0.001,
-      "surface_area_error_pct": 0.001,
-      "boolean_iou_3d": 1.0,
+      "rec_volume_mm3": 20452.4,
+      "volume_error_pct": 0.004,
+      "surface_area_error_pct": 0.003,
+      "boolean_iou_3d": 0.9999,
       "alignment_used": "identity",
       "mean_surface_dist_mm": 0.002,
       "p95_surface_dist_mm": 0.005,
@@ -249,7 +248,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/stepped-shaft-keyway-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 6.01,
+      "elapsed_s": 6.03,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -320,7 +319,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flanged-bushing-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.87,
+      "elapsed_s": 5.89,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -386,7 +385,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/electronics-enclosure-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 9.03,
+      "elapsed_s": 8.43,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -453,7 +452,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/formed-u-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.44,
+      "elapsed_s": 8.54,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -475,23 +474,23 @@
         30.0
       ],
       "bbox_error_axis_mm": [
-        0.001,
+        0.002,
         0.001,
         0.0
       ],
       "bbox_error_sorted_mm": [
-        0.001,
+        0.002,
         0.001,
         0.0
       ],
-      "max_bbox_error_mm": 0.001,
+      "max_bbox_error_mm": 0.002,
       "ref_volume_mm3": 7952.0,
-      "rec_volume_mm3": 7951.7,
-      "volume_error_pct": 0.004,
-      "surface_area_error_pct": 0.003,
-      "boolean_iou_3d": 0.9997,
+      "rec_volume_mm3": 7951.6,
+      "volume_error_pct": 0.005,
+      "surface_area_error_pct": 0.004,
+      "boolean_iou_3d": 0.9994,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 0.0,
+      "mean_surface_dist_mm": 0.001,
       "p95_surface_dist_mm": 0.001,
       "hausdorff_dist_mm": 0.001,
       "ref_cylinder_count": 4,
@@ -588,7 +587,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.23,
+      "elapsed_s": 3.34,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -609,7 +608,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.19,
+      "elapsed_s": 1.83,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -633,7 +632,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.76,
+      "elapsed_s": 2.74,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -654,7 +653,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.41,
+      "elapsed_s": 2.88,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -676,7 +675,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.71,
+      "elapsed_s": 2.3,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -697,20 +696,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.99,
+      "elapsed_s": 1.91,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
-        "CALLOUT_DISAGREEMENT",
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "SCALE_CALIBRATION_RESIDUAL",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Linear dim '120' (120.00 mm) disagrees with measured span (119.00 mm, \u0394=1.00 mm > 0.1 mm).",
+        "Linear dim '120' (120.00 mm) is a scale outlier in view 'front': ratio deviates 0.84% from view median (measured 119.00 mm, \u0394=1.00 mm); excluded from scale calibration.",
         "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
         "1 unclassified annotation(s) require engineer review: '1,3'.",
-        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
       "unconsumed_callouts_count": 6,
       "error": null
@@ -724,21 +723,21 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.92,
+      "elapsed_s": 1.98,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
-        "CALLOUT_DISAGREEMENT",
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "SCALE_CALIBRATION_RESIDUAL",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Linear dim '50' (50.00 mm) disagrees with measured span (30.00 mm, \u0394=20.00 mm > 0.1 mm).",
-        "Linear dim '30' (30.00 mm) disagrees with measured span (50.00 mm, \u0394=20.00 mm > 0.1 mm).",
+        "Linear dim '50' (50.00 mm) is a scale outlier in view 'top': ratio deviates 66.67% from view median (measured 30.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
+        "Linear dim '30' (30.00 mm) is a scale outlier in view 'top': ratio deviates 40.00% from view median (measured 50.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
         "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
         "1 unclassified annotation(s) require engineer review: 'A-A'.",
-        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
       ],
       "unconsumed_callouts_count": 4,
       "error": null
@@ -752,7 +751,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.04,
+      "elapsed_s": 3.74,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -773,19 +772,20 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.53,
+      "elapsed_s": 2.73,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "SCALE_CALIBRATION_RESIDUAL",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
+        "Linear dim '130' (130.00 mm) is a scale outlier in view 'top': ratio deviates 18.18% from view median (measured 110.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
+        "Linear dim '110' (110.00 mm) is a scale outlier in view 'top': ratio deviates 15.38% from view median (measured 130.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
         "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-        "1 unclassified annotation(s) require engineer review: '130'.",
-        "Hole callout '\u230022' specifies 1\u00d7 \u00d822 mm, but found 0 matching circles in Top view.",
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
       "unconsumed_callouts_count": 8,
       "error": null
@@ -799,7 +799,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.9,
+      "elapsed_s": 1.73,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -823,7 +823,7 @@
       "source_url_or_ref": "https://dcc-lho.ligo.org/public/0098/D1201528/001/D1201528-v1.PDF",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.94,
+      "elapsed_s": 2.51,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -848,7 +848,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 26.06,
+      "elapsed_s": 22.5,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -878,7 +878,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 30.82,
+      "elapsed_s": 28.87,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -910,7 +910,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 25.67,
+      "elapsed_s": 24.47,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -938,7 +938,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 25.76,
+      "elapsed_s": 24.17,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
@@ -1014,7 +1014,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 16.51,
+      "elapsed_s": 15.67,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [

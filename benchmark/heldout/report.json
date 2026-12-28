@@ -1,7 +1,7 @@
 {
   "summary": {
     "n": 22,
-    "elapsed_s": 889.9,
+    "elapsed_s": 362.7,
     "automatic": {
       "NEEDS CLARIFICATION": 22
     },
@@ -20,28 +20,29 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 38,
+        "unclassified": 94,
         "missing": [
+          "Linear dim 'A 3.2' (3.20 mm) disagrees with measured span (23.30 mm, \u0394=20.10 mm > 0.1 mm).",
+          "Linear dim '25' (25.00 mm) disagrees with measured span (13.42 mm, \u0394=11.58 mm > 0.1 mm).",
           "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "38 unclassified annotation(s) require engineer review: 'SS', '6.3', '1018', '-', '4-C2 or less 3.2'.",
+          "94 unclassified annotation(s) require engineer review: '6.3', '4-C2 or less 3.2', '6.3', '3.2', '25'.",
           "Parametric drawing: dimensions are symbols (B, T, L, G) keyed to a size table. Select a variant row to bind dimensions: SSM.",
-          "Multi-part detail sheet detected (part isolation confidence low). Select which part to reconstruct: Hole, CC, Hole.",
-          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+          "Multi-part detail sheet detected (part isolation confidence low). Select which part to reconstruct: Hole, CC, Hole."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 38,
+        "unclassified": 94,
         "confirmations": [
           "units",
           "variant",
           "part"
         ],
         "missing": [
-          "Linear dim 'T' (6.00 mm) disagrees with measured span (14.64 mm, \u0394=8.64 mm > 0.1 mm).",
-          "Linear dim 'B' (75.00 mm) disagrees with measured span (20.88 mm, \u0394=54.12 mm > 0.1 mm).",
-          "38 unclassified annotation(s) require engineer review: 'SS', '6.3', '1018', '-', '4-C2 or less 3.2'.",
+          "Linear dim 'B' (75.00 mm) is a scale outlier in view 'detail': ratio deviates 144.00% from view median (measured 30.74 mm, \u0394=44.26 mm); excluded from scale calibration.",
+          "Linear dim 'A 3.2' (3.20 mm) is a scale outlier in view 'detail': ratio deviates 94.00% from view median (measured 53.36 mm, \u0394=50.16 mm); excluded from scale calibration.",
+          "94 unclassified annotation(s) require engineer review: '6.3', '4-C2 or less 3.2', '25', '6.3', '3.2'.",
           "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
@@ -113,28 +114,28 @@
       "part_type": "spherical flange bearing housing 2/4-hole (parametric)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 0,
+        "check_a": "FAIL",
+        "unclassified": 11,
         "missing": [
-          "No explicit dimension text was extracted. Verify all primary dimensions manually before generating the CAD solid.",
-          "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 53.79% exceeds \u00b10.5% tolerance (sx=0.08292, sy=0.03831 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+          "11 unclassified annotation(s) require engineer review: '\u00ae', 'Ball - iglide\u00ae L280', 'iglide\u00ae R, iglide\u00ae J and iglide\u00ae J4', 'dB', 'd1'.",
+          "Parametric drawing: dimensions are symbols (d1, dB, H, L, J, A1, Ag, N) keyed to a size table. Select a variant row to bind dimensions: EFOI-03, EFOI-04, EFOI-05, EFOI-06, EFOI-07, EFOI-08, EFOI-10, EFOI-12, EFOI-16.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 0,
+        "check_a": "FAIL",
+        "unclassified": 11,
+        "confirmations": [
+          "units",
+          "variant"
+        ],
         "missing": [
-          "No explicit dimension text was extracted. Verify all primary dimensions manually before generating the CAD solid.",
-          "Primary 'length' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Primary 'width' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 53.79% exceeds \u00b10.5% tolerance (sx=0.08292, sy=0.03831 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+          "Linear dim 'd1' (0.19 mm) is a scale outlier in view 'top': ratio deviates 31.03% from view median (measured 0.28 mm, \u0394=0.09 mm); excluded from scale calibration.",
+          "Linear dim 'J' (0.94 mm) is a scale outlier in view 'top': ratio deviates 5.90% from view median (measured 0.89 mm, \u0394=0.05 mm); excluded from scale calibration.",
+          "6 unclassified annotation(s) require engineer review: '\u00ae', 'Ball - iglide\u00ae L280', 'iglide\u00ae R, iglide\u00ae J and iglide\u00ae J4', '2 mounting holess', 'mm'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
     },
@@ -145,24 +146,24 @@
       "part_type": "mini free-mount cylinder block housing (parametric)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 0,
+        "check_a": "WARN",
+        "unclassified": 60,
         "missing": [
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Bolt-circle PCD and hole diameters require explicit scale confirmation.",
-          "Front height (878 px) and Side height (288 px) differ by 67% \u2014 check view pairing."
+          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+          "60 unclassified annotation(s) require engineer review: 'Specific Product Precautions 4', '6, 8, 10 12, 16', '20', '10', 'KJS02-M3'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 0,
+        "check_a": "WARN",
+        "unclassified": 60,
+        "confirmations": [
+          "units"
+        ],
         "missing": [
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Bolt-circle PCD and hole diameters require explicit scale confirmation.",
-          "Front height (878 px) and Side height (288 px) differ by 67% \u2014 check view pairing."
+          "60 unclassified annotation(s) require engineer review: 'Specific Product Precautions 4', '6, 8, 10 12, 16', '20', '10', 'KJS02-M3'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
     },
@@ -174,25 +175,29 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 0,
+        "unclassified": 28,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing."
+          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+          "28 unclassified annotation(s) require engineer review: '2 x O through', 'N', 'BZ', 'CLM2', '\u00f8T'.",
+          "Parametric drawing: dimensions are symbols (A, AA, AG, AH, AI, AJ, AK, AL, AO, B, BZ, GC, GD, GK) keyed to a size table. Select a variant row to bind dimensions: 75,, 75,#2, 150,, row-4.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 0,
+        "unclassified": 28,
+        "confirmations": [
+          "units",
+          "variant"
+        ],
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing."
+          "Linear dim 'AJ' (108.00 mm) is a scale outlier in view 'top': ratio deviates 3.33% from view median (measured 104.52 mm, \u0394=3.48 mm); excluded from scale calibration.",
+          "Linear dim 'AG' (134.00 mm) is a scale outlier in view 'top': ratio deviates 14.22% from view median (measured 117.31 mm, \u0394=16.69 mm); excluded from scale calibration.",
+          "Linear dim 'AI' (92.00 mm) is a scale outlier in view 'top': ratio deviates 14.09% from view median (measured 80.63 mm, \u0394=11.37 mm); excluded from scale calibration.",
+          "Linear dim 'AA' (11.00 mm) is a scale outlier in view 'top': ratio deviates 95.60% from view median (measured 249.74 mm, \u0394=238.74 mm); excluded from scale calibration.",
+          "Linear dim 'BZ' (73.50 mm) is a scale outlier in view 'top': ratio deviates 1.56% from view median (measured 72.37 mm, \u0394=1.13 mm); excluded from scale calibration.",
+          "Linear dim 'A' (94.00 mm) is a scale outlier in view 'top': ratio deviates 19.97% from view median (measured 117.46 mm, \u0394=23.46 mm); excluded from scale calibration."
         ]
       }
     },
@@ -204,25 +209,21 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 0,
+        "unclassified": 5,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 97.65% exceeds \u00b10.5% tolerance (sx=0.11191, sy=4.75676 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Dimension-line scale residual 0.00% exceeds \u00b10.5% tolerance.",
+          "5 unclassified annotation(s) require engineer review: '4.50', '4X', '4X', '.75', '2X'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "WARN",
-        "unclassified": 0,
+        "unclassified": 5,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 97.65% exceeds \u00b10.5% tolerance (sx=0.11191, sy=4.75676 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Dimension-line scale residual 0.00% exceeds \u00b10.5% tolerance.",
+          "5 unclassified annotation(s) require engineer review: '4.50', '4X', '4X', '.75', '2X'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
     },
@@ -234,19 +235,30 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 66,
+        "unclassified": 17,
         "missing": [
-          "Multi-part assembly drawing detected (not a single part). Separate individual part drawings are required.",
-          "66 unclassified annotation(s) require engineer review: '55', '4 PLCS 10', '13', '3X 6X', '11'."
+          "Linear dim '1.62' (1.62 mm) is a scale outlier in view 'detail': ratio deviates 101.21% from view median (measured 0.81 mm, \u0394=0.81 mm); excluded from scale calibration.",
+          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration.",
+          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 1514.87% from view median (measured 0.09 mm, \u0394=1.41 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 1.15 mm, \u0394=0.40 mm); excluded from scale calibration.",
+          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 86.45% from view median (measured 1.85 mm, \u0394=1.60 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 0.56 mm, \u0394=0.19 mm); excluded from scale calibration."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 66,
+        "unclassified": 17,
+        "confirmations": [
+          "units"
+        ],
         "missing": [
-          "Multi-part assembly drawing detected (not a single part). Separate individual part drawings are required.",
-          "66 unclassified annotation(s) require engineer review: '55', '4 PLCS 10', '13', '3X 6X', '11'."
+          "Linear dim '1.62' (1.62 mm) is a scale outlier in view 'detail': ratio deviates 101.21% from view median (measured 0.81 mm, \u0394=0.81 mm); excluded from scale calibration.",
+          "Linear dim '.34' (0.34 mm) is a scale outlier in view 'detail': ratio deviates 95.73% from view median (measured 7.97 mm, \u0394=7.63 mm); excluded from scale calibration.",
+          "Linear dim '1.500' (1.50 mm) is a scale outlier in view 'detail': ratio deviates 1514.87% from view median (measured 0.09 mm, \u0394=1.41 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 1.15 mm, \u0394=0.40 mm); excluded from scale calibration.",
+          "Linear dim '.25' (0.25 mm) is a scale outlier in view 'detail': ratio deviates 86.45% from view median (measured 1.85 mm, \u0394=1.60 mm); excluded from scale calibration.",
+          "Linear dim '.75' (0.75 mm) is a scale outlier in view 'detail': ratio deviates 35.00% from view median (measured 0.56 mm, \u0394=0.19 mm); excluded from scale calibration."
         ]
       }
     },
@@ -257,31 +269,28 @@
       "part_type": "straight bushing AS81934/1 (symbol dims + tolerance table)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 0,
+        "check_a": "PASS",
+        "unclassified": 12,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 86.77% exceeds \u00b10.5% tolerance (sx=13.22983, sy=99.97493 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+          "12 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
+          "Parametric drawing: dimensions are symbols (B, D) keyed to a size table. Select a variant row to bind dimensions: -04, -05, -06, -07, -08, -09, -10, -11, -12, -14, -16, -18.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 0,
+        "check_a": "PASS",
+        "unclassified": 12,
         "confirmations": [
+          "units",
           "variant"
         ],
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Scale calibration residual 86.77% exceeds \u00b10.5% tolerance (sx=13.22983, sy=99.97493 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Linear dim 'B' (6.39 mm) disagrees with measured span (7.00 mm, \u0394=0.61 mm > 0.1 mm).",
+          "Linear dim 'D' (9.55 mm) disagrees with measured span (8.78 mm, \u0394=0.77 mm > 0.1 mm).",
+          "12 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '.030 (0.76mm)', '.020 (0.51mm)', '15\u00b0 \u00b1 2\u00b0'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
     },
@@ -293,30 +302,27 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 0,
+        "unclassified": 27,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "NEEDS CLARIFICATION: suspect dimension 'length' = 25400.0 (value 25400 for 'length' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed."
+          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
+          "27 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 (0.51mm)'.",
+          "Parametric drawing: dimensions are symbols (B, D, F, H) keyed to a size table. Select a variant row to bind dimensions: -04, -05, -06, -07, -08, -09, -10, -11, -12, -14, -16, -18.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 0,
+        "unclassified": 27,
         "confirmations": [
+          "units",
           "variant"
         ],
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Primary 'height' dimension was not extracted from the drawing (UI placeholder only \u2014 engineer confirmation required).",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "NEEDS CLARIFICATION: suspect dimension 'length' = 25400.0 (value 25400 for 'length' exceeds the plausible maximum 10000 mm (possible unit/catalog-number confusion)). A placeholder was substituted and export is blocked until the true value is confirmed."
+          "Linear dim 'D' (9.55 mm) disagrees with measured span (5.78 mm, \u0394=3.77 mm > 0.1 mm).",
+          "Linear dim 'F' (1.59 mm) disagrees with measured span (4.56 mm, \u0394=2.98 mm > 0.1 mm).",
+          "27 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 (0.51mm)'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
         ]
       }
     },
@@ -328,23 +334,23 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 8,
+        "unclassified": 1,
         "missing": [
-          "8 unclassified annotation(s) require engineer review: 'B = A - 2 x pipe wall (ASME B36.10M and B36.19M).', 'X 117', 'B 77.9', '37.5\u00b0', 'Y 78'.",
+          "1 unclassified annotation(s) require engineer review: '37.5\u00b0'.",
           "Parametric drawing: dimensions are symbols (B, CS, SS) keyed to a size table. Select a variant row to bind dimensions: Sch, Sch#2, Sch#3, Sch#4, Sch#5, Sch#6, XXS.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Ambiguous diameter 22.2 mm callout matches both 'bolt_hole_1' (score=0.000) and 'bolt_hole_2' (score=0.000)."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 8,
+        "unclassified": 1,
         "confirmations": [
           "variant"
         ],
         "missing": [
-          "8 unclassified annotation(s) require engineer review: 'B = A - 2 x pipe wall (ASME B36.10M and B36.19M).', 'X 117', 'B 77.9', '37.5\u00b0', 'Y 78'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "1 unclassified annotation(s) require engineer review: '37.5\u00b0'.",
+          "Ambiguous diameter 22.2 mm callout matches both 'bolt_hole_1' (score=0.000) and 'bolt_hole_2' (score=0.000)."
         ]
       }
     },
@@ -358,12 +364,12 @@
         "check_a": "FAIL",
         "unclassified": 25,
         "missing": [
-          "Linear dim '8' (8.00 mm) disagrees with measured span (3.50 mm, \u0394=4.50 mm > 0.1 mm).",
-          "Linear dim '1000' (1000.00 mm) disagrees with measured span (89.97 mm, \u0394=910.03 mm > 0.1 mm).",
-          "Linear dim '4' (4.00 mm) disagrees with measured span (12.00 mm, \u0394=8.00 mm > 0.1 mm).",
-          "Linear dim '7' (7.00 mm) disagrees with measured span (19.13 mm, \u0394=12.13 mm > 0.1 mm).",
-          "Units assumed mm \u2014 confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)",
-          "25 unclassified annotation(s) require engineer review: '1978, 1979, 1980, AND 1981', 'SEE NOTE 2.', '1 \"', '1 \"', 'WELDING, OR A709'."
+          "Linear dim '4' (4.00 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 12.00 mm, \u0394=8.00 mm); excluded from scale calibration.",
+          "Linear dim '1000' (1000.00 mm) is a scale outlier in view 'front': ratio deviates 8788.93% from view median (measured 11.25 mm, \u0394=988.75 mm); excluded from scale calibration.",
+          "Linear dim '8' (8.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 4.13 mm, \u0394=3.87 mm); excluded from scale calibration.",
+          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 97.27% from view median (measured 36.67 mm, \u0394=35.67 mm); excluded from scale calibration.",
+          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 16.31 mm, \u0394=15.31 mm); excluded from scale calibration.",
+          "Linear dim '7' (7.00 mm) is a scale outlier in view 'side': ratio deviates 213.82% from view median (measured 2.23 mm, \u0394=4.77 mm); excluded from scale calibration."
         ]
       },
       "confirmed": {
@@ -374,12 +380,12 @@
           "units"
         ],
         "missing": [
-          "Linear dim '8' (8.00 mm) disagrees with measured span (3.50 mm, \u0394=4.50 mm > 0.1 mm).",
-          "Linear dim '1000' (1000.00 mm) disagrees with measured span (89.97 mm, \u0394=910.03 mm > 0.1 mm).",
-          "Linear dim '4' (4.00 mm) disagrees with measured span (12.00 mm, \u0394=8.00 mm > 0.1 mm).",
-          "Linear dim '7' (7.00 mm) disagrees with measured span (19.13 mm, \u0394=12.13 mm > 0.1 mm).",
-          "25 unclassified annotation(s) require engineer review: '1978, 1979, 1980, AND 1981', 'SEE NOTE 2.', '1 \"', '1 \"', 'WELDING, OR A709'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Linear dim '4' (4.00 mm) is a scale outlier in view 'detail': ratio deviates 66.67% from view median (measured 12.00 mm, \u0394=8.00 mm); excluded from scale calibration.",
+          "Linear dim '1000' (1000.00 mm) is a scale outlier in view 'front': ratio deviates 8788.93% from view median (measured 11.25 mm, \u0394=988.75 mm); excluded from scale calibration.",
+          "Linear dim '8' (8.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 4.13 mm, \u0394=3.87 mm); excluded from scale calibration.",
+          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 97.27% from view median (measured 36.67 mm, \u0394=35.67 mm); excluded from scale calibration.",
+          "Linear dim '1' (1.00 mm) is a scale outlier in view 'front': ratio deviates 93.87% from view median (measured 16.31 mm, \u0394=15.31 mm); excluded from scale calibration.",
+          "Linear dim '7' (7.00 mm) is a scale outlier in view 'side': ratio deviates 213.82% from view median (measured 2.23 mm, \u0394=4.77 mm); excluded from scale calibration."
         ]
       }
     },
@@ -484,7 +490,7 @@
       "part_type": "screw jack body/nut/cup/spindle details",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "WARN",
         "unclassified": 0,
         "missing": [
           "Part thickness / height not explicitly tagged.",
@@ -494,7 +500,7 @@
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "WARN",
         "unclassified": 0,
         "missing": [
           "Part thickness / height not explicitly tagged.",
@@ -654,7 +660,7 @@
       "part_type": "machine vice base plate + end plate + screw",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "WARN",
         "unclassified": 0,
         "missing": [
           "Primary length or outer diameter not explicitly tagged.",
@@ -667,7 +673,7 @@
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "WARN",
         "unclassified": 0,
         "missing": [
           "Primary length or outer diameter not explicitly tagged.",

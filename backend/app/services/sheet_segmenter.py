@@ -377,7 +377,13 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     drawings = page.get_drawings() or []
     rects: List[Tuple[float, float, float, float]] = []
     all_line_items: List[Tuple[float, float, float, float, float]] = []  # (x1,y1,x2,y2, width)
-    arrowheads: List[Dict[str, Any]] = []
+
+    # Phase 10: geometric arrowhead/terminator detection (filled+stroked
+    # triangles, merged-path subpath triangles, dots; glyph outlines rejected).
+    from app.services.arrowhead_detector import detect_arrowheads, detect_tick_terminators
+    arrowheads: List[Dict[str, Any]] = detect_arrowheads(drawings)
+    _arrow_tips = [(a["tip"][0], a["tip"][1]) for a in arrowheads]
+    curve_circles: List[Dict[str, float]] = []
 
     for dr in drawings:
         sw = float(dr.get("width") or 0.0)
@@ -386,48 +392,32 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
         items = dr.get("items") or []
         drect = dr.get("rect")
 
-        # Detect filled black arrowhead polygons (small 3–4 vertex filled triangles/darts with no stroke or thin stroke)
-        if _is_dark_color(fill) and drect is not None:
-            rw = float(drect.width)
-            rh = float(drect.height)
-            area = rw * rh
-            if 1.5 <= area <= 400.0 and max(rw, rh) <= 28.0 and 2 <= len(items) <= 6 and not _is_dark_color(stroke):
-                pts: List[Tuple[float, float]] = []
-                for it in items:
-                    if it[0] == "l":
-                        pts.append((float(it[1].x), float(it[1].y)))
-                        pts.append((float(it[2].x), float(it[2].y)))
-                    elif it[0] == "qu":
-                        q = it[1]
-                        pts.extend([(float(p.x), float(p.y)) for p in (q.ul, q.ur, q.lr, q.ll)])
-                if len(pts) >= 3:
-                    # Deduplicate vertices
-                    uniq: List[Tuple[float, float]] = []
-                    for p in pts:
-                        if not any(math.hypot(p[0] - u[0], p[1] - u[1]) < 0.25 for u in uniq):
-                            uniq.append(p)
-                    if len(uniq) >= 3:
-                        # Sharpest tip vertex = furthest from centroid of the other vertices
-                        best_tip = max(
-                            uniq,
-                            key=lambda p: math.hypot(
-                                p[0] - sum(u[0] for u in uniq if u != p) / (len(uniq) - 1),
-                                p[1] - sum(u[1] for u in uniq if u != p) / (len(uniq) - 1),
-                            ),
-                        )
-                        bcx = sum(u[0] for u in uniq if u != best_tip) / max(len(uniq) - 1, 1)
-                        bcy = sum(u[1] for u in uniq if u != best_tip) / max(len(uniq) - 1, 1)
-                        vx, vy = best_tip[0] - bcx, best_tip[1] - bcy
-                        vn = math.hypot(vx, vy)
-                        if vn >= 1.5:
-                            arrowheads.append({
-                                "tip": [round(best_tip[0], 3), round(best_tip[1], 3)],
-                                "dir": [round(vx / vn, 4), round(vy / vn, 4)],
-                                "len_pt": round(vn, 2),
-                            })
+        # Small dark-filled paths that produced an arrowhead/dot are
+        # annotation terminators, not part geometry.
+        if _is_dark_color(fill) and drect is not None and len(items) <= 8 \
+                and max(float(drect.width), float(drect.height)) <= 34.0:
+            if any(float(drect.x0) - 1 <= tx <= float(drect.x1) + 1
+                   and float(drect.y0) - 1 <= ty <= float(drect.y1) + 1
+                   for tx, ty in _arrow_tips):
                 continue
 
-        # Collect stroked lines & rects (skip pure white background fills)
+        # Bezier circle/arc paths (catalog CAD exports draw circles as
+        # cubic curves, not tessellated lines): record exact circles from
+        # closed all-curve square-bbox paths.
+        if drect is not None and items and all(it[0] == "c" for it in items):
+            rw, rh = float(drect.width), float(drect.height)
+            if rw >= 5.0 and abs(rw - rh) <= max(1.0, 0.04 * rw) and len(items) >= 4:
+                curve_circles.append({
+                    "cx": round(float(drect.x0) + rw / 2.0, 3),
+                    "cy": round(float(drect.y0) + rh / 2.0, 3),
+                    "radius": round(rw / 2.0, 3),
+                    "diameter": round(rw, 3),
+                    "segment_count": len(items),
+                    "source": "bezier_circle",
+                })
+
+        # Collect stroked lines & rects (skip pure white background fills).
+        # Unstroked dark-filled paths are glyphs/solids, not line geometry.
         if not _is_dark_color(stroke):
             continue
         for it in items:
@@ -435,7 +425,6 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                 r = it[1]
                 rx0, ry0, rx1, ry1 = float(r.x0), float(r.y0), float(r.x1), float(r.y1)
                 rects.append((rx0, ry0, rx1, ry1))
-                # Expand stroked CAD rectangles into their 4 boundary segments (full-sheet borders are filtered below).
                 all_line_items.append((rx0, ry0, rx1, ry0, sw))
                 all_line_items.append((rx1, ry0, rx1, ry1, sw))
                 all_line_items.append((rx1, ry1, rx0, ry1, sw))
@@ -447,10 +436,61 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                     all_line_items.append((qa[0], qa[1], qb[0], qb[1], sw))
             elif it[0] == "l":
                 all_line_items.append((float(it[1].x), float(it[1].y), float(it[2].x), float(it[2].y), sw))
+            elif it[0] == "c":
+                # Sample cubic bezier into polyline segments so arcs/circles
+                # participate in view clustering and circle detection.
+                p0 = (float(it[1].x), float(it[1].y))
+                p1 = (float(it[2].x), float(it[2].y))
+                p2 = (float(it[3].x), float(it[3].y))
+                p3 = (float(it[4].x), float(it[4].y))
+                prev = p0
+                for k in range(1, 9):
+                    t = k / 8.0
+                    mt = 1.0 - t
+                    x = mt**3 * p0[0] + 3 * mt**2 * t * p1[0] + 3 * mt * t**2 * p2[0] + t**3 * p3[0]
+                    y = mt**3 * p0[1] + 3 * mt**2 * t * p1[1] + 3 * mt * t**2 * p2[1] + t**3 * p3[1]
+                    all_line_items.append((prev[0], prev[1], x, y, sw))
+                    prev = (x, y)
 
     doc.close()
 
     excluded_boxes, view_labels = _detect_excluded_boxes(blocks, pw, ph, rects, words=words)
+
+    # Phase 10: dense aligned text-table exclusion (catalog size tables).
+    # Spatially clustered rows of >=6 short tokens (>=4 rows, regular
+    # spacing, overlapping x-range) are a table, not geometry; excluding
+    # it stops table borders clustering as fake views.
+    _rows: Dict[int, List[Tuple[float, float, float, float, str]]] = {}
+    for _w in words:
+        if len(str(_w[4])) <= 12:
+            _rows.setdefault(round(0.5 * (_w[1] + _w[3]) / 5.0), []).append(_w)
+    _dense = []
+    for _r in _rows.values():
+        _numeric = sum(1 for w in _r if any(ch.isdigit() for ch in str(w[4])))
+        if len(_r) >= 6 and _numeric >= 0.5 * len(_r):
+            _dense.append((min(w[1] for w in _r), max(w[3] for w in _r),
+                           min(w[0] for w in _r), max(w[2] for w in _r)))
+    _dense.sort()
+    _clusters: List[List[Tuple[float, float, float, float]]] = []
+    for _row in _dense:
+        placed = False
+        for _cl in _clusters:
+            _cy1 = max(r[1] for r in _cl)
+            _cx0 = min(r[2] for r in _cl); _cx1 = max(r[3] for r in _cl)
+            _overlap = min(_cx1, _row[3]) - max(_cx0, _row[2])
+            if 0 <= _row[0] - _cy1 <= 26.0 and _overlap > 0.4 * (_row[3] - _row[2]):
+                _cl.append(_row); placed = True; break
+        if not placed:
+            _clusters.append([_row])
+    for _cl in _clusters:
+        if len(_cl) < 8:
+            continue
+        _tx0 = min(r[2] for r in _cl); _tx1 = max(r[3] for r in _cl)
+        _ty0 = min(r[0] for r in _cl); _ty1 = max(r[1] for r in _cl)
+        if (_tx1 - _tx0) > pw * 0.22 and (_ty1 - _ty0) > ph * 0.06:
+            excluded_boxes.append({"kind": "dense_table",
+                                   "bbox": [max(0.0, _tx0 - 12.0), max(0.0, _ty0 - 12.0),
+                                            min(pw, _tx1 + 12.0), min(ph, _ty1 + 12.0)]})
 
     # Filter out sheet border frame lines (within 4% of page margin & spanning > 40% of page)
     def _is_border_line(x1: float, y1: float, x2: float, y2: float) -> bool:
@@ -598,7 +638,7 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                 elif not same_x and not same_y and other["cx"] > pw * 0.45 and other["cy"] < ph * 0.65 and not other["circles"]:
                     other["view_type"] = "isometric"
                     excluded_boxes.append({"kind": "isometric_view", "bbox": other["bbox"]})
-                elif not same_x and not same_y and aligned_candidates and other["w"] * other["h"] > primary["w"] * primary["h"] * 0.6:
+                elif not same_x and not same_y and aligned_candidates and not other["circles"] and other["w"] * other["h"] > primary["w"] * primary["h"] * 0.6:
                     other["view_type"] = "isometric"
                     excluded_boxes.append({"kind": "isometric_view", "bbox": other["bbox"]})
                 else:
@@ -618,12 +658,79 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                     v["view_type"] = "detail"
         views = [v for v in views if v["view_type"] != "isometric"]
 
+    # Phase 10: tiny clusters (title-block cells, symbols) must not hold
+    # standard view types needed by substantive geometry views.
+    for v in views:
+        if max(v["w"], v["h"]) < 25.0 and v.get("view_type") in ("top", "front", "side"):
+            used_types.discard(v["view_type"])
+            v["view_type"] = "detail"
+    # Largest circle-bearing view claims "top" over a much smaller holder.
+    _circ_views = [v for v in views if len(v.get("circles") or []) >= 2]
+    if _circ_views:
+        _best_circ = max(_circ_views, key=lambda v: v["w"] * v["h"])
+        _cur_top = next((v for v in views if v.get("view_type") == "top"), None)
+        if _cur_top is not None and _cur_top is not _best_circ and \
+                _best_circ["w"] * _best_circ["h"] > 4.0 * _cur_top["w"] * _cur_top["h"]:
+            _cur_top["view_type"] = "detail"
+            used_types.discard("top")
+        # Phase 10: a view dominated by concentric circles is an orthographic
+    # face/top view, never isometric/detail filler.
+    for v in views:
+        if len(v.get("circles") or []) >= 3 and v.get("view_type") in ("detail", None):
+            if "top" not in used_types:
+                v["view_type"] = "top"
+                used_types.add("top")
+    # Phase 10: merge split section halves — two equal-size, aligned,
+    # circle-free clusters separated by a bore/center gap are one section
+    # view (their union width equals the part diameter).
+    merged = True
+    while merged:
+        merged = False
+        for i in range(len(views)):
+            for j in range(i + 1, len(views)):
+                a, b = views[i], views[j]
+                if a.get("circles") or b.get("circles"):
+                    continue
+                if abs(a["h"] - b["h"]) > max(3.0, 0.05 * a["h"]):
+                    continue
+                if abs(a["cy"] - b["cy"]) > 3.0:
+                    continue
+                if abs(a["w"] - b["w"]) > max(3.0, 0.05 * a["w"]):
+                    continue
+                gap = max(b["bbox"][0] - a["bbox"][2], a["bbox"][0] - b["bbox"][2])
+                if not (15.0 <= gap <= max(140.0, 1.6 * a["w"])):
+                    continue
+                x0 = min(a["bbox"][0], b["bbox"][0]); y0 = min(a["bbox"][1], b["bbox"][1])
+                x1 = max(a["bbox"][2], b["bbox"][2]); y1 = max(a["bbox"][3], b["bbox"][3])
+                a["bbox"] = [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
+                a["w"] = round(x1 - x0, 2); a["h"] = round(y1 - y0, 2)
+                a["cx"] = round(0.5 * (x0 + x1), 2); a["cy"] = round(0.5 * (y0 + y1), 2)
+                a["segs"] = (a.get("segs") or []) + (b.get("segs") or [])
+                if a.get("view_type") in (None, "detail", "side"):
+                    a["view_type"] = "section"
+                views.pop(j)
+                merged = True
+                break
+            if merged:
+                break
+
     # Also drop thin annotation strokes and arrowheads falling strictly inside any post-cluster isometric view!
     if iso_boxes:
         thin_segs = [ln for ln in thin_segs if not _point_in_any(0.5 * (ln[0] + ln[2]), 0.5 * (ln[1] + ln[3]), iso_boxes)]
         work_arrows = [a for a in work_arrows if not _point_in_any(a["tip"][0], a["tip"][1], iso_boxes)]
 
-    # Strip heavy seg lists when serializing summary, keep them internally for Step 2 dim_line_parser
+    # Phase 10: attach bezier circles to the view containing their center;
+    # tick terminator candidates ride along for the dimension parser.
+    for v in views:
+        bx0, by0, bx1, by1 = v["bbox"]
+        for c in curve_circles:
+            if bx0 - 2 <= c["cx"] <= bx1 + 2 and by0 - 2 <= c["cy"] <= by1 + 2:
+                if not any(math.hypot(c["cx"] - e["cx"], c["cy"] - e["cy"]) < 1.0
+                           and abs(c["radius"] - e["radius"]) < 0.8 for e in v["circles"]):
+                    v["circles"].append(c)
+    tick_candidates = [t for t in detect_tick_terminators(thin_segs)
+                       if not _point_in_any(t["tip"][0], t["tip"][1], excluded_boxes)]
+
     return {
         "page_width_pt": pw,
         "page_height_pt": ph,
@@ -636,6 +743,8 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
         "views": views,
         "thin_segs": thin_segs,
         "arrowheads": work_arrows,
+        "tick_candidates": tick_candidates,
+        "curve_circles": curve_circles,
         "blocks": blocks,
         "words": words,
     }
