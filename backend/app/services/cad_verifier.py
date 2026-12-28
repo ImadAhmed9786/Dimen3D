@@ -648,12 +648,16 @@ def _compute_aligned_view_comparison(
             cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
             if cx <= bx + bw * 0.04 or (cx + cw) >= bx + bw * 0.96 or cy <= by + bh * 0.04 or (cy + ch_h) >= by + bh * 0.96:
                 return False
+            perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
+            extent = c_area / max(float(cw * ch_h), 1.0)
+            # Exclude 4-corner sharp rectangles (e.g. blind pockets, step faces, inner wall frames)
+            approx = cv2.approxPolyDP(cnts[ci], 0.03 * perim, True)
+            if len(approx) <= 5 and extent >= 0.88:
+                return False
             hull_area = max(float(cv2.contourArea(cv2.convexHull(cnts[ci]))), 1e-6)
             solidity = c_area / hull_area
-            extent = c_area / max(float(cw * ch_h), 1.0)
-            perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
             circ = (4.0 * math.pi * c_area) / (perim * perim)
-            return circ >= 0.60 or (solidity >= 0.88 and extent >= 0.68 and 0.75 <= (cw / max(float(ch_h), 1.0)) <= 1.33)
+            return circ >= 0.60 or (solidity >= 0.88 and 0.68 <= extent <= 0.89 and 0.75 <= (cw / max(float(ch_h), 1.0)) <= 1.33)
 
         direct_children = _children_of(outer_idx)
         if direct_children:
