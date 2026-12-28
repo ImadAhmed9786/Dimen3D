@@ -589,6 +589,14 @@ def _try_build_shell_enclosure(
             "params": {"width_mm": cav_w, "length_mm": cav_l, "depth_mm": cav_d, "wall_mm": wall},
         },
     ]
+    if fillet_r > 0.05:
+        features_meta.append({
+            "id": "corner_fillets",
+            "feature_type": "fillet",
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"radius_mm": fillet_r},
+        })
     if boss_lc and boss_h is not None:
         b_val = float(boss_lc["value_mm"])
         b_matches = [c for c in top_circles if abs(c["diameter"] * mm_per_pt - b_val) <= max(0.35, b_val * 0.03)]
@@ -685,12 +693,16 @@ def _try_build_l_or_u_bracket(
             [x0, y0], [x0 + L_mm, y0], [x0 + L_mm, y0 + t],
             [x0 + t, y0 + t], [x0 + t, y0 + H_mm], [x0, y0 + H_mm],
         ]
+        inner_bend_pts = [[x0 + t, y0 + t]]
+        outer_bend_pts = [[x0, y0]]
         kind_lbl = "L-Bracket"
     elif is_l_right:
         poly = [
             [x0, y0], [x0 + L_mm, y0], [x0 + L_mm, y0 + H_mm],
             [x0 + L_mm - t, y0 + H_mm], [x0 + L_mm - t, y0 + t], [x0, y0 + t],
         ]
+        inner_bend_pts = [[x0 + L_mm - t, y0 + t]]
+        outer_bend_pts = [[x0 + L_mm, y0]]
         kind_lbl = "L-Bracket"
     else:
         poly = [
@@ -698,6 +710,8 @@ def _try_build_l_or_u_bracket(
             [x0 + L_mm - t, y0 + H_mm], [x0 + L_mm - t, y0 + t],
             [x0 + t, y0 + t], [x0 + t, y0 + H_mm], [x0, y0 + H_mm],
         ]
+        inner_bend_pts = [[x0 + t, y0 + t], [x0 + L_mm - t, y0 + t]]
+        outer_bend_pts = [[x0, y0], [x0 + L_mm, y0]]
         kind_lbl = "U-Bracket"
 
     # Cut per-face holes matched from Top & Side views (never silently ignore hole circles!)
@@ -735,9 +749,22 @@ def _try_build_l_or_u_bracket(
                 "params": {"depth": L_mm + 4.0, "direction": "+", "both": True},
             })
 
-    # Note: bend inside radius R is recorded honestly — if not modeled in sharp-corner polygon, keep clarification!
-    if any(lc["kind"] == "fillet_radius" for lc in leaders):
-        missing_info.append("Sheet-metal bend fillet radius detected; verify sharp-corner vs bent-radius geometry before manufacturing.")
+    # Apply explicit bend inside/outside fillets when dimensioned; otherwise block VERIFIED honestly!
+    r_leaders = [lc for lc in leaders if lc["kind"] == "fillet_radius"]
+    fg_extra: Dict[str, Any] = {}
+    if r_leaders:
+        r_in = round(float(r_leaders[0]["value_mm"]), 3)
+        if 0.2 <= r_in <= min(L_mm, H_mm) * 0.25:
+            fg_extra["bend_fillets"] = {
+                "inner_radius": r_in,
+                "outer_radius": round(r_in + t, 3),
+                "inner_pts": inner_bend_pts,
+                "outer_pts": outer_bend_pts,
+            }
+        else:
+            missing_info.append(f"Bend radius R{r_in:g} mm out of geometric range for bracket thickness {t:g} mm.")
+    else:
+        missing_info.append("Sheet-metal bend inside radius not dimensioned — confirm bend radius before manufacturing.")
 
     features_meta: List[Dict[str, Any]] = [
         {
@@ -748,6 +775,14 @@ def _try_build_l_or_u_bracket(
             "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
         },
     ]
+    if r_leaders and fg_extra.get("bend_fillets"):
+        features_meta.append({
+            "id": "bend_fillets",
+            "feature_type": "fillet",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"radius_mm": fg_extra["bend_fillets"]["inner_radius"]},
+        })
     # Note: cad_engine.py custom_profile extrudes `spec.height` along +Y and maps profile vertical height to `spec.width`!
     spec = ParametricModelSpec(
         part_type="custom_profile",
@@ -761,6 +796,7 @@ def _try_build_l_or_u_bracket(
         hole_pattern_type="none",
         hole_pattern_count=0,
         operations=ops,
+        feature_graph=fg_extra or None,
     )
     return spec, features_meta
 
@@ -900,6 +936,131 @@ def _try_build_base_with_cyl_boss(
     return spec, features_meta
 
 
+def _try_build_single_view_stepped_shaft(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector F: Single-view stepped revolved shaft from horizontal/vertical thick lines & Ø/chamfer leaders."""
+    front_v = views_by_type.get("front")
+    if not front_v or "top" in views_by_type or "side" in views_by_type:
+        return None
+    L_mm = round(front_v["w"] * mm_per_pt, 3)
+    H_mm = round(front_v["h"] * mm_per_pt, 3)
+    if L_mm < H_mm * 1.5 or L_mm < 15.0:
+        return None
+    leaders = parsed.get("leader_callouts") or []
+    diam_leaders = [lc for lc in leaders if lc["kind"] == "diameter"]
+    if not diam_leaders:
+        return None
+
+    # Snap total length to matching horizontal front linear dim (handles slight chamfer/end trimming)
+    h_lds = [ld for ld in (parsed.get("linear_dims") or []) if ld.get("view_type") == "front" and ld.get("axis") == "H"]
+    if h_lds:
+        max_h_ld = max(h_lds, key=lambda ld: float(ld["value_mm"]))
+        if abs(float(max_h_ld["value_mm"]) - L_mm) <= 2.5:
+            L_mm = round(float(max_h_ld["value_mm"]), 3)
+
+    x0_f, y0_f, x1_f, y1_f = front_v["bbox"]
+    cy_mm = 0.5 * (y1_f - y0_f) * mm_per_pt
+    _, v_lvls = _view_hv_levels(front_v, mm_per_pt)
+    # Build axial split points from thick vertical edges + end of shaft (skip tiny <=1.5 mm chamfer line)
+    xs = [0.0]
+    for xv in v_lvls:
+        if 1.5 < xv < L_mm - 1.5 and (xv - xs[-1]) > 1.5:
+            xs.append(round(xv, 3))
+    xs.append(L_mm)
+    if len(xs) < 2:
+        return None
+
+    segs: List[Dict[str, float]] = []
+    for xa, xb in zip(xs, xs[1:]):
+        if xb - xa < 1.5:
+            continue
+        x_mid_pt = x0_f + (0.5 * (xa + xb) / mm_per_pt)
+        span_r: List[float] = []
+        for sx1, sy1, sx2, sy2 in (front_v.get("segs") or []):
+            if abs(sy1 - sy2) < 0.25 and abs(sx2 - sx1) > 1.5:
+                x_lo, x_hi = min(sx1, sx2), max(sx1, sx2)
+                if x_lo - 1.5 <= x_mid_pt <= x_hi + 1.5:
+                    r_cand = abs((y1_f - sy1) * mm_per_pt - cy_mm)
+                    if r_cand > 1.5:
+                        span_r.append(r_cand)
+        if not span_r:
+            continue
+        r_out = round(max(span_r), 3)
+        # Snap to matching explicit Ø leader within ±0.3 mm
+        for lc in diam_leaders:
+            if abs(float(lc["value_mm"]) / 2.0 - r_out) <= 0.3:
+                r_out = round(float(lc["value_mm"]) / 2.0, 3)
+                break
+        segs.append({"x0": round(xa, 3), "x1": round(xb, 3), "r_in": 0.0, "r_out": r_out})
+
+    if not segs:
+        return None
+
+    cham_leaders = [lc for lc in leaders if lc["kind"] == "chamfer"]
+    chamfer_mm = float(cham_leaders[0]["value_mm"]) if cham_leaders else 0.0
+    max_od = round(max(s["r_out"] * 2.0 for s in segs), 3)
+
+    # Keyway honesty rule: if a keyway callout exists without explicit depth & length, stay NEEDS CLARIFICATION!
+    kw_leaders = [lc for lc in leaders if lc["kind"] == "keyway"]
+    if kw_leaders:
+        kw_w = float(kw_leaders[0]["value_mm"])
+        missing_info.append(
+            f"Keyway ({kw_w:g} mm wide) detected without explicit depth/length — confirm keyway dimensions before VERIFIED."
+        )
+
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": max_od, "width_mm": L_mm, "height_mm": max_od},
+        }
+    ]
+    for si, s in enumerate(segs):
+        features_meta.append({
+            "id": f"step_{si + 1}",
+            "feature_type": "stepped_segment",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"outer_diameter_mm": round(s["r_out"] * 2.0, 3), "length_mm": round(s["x1"] - s["x0"], 3)},
+        })
+    if chamfer_mm > 0.05:
+        features_meta.append({
+            "id": "chamfer_ends",
+            "feature_type": "chamfer",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"size_mm": round(chamfer_mm, 3)},
+        })
+
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=f"Stepped Shaft (Ø{max_od:g} × L={L_mm:g} mm)",
+        units="mm",
+        projection=projection,
+        length=max_od,
+        width=L_mm,
+        height=max_od,
+        outer_diameter=max_od,
+        inner_diameter=0.0,
+        chamfer_size=round(chamfer_mm, 3),
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+        feature_graph={
+            "source": "vector_pdf_single_view_shaft",
+            "revolve_axis": "Y",
+            "revolve_segments": segs,
+        },
+    )
+    return spec, features_meta
+
+
 def reconstruct_cad_vector_pdf(
     pdf_path: Path,
     prep: Dict[str, Any],
@@ -971,6 +1132,7 @@ def reconstruct_cad_vector_pdf(
             _try_build_shell_enclosure,
             _try_build_l_or_u_bracket,
             _try_build_base_with_cyl_boss,
+            _try_build_single_view_stepped_shaft,
             _try_build_plate_with_holes,
         ):
             try:

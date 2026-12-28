@@ -827,6 +827,47 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                     bd.Polygon(*outer_scaled, align=None)
                 bd.extrude(amount=depth)
             part = bp_prof.part
+            # Optional sheet-metal / bracket bend fillets along Y-axis corners (explicitly dimensioned only!)
+            bf = (spec.feature_graph or {}).get("bend_fillets")
+            if isinstance(bf, dict):
+                r_in = float(bf.get("inner_radius") or 0.0)
+                r_out = float(bf.get("outer_radius") or 0.0)
+                def _fillet_y_corners(shape: Any, pts_xz: List[List[float]], rad: float, tag: str) -> Any:
+                    if rad <= 0.05 or not pts_xz:
+                        return shape
+                    # Match edges parallel to Y axis whose (X, Z) center lies within 0.6 mm of the target bend corner
+                    y_edges = []
+                    for e in shape.edges():
+                        try:
+                            if abs(e.tangent_at(0.5).Y) < 0.95:
+                                continue
+                            ec = e.bounding_box().center()
+                            for px, pz in pts_xz:
+                                sx = (float(px) - cx) * scale
+                                sz = (float(pz) - cy) * scale
+                                if math.hypot(float(ec.X) - sx, float(ec.Z) - sz) <= 0.6:
+                                    y_edges.append(e)
+                                    break
+                        except Exception:
+                            continue
+                    if not y_edges:
+                        return shape
+                    try:
+                        out_s = bd.fillet(y_edges, rad)
+                        feature_log.append({
+                            "id": f"bend_fillet_{tag}",
+                            "name": f"Bend Fillet {tag} (R{rad:g} mm, {len(y_edges)} edge(s))",
+                            "type": "fillet",
+                            "parameters": {"radius": rad, "edge_count": len(y_edges)},
+                            "status": "ok",
+                        })
+                        return out_s
+                    except Exception as exc:
+                        logger.warning("Bend fillet %s R%s skipped: %s", tag, rad, exc)
+                        return shape
+
+                part = _fillet_y_corners(part, bf.get("inner_pts") or [], r_in, "inner")
+                part = _fillet_y_corners(part, bf.get("outer_pts") or [], r_out, "outer")
             feature_log.append({
                 "id": "profile_extrude",
                 "name": f"Drawing Silhouette Extrude ({len(outer_scaled)} pts, W={target_w:g}, D={depth:g} mm)",
