@@ -61,9 +61,14 @@ def load_verified_brep(conversion_id: str) -> Optional[Any]:
         shape = TopoDS_Shape()
         builder = BRep_Builder()
         BRepTools.Read_s(shape, str(brep_path), builder)
+        from OCP.TopAbs import TopAbs_SOLID
+        from OCP.TopoDS import TopoDS
+
         if shape.IsNull():
             return None
-        return bd.Shape.cast(shape)
+        if shape.ShapeType() == TopAbs_SOLID:
+            return bd.Solid(TopoDS.Solid_s(shape))
+        return bd.Compound(shape)
     except Exception as exc:
         logger.warning("Failed to reload verified B-Rep for %s: %s", conversion_id, exc)
         return None
