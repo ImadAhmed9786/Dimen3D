@@ -63,6 +63,7 @@ def _detect_excluded_boxes(
     page_w: float,
     page_h: float,
     rects: List[Tuple[float, float, float, float]],
+    words: Optional[List[Tuple[float, float, float, float, str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Identify non-geometry zones (title block, revisions, BOM, general notes, isometric labels).
 
@@ -70,6 +71,57 @@ def _detect_excluded_boxes(
     """
     excluded: List[Dict[str, Any]] = []
     view_labels: List[Dict[str, Any]] = []
+
+    def _classify_vl(lbl_raw: str) -> str:
+        lu = lbl_raw.upper()
+        if "TOP" in lu:
+            return "top"
+        if "FRONT" in lu:
+            return "front"
+        if "LEFT" in lu or "RIGHT" in lu or "SIDE" in lu:
+            return "side"
+        if "ISO" in lu:
+            return "isometric"
+        if "SECTION" in lu:
+            return "section"
+        return "detail"
+
+    # Extract view labels from word-level boxes first so two labels on the same horizontal line
+    # (e.g. "Top view        Isometric view") NEVER merge into one block!
+    if words:
+        # Group nearby words on the same line within 22 pt X gap
+        ws_sorted = sorted(words, key=lambda w: (round(w[1] / 6.0), w[0]))
+        used_w = [False] * len(ws_sorted)
+        for wi, (wx0, wy0, wx1, wy1, wtxt) in enumerate(ws_sorted):
+            if used_w[wi]:
+                continue
+            phrase_w = [(wx0, wy0, wx1, wy1, wtxt)]
+            used_w[wi] = True
+            cur_x1 = wx1
+            cy_ref = 0.5 * (wy0 + wy1)
+            for wj in range(wi + 1, len(ws_sorted)):
+                if used_w[wj]:
+                    continue
+                nx0, ny0, nx1, ny1, ntxt = ws_sorted[wj]
+                if abs(0.5 * (ny0 + ny1) - cy_ref) <= max(6.0, (wy1 - wy0) * 0.65) and -2.0 <= (nx0 - cur_x1) <= 18.0:
+                    phrase_w.append((nx0, ny0, nx1, ny1, ntxt))
+                    used_w[wj] = True
+                    cur_x1 = nx1
+                elif nx0 - cur_x1 > 20.0 and abs(0.5 * (ny0 + ny1) - cy_ref) <= 8.0:
+                    break
+            ptxt = " ".join(p[4] for p in phrase_w)
+            m_vl = re.search(
+                r"\b(TOP\s+VIEW|FRONT\s+VIEW|LEFT\s+VIEW|RIGHT\s+VIEW|SIDE\s+VIEW|REAR\s+VIEW|BOTTOM\s+VIEW|ISOMETRIC\s+VIEW|ISO\s+VIEW|SECTION\s+VIEW|SECTION\s+[A-Z]-[A-Z]|DETAIL\s+[A-Z])\b",
+                ptxt,
+                re.IGNORECASE,
+            )
+            if m_vl:
+                lx0 = min(p[0] for p in phrase_w)
+                ly0 = min(p[1] for p in phrase_w)
+                lx1 = max(p[2] for p in phrase_w)
+                ly1 = max(p[3] for p in phrase_w)
+                lbl_raw = m_vl.group(1).upper()
+                view_labels.append({"view_type": _classify_vl(lbl_raw), "label": lbl_raw, "x": 0.5 * (lx0 + lx1), "y": 0.5 * (ly0 + ly1), "bbox": [lx0, ly0, lx1, ly1]})
 
     for x0, y0, x1, y1, raw_t in blocks:
         txt = " ".join(raw_t.split())
@@ -80,27 +132,24 @@ def _detect_excluded_boxes(
             x0 < page_w * 0.045 or x1 > page_w * 0.955 or y0 < page_h * 0.045 or y1 > page_h * 0.955
         ):
             continue
-        # Explicit view labels
-        m_vl = re.search(
-            r"\b(TOP\s+VIEW|FRONT\s+VIEW|LEFT\s+VIEW|RIGHT\s+VIEW|SIDE\s+VIEW|REAR\s+VIEW|BOTTOM\s+VIEW|ISOMETRIC\s+VIEW|ISO\s+VIEW|SECTION\s+[A-Z]-[A-Z]|DETAIL\s+[A-Z])\b",
+        # Explicit view labels (fallback when word list was unavailable)
+        if not words:
+            for m_vl in re.finditer(
+                r"\b(TOP\s+VIEW|FRONT\s+VIEW|LEFT\s+VIEW|RIGHT\s+VIEW|SIDE\s+VIEW|REAR\s+VIEW|BOTTOM\s+VIEW|ISOMETRIC\s+VIEW|ISO\s+VIEW|SECTION\s+VIEW|SECTION\s+[A-Z]-[A-Z]|DETAIL\s+[A-Z])\b",
+                txt,
+                re.IGNORECASE,
+            ):
+                lbl_raw = m_vl.group(1).upper()
+                tlen = max(len(txt), 1)
+                fx0 = x0 + (x1 - x0) * (m_vl.start() / tlen)
+                fx1 = x0 + (x1 - x0) * (m_vl.end() / tlen)
+                view_labels.append({"view_type": _classify_vl(lbl_raw), "label": lbl_raw, "x": 0.5 * (fx0 + fx1), "y": 0.5 * (y0 + y1), "bbox": [fx0, y0, fx1, y1]})
+                continue
+        if re.search(
+            r"\b(TOP\s+VIEW|FRONT\s+VIEW|LEFT\s+VIEW|RIGHT\s+VIEW|SIDE\s+VIEW|REAR\s+VIEW|BOTTOM\s+VIEW|ISOMETRIC\s+VIEW|ISO\s+VIEW|SECTION\s+VIEW|SECTION\s+[A-Z]-[A-Z]|DETAIL\s+[A-Z])\b",
             txt,
             re.IGNORECASE,
-        )
-        if m_vl:
-            lbl_raw = m_vl.group(1).upper()
-            if "TOP" in lbl_raw:
-                vt = "top"
-            elif "FRONT" in lbl_raw:
-                vt = "front"
-            elif "LEFT" in lbl_raw or "RIGHT" in lbl_raw or "SIDE" in lbl_raw:
-                vt = "side"
-            elif "ISO" in lbl_raw:
-                vt = "isometric"
-            elif "SECTION" in lbl_raw:
-                vt = "section"
-            else:
-                vt = "detail"
-            view_labels.append({"view_type": vt, "label": lbl_raw, "x": 0.5 * (x0 + x1), "y": 0.5 * (y0 + y1), "bbox": [x0, y0, x1, y1]})
+        ):
             continue
 
         # Header anchors for table/notes exclusion zones
@@ -130,20 +179,6 @@ def _detect_excluded_boxes(
     ]
     if foot_hits:
         excluded.append({"kind": "footer_strip", "bbox": [0.0, min(b[1] for b in foot_hits) - 12.0, page_w, page_h]})
-
-    # Also detect isometric/pictorial view exclusion zone from explicit ISOMETRIC label!
-    iso_lbls = [vl for vl in view_labels if vl["view_type"] == "isometric"]
-    for il in iso_lbls:
-        # Isometric drawing sits directly above its label (up to ~40% page height above, ~35% wide)
-        excluded.append({
-            "kind": "isometric_view",
-            "bbox": [
-                max(0.0, il["x"] - page_w * 0.24),
-                max(0.0, il["y"] - page_h * 0.44),
-                min(page_w, il["x"] + page_w * 0.24),
-                min(page_h, il["y"] + 28.0),
-            ],
-        })
 
     return excluded, view_labels
 
@@ -404,7 +439,7 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
 
     doc.close()
 
-    excluded_boxes, view_labels = _detect_excluded_boxes(blocks, pw, ph, rects)
+    excluded_boxes, view_labels = _detect_excluded_boxes(blocks, pw, ph, rects, words=words)
 
     # Filter out sheet border frame lines (within 4% of page margin & spanning > 40% of page)
     def _is_border_line(x1: float, y1: float, x2: float, y2: float) -> bool:
@@ -449,6 +484,8 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     raw_views = _cluster_segs_into_views(thick_segs, gap_pt=max(16.0, min(pw, ph) * 0.022))
 
     # Classify each view using nearest explicit view label (handles BOTH labels BELOW and labels ABOVE views!)
+    # Removing the old blind 0.48×0.44 page rectangle prevents slicing adjacent orthographic views;
+    # instead, explicit `ISOMETRIC VIEW` labels exclude ONLY their own tight clustered view bbox!
     used_lbls = set()
     used_types = set()
     views: List[Dict[str, Any]] = []
@@ -479,12 +516,16 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
             used_types.add(vt)
         assigned_v[vi] = vl
 
+    iso_boxes: List[Dict[str, Any]] = []
     for vi, v in enumerate(raw_views):
         vl = assigned_v.get(vi)
         if vl is not None:
             vt = vl["view_type"]
             if vt == "isometric":
-                excluded_boxes.append({"kind": "isometric_view", "bbox": v["bbox"]})
+                bx0, by0, bx1, by1 = v["bbox"]
+                iso_b = {"kind": "isometric_view", "bbox": [max(0.0, bx0 - 6.0), max(0.0, by0 - 6.0), min(pw, bx1 + 6.0), min(ph, by1 + 6.0)]}
+                excluded_boxes.append(iso_b)
+                iso_boxes.append(iso_b)
                 continue
             v["view_type"] = vt
             v["classification_source"] = "explicit_label"
@@ -565,6 +606,11 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                 else:
                     v["view_type"] = "detail"
         views = [v for v in views if v["view_type"] != "isometric"]
+
+    # Also drop thin annotation strokes and arrowheads falling strictly inside any post-cluster isometric view!
+    if iso_boxes:
+        thin_segs = [ln for ln in thin_segs if not _point_in_any(0.5 * (ln[0] + ln[2]), 0.5 * (ln[1] + ln[3]), iso_boxes)]
+        work_arrows = [a for a in work_arrows if not _point_in_any(a["tip"][0], a["tip"][1], iso_boxes)]
 
     # Strip heavy seg lists when serializing summary, keep them internally for Step 2 dim_line_parser
     return {
