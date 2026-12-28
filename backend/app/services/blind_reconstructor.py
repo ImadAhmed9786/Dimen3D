@@ -1003,7 +1003,12 @@ def analyze_drawing_blind(
             vb_map = dict(cad_pdf_res["view_bounds_map"])
             missing_info = list(cad_pdf_res["missing_info"])
             detected_views = [
-                {"view_type": vt, "detection_source": "cad_pdf_segmenter", "bounds": vb_map.get(vt), "confidence": 0.96}
+                {
+                    "view_type": vt,
+                    "detection_source": "cad_pdf_segmenter",
+                    "bounds": vb_map.get(vt) or (vb_map.get("front") if vt == "section" else None),
+                    "confidence": 0.96,
+                }
                 for vt in views_present
             ]
             geometry = {

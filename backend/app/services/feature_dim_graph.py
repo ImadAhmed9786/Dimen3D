@@ -198,7 +198,7 @@ def build_feature_dim_graph(
                 return q
         for field in (dim.get("raw_text"), dim.get("label")):
             s = str(field or "")
-            m = re.search(r"\b(\d+)\s*[x×\-]\s*(?:holes?\s*)?(?:Ø|ø|∅|Φ|φ|dia\.?)\s*\d", s, re.IGNORECASE)
+            m = re.search(r"\b(\d+)\s*[x×\-]\s*(?:holes?\s*)?(?:Ø|ø|∅|⌀|Φ|φ|dia\.?)\s*\d", s, re.IGNORECASE)
             if m:
                 q = int(m.group(1))
                 if q >= 2:
@@ -283,7 +283,7 @@ def build_feature_dim_graph(
 
         # 2. Inner/outer diameters -> strictly scored match (with shared Nx group binding for quantity prefixes!)
         elif role in ("inner_diameter", "outer_diameter", "diameter", "counterbore_diameter"):
-            cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body")
+            cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body", "bolt_circle")
             if role == "inner_diameter":
                 cands = _find_by_type("central_bore", "through_hole", "blind_hole") or cands
             elif role == "outer_diameter":

@@ -389,12 +389,16 @@ def _run_reconstruct(
     verif_path = PREVIEW_DIR / f"{c.id}_verification.png"
 
     front_v = next((v for v in mv_data.get("detected_views", []) if v.get("view_type") == "front"), None)
+    if front_v is None:
+        front_v = next((v for v in mv_data.get("detected_views", []) if v.get("view_type") == "section"), None)
     front_bounds = front_v.get("bounds") if front_v else analysis_data.get("bbox")
     view_bounds_map = {
         v["view_type"]: v["bounds"]
         for v in mv_data.get("detected_views", [])
         if v.get("view_type") and v.get("bounds")
     }
+    if "front" not in view_bounds_map and "section" in view_bounds_map:
+        view_bounds_map["front"] = view_bounds_map["section"]
 
     if ai_bundle and ai_bundle.get("verification"):
         part, cad_result = generate_cad_result(spec)

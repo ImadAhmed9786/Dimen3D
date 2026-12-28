@@ -67,7 +67,8 @@ def _match_linear_dim(
 ) -> Optional[Dict[str, Any]]:
     cands = []
     for ld in linear_dims:
-        if view_type and ld.get("view_type") not in (view_type, None):
+        ld_vt = ld.get("view_type")
+        if view_type and ld_vt not in (view_type, None) and not (view_type == "front" and ld_vt == "section"):
             continue
         if axis and ld.get("axis") != axis:
             continue
@@ -145,6 +146,8 @@ def _build_pdf_view_bounds_map(
     vb: Dict[str, Dict[str, Any]] = {}
     for v in sheet.get("views") or []:
         vt = v.get("view_type")
+        if vt == "section" and "front" not in vb:
+            vt = "front"
         if vt not in ("front", "top", "side") or vt in vb:
             continue
         x0, y0, x1, y1 = v["bbox"]
@@ -910,15 +913,32 @@ def _try_build_base_with_cyl_boss(
             "params": {"depth": boss_h, "direction": "+", "both": False},
         }
     ]
+    bore_depth: Optional[float] = None
     if bore_d >= 1.5:
+        # Check for an explicit vertical linear dim inside front/section strictly less than H_mm
+        # and distinct from base_h / boss_h (identifies a blind central bore, e.g. depth 35 on H=42!).
+        cand_depths = [
+            round(float(ld["value_mm"]), 3)
+            for ld in (parsed.get("linear_dims") or [])
+            if ld.get("view_type") in ("front", "section") and ld.get("axis") == "V"
+            and base_h + 1.0 < float(ld["value_mm"]) < H_mm - 0.5
+            and abs(float(ld["value_mm"]) - boss_h) > 0.5
+        ]
+        # Verify depth line actually exists as a horizontal edge inside front_v at (H_mm - d)
+        h_lvls_set = h_lvls
+        for cd in cand_depths:
+            if any(abs(lv - (H_mm - cd)) <= 0.6 for lv in h_lvls_set):
+                bore_depth = cd
+                break
+        cut_d = bore_depth if bore_depth is not None else (H_mm + 4.0)
         ops.append({
             "id": "central_bore",
-            "name": f"Central Bore Ø{bore_d:g} mm",
+            "name": f"Central Bore Ø{bore_d:g} mm" + (f" (depth {bore_depth:g} mm)" if bore_depth is not None else " (THRU)"),
             "op_type": "extrude_cut",
             "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(base_h / 2.0 + boss_h, 3), "origin": [0, 0, round(base_h / 2.0 + boss_h, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
             "entities": [{"id": "br_c", "kind": "circle", "cx": 0.0, "cy": 0.0, "r": round(bore_d / 2.0, 3)}],
             "constraints": [],
-            "params": {"depth": H_mm + 4.0, "direction": "-", "both": False},
+            "params": {"depth": cut_d, "direction": "-", "both": False},
         })
     for hi, c in enumerate(base_holes):
         hd = round(c["diameter"] * mm_per_pt, 3)
@@ -954,12 +974,12 @@ def _try_build_base_with_cyl_boss(
     if bore_d >= 1.5:
         features_meta.append({
             "id": "central_bore",
-            "feature_type": "central_bore",
+            "feature_type": "blind_hole" if bore_depth is not None else "central_bore",
             "position_mm": [0.0, 0.0, 0.0],
             "orientation": [0.0, 0.0, 1.0],
             "source_view": "top",
             "explicit_or_inferred": "explicit",
-            "params": {"diameter_mm": bore_d, "depth_mm": H_mm},
+            "params": {"diameter_mm": bore_d, "depth_mm": bore_depth if bore_depth is not None else H_mm},
         })
     for h_d in holes_out:
         features_meta.append({
@@ -982,6 +1002,528 @@ def _try_build_base_with_cyl_boss(
         hole_pattern_type="none",
         hole_pattern_count=0,
         holes=holes_out,
+        operations=ops,
+    )
+    return spec, features_meta
+
+
+def _try_build_flange_with_bolt_circle(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector G: Z-axis stepped revolved pipe flange with concentric hub/raised-face & N-hole bolt circle."""
+    top_v = views_by_type.get("top")
+    front_v = views_by_type.get("front")
+    if not top_v or not front_v:
+        return None
+    tw_mm = top_v["w"] * mm_per_pt
+    th_mm = top_v["h"] * mm_per_pt
+    fh_mm = front_v["h"] * mm_per_pt
+    if abs(tw_mm - th_mm) / max(tw_mm, th_mm, 1.0) > 0.04:
+        return None
+    circles = list(top_v.get("circles") or [])
+    if len(circles) < 5:
+        return None
+    concentric = [
+        c for c in circles
+        if math.hypot(c["cx"] - top_v["cx"], c["cy"] - top_v["cy"]) * mm_per_pt <= max(0.8, tw_mm * 0.025)
+    ]
+    non_con = [c for c in circles if c not in concentric and c["diameter"] * mm_per_pt >= 2.0]
+    if len(concentric) < 2 or len(non_con) < 3:
+        return None
+    # Verify outer circle matches Top view width
+    con_diams = sorted([round(c["diameter"] * mm_per_pt, 3) for c in concentric], reverse=True)
+    if abs(con_diams[0] - tw_mm) > max(0.6, tw_mm * 0.025):
+        return None
+    # Verify non-concentric circles form an equal-diameter circular bolt pattern on one PCD!
+    bolt_r_list = [math.hypot(c["cx"] - top_v["cx"], c["cy"] - top_v["cy"]) * mm_per_pt for c in non_con]
+    bolt_d_list = [c["diameter"] * mm_per_pt for c in non_con]
+    pcd_med = float(sum(bolt_r_list) / len(bolt_r_list)) * 2.0
+    bd_med = float(sum(bolt_d_list) / len(bolt_d_list))
+    if any(abs(r * 2.0 - pcd_med) > max(0.6, pcd_med * 0.025) for r in bolt_r_list):
+        return None
+    if any(abs(d - bd_med) > max(0.4, bd_med * 0.03) for d in bolt_d_list):
+        return None
+
+    leaders = parsed.get("leader_callouts") or []
+    diam_leaders = [lc for lc in leaders if lc["kind"] == "diameter"]
+    # Snap bolt count/diameter & PCD to explicit leaders when present
+    bolt_cnt = len(non_con)
+    bolt_d = round(bd_med, 3)
+    pcd_mm = round(pcd_med, 3)
+    for lc in diam_leaders:
+        if int(lc.get("quantity", 1)) == bolt_cnt and abs(float(lc["value_mm"]) - bd_med) <= 0.4:
+            bolt_d = round(float(lc["value_mm"]), 3)
+        elif int(lc.get("quantity", 1)) == 1 and abs(float(lc["value_mm"]) - pcd_med) <= 0.6:
+            pcd_mm = round(float(lc["value_mm"]), 3)
+    # Exact starting bolt hole angle (in XY plane, Y up!)
+    angs_deg = sorted(
+        (math.degrees(math.atan2(-(c["cy"] - top_v["cy"]), c["cx"] - top_v["cx"])) % 360.0)
+        for c in non_con
+    )
+    phase_deg = round(angs_deg[0], 2)
+
+    # All unique outer/inner diameters seen across concentric circles + single-qty leaders (catches hidden hub Ø70!)
+    all_diams = sorted(
+        set(con_diams)
+        | {round(float(lc["value_mm"]), 3) for lc in diam_leaders if int(lc.get("quantity", 1)) == 1 and abs(float(lc["value_mm"]) - pcd_mm) > 0.6},
+        reverse=True,
+    )
+    if len(all_diams) < 2:
+        return None
+    # Inner bore = smallest concentric circle diameter (or matching smallest leader)
+    bore_d = min(con_diams)
+    for lc in diam_leaders:
+        if int(lc.get("quantity", 1)) == 1 and abs(float(lc["value_mm"]) - bore_d) <= 0.4:
+            bore_d = round(float(lc["value_mm"]), 3)
+            break
+
+    # Reconstruct Z-axis stepped segments from front/section view thick horizontal shoulder lines!
+    h_lvls, _ = _view_hv_levels(front_v, mm_per_pt)
+    if len(h_lvls) < 2:
+        return None
+    x0_f, _, x1_f, y1_f = front_v["bbox"]
+    f_cx_mm = 0.5 * (x1_f - x0_f) * mm_per_pt
+    # Merge ultra-thin <=0.35 mm noise lines
+    clean_z = [h_lvls[0]]
+    for z in h_lvls[1:-1]:
+        if (z - clean_z[-1]) >= 0.8 and (h_lvls[-1] - z) >= 0.8:
+            clean_z.append(z)
+    clean_z.append(h_lvls[-1])
+
+    segs: List[Dict[str, float]] = []
+    for za, zb in zip(clean_z, clean_z[1:]):
+        zmid = 0.5 * (za + zb)
+        y_mid_pt = y1_f - (zmid / mm_per_pt)
+        span_r: List[float] = []
+        for sx1, sy1, sx2, sy2 in (front_v.get("segs") or []):
+            if abs(sx1 - sx2) < 0.25:
+                y_lo, y_hi = min(sy1, sy2), max(sy1, sy2)
+                if y_lo - 0.8 <= y_mid_pt <= y_hi + 0.8:
+                    rc = abs((sx1 - x0_f) * mm_per_pt - f_cx_mm)
+                    if rc > bore_d * 0.5 + 0.5:
+                        span_r.append(rc)
+        if not span_r:
+            continue
+        r_out = round(max(span_r), 3)
+        for dm in all_diams:
+            if dm > bore_d + 0.5 and abs(dm / 2.0 - r_out) <= 0.35:
+                r_out = round(dm / 2.0, 3)
+                break
+        segs.append({"x0": round(za, 3), "x1": round(zb, 3), "r_in": round(bore_d / 2.0, 3), "r_out": r_out})
+
+    if not segs:
+        return None
+    max_od = round(max(s["r_out"] * 2.0 for s in segs), 3)
+
+    # Check every non-bolt diameter leader matches a reconstructed stepped cylinder or bore!
+    rec_diams = {round(s["r_out"] * 2.0, 2) for s in segs} | {round(bore_d, 2)}
+    for lc in diam_leaders:
+        val = float(lc["value_mm"])
+        if int(lc.get("quantity", 1)) == bolt_cnt and abs(val - bolt_d) <= 0.4:
+            continue
+        if abs(val - pcd_mm) <= 0.6:
+            continue
+        if not any(abs(rd - val) <= 0.35 for rd in rec_diams):
+            missing_info.append(f"Flange diameter leader '{lc['raw_text']}' ({val:g} mm) did not match any stepped face.")
+            return None
+
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": max_od, "width_mm": max_od, "height_mm": round(fh_mm, 3)},
+        }
+    ]
+    for si, s in enumerate(segs):
+        features_meta.append({
+            "id": f"step_{si + 1}",
+            "feature_type": "stepped_segment",
+            "position_mm": [0.0, 0.0, round(0.5 * (s["x0"] + s["x1"]) - fh_mm / 2.0, 3)],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"outer_diameter_mm": round(s["r_out"] * 2.0, 3), "inner_diameter_mm": round(s["r_in"] * 2.0, 3)},
+        })
+    features_meta.append({
+        "id": "central_bore",
+        "feature_type": "central_bore",
+        "position_mm": [0.0, 0.0, 0.0],
+        "orientation": [0.0, 0.0, 1.0],
+        "source_view": "top",
+        "explicit_or_inferred": "explicit",
+        "params": {"diameter_mm": round(bore_d, 3)},
+    })
+    features_meta.append({
+        "id": "bolt_circle_pcd",
+        "feature_type": "bolt_circle",
+        "position_mm": [0.0, 0.0, 0.0],
+        "orientation": [0.0, 0.0, 1.0],
+        "source_view": "top",
+        "explicit_or_inferred": "explicit",
+        "params": {"diameter_mm": pcd_mm, "pcd_mm": pcd_mm, "count": bolt_cnt, "hole_diameter_mm": bolt_d},
+    })
+    for hi, c in enumerate(non_con):
+        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        hy = round((top_v["cy"] - c["cy"]) * mm_per_pt, 3)
+        features_meta.append({
+            "id": f"bolt_hole_{hi + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [hx, hy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": bolt_d},
+        })
+
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=f"Pipe Flange (Ø{max_od:g}×{fh_mm:g} mm, {bolt_cnt}×Ø{bolt_d:g} on Ø{pcd_mm:g})",
+        units="mm",
+        projection=projection,
+        length=max_od,
+        width=max_od,
+        height=round(fh_mm, 3),
+        outer_diameter=max_od,
+        inner_diameter=round(bore_d, 3),
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+        feature_graph={
+            "source": "vector_pdf_flange",
+            "revolve_axis": "Z",
+            "revolve_segments": segs,
+            "bolt_patterns": [{"count": bolt_cnt, "pcd_mm": pcd_mm, "hole_diameter_mm": bolt_d, "phase_deg": phase_deg}],
+        },
+    )
+    return spec, features_meta
+
+
+def _try_build_pillow_block(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector H: Pillow-block bearing housing (base plate + arch upright + axial bore + 2× base holes + optional oil hole)."""
+    top_v = views_by_type.get("top")
+    front_v = views_by_type.get("front")
+    if not top_v or not front_v:
+        return None
+    f_circs = list(front_v.get("circles") or [])
+    t_circs = list(top_v.get("circles") or [])
+    if len(f_circs) != 1 or len(t_circs) < 2:
+        return None
+    L_mm = round(front_v["w"] * mm_per_pt, 3)
+    H_mm = round(front_v["h"] * mm_per_pt, 3)
+    W_mm = round(top_v["h"] * mm_per_pt, 3)
+    if abs(top_v["w"] * mm_per_pt - L_mm) > max(1.0, L_mm * 0.03):
+        return None
+    bore = f_circs[0]
+    bore_d = round(bore["diameter"] * mm_per_pt, 3)
+    # Bore must sit roughly centered in X and elevated above base in Front view
+    fx0, fy0, fx1, fy1 = front_v["bbox"]
+    bx_off = abs((bore["cx"] - front_v["cx"]) * mm_per_pt)
+    if bx_off > max(1.5, L_mm * 0.04):
+        return None
+    bore_z = round((fy1 - bore["cy"]) * mm_per_pt, 3)
+    arch_r = round(H_mm - bore_z, 3)
+    if arch_r <= bore_d * 0.5 + 1.0 or arch_r >= L_mm * 0.45:
+        return None
+    # Snap arch_r to explicit R leader if present
+    leaders = parsed.get("leader_callouts") or []
+    r_lds = [lc for lc in leaders if lc["kind"] == "fillet_radius" and abs(float(lc["value_mm"]) - arch_r) <= 0.6]
+    if r_lds:
+        arch_r = round(float(r_lds[0]["value_mm"]), 3)
+    # Find base thickness from Front H levels matching a vertical linear dim
+    h_lvls, _ = _view_hv_levels(front_v, mm_per_pt)
+    base_t = None
+    for lv in h_lvls[1:-1]:
+        if 2.0 <= lv < bore_z - bore_d * 0.3:
+            ld_bt = _match_linear_dim(parsed.get("linear_dims") or [], lv, view_type="front", axis="V", tol_mm=0.35)
+            if ld_bt:
+                base_t = round(float(ld_bt["value_mm"]), 3)
+                break
+    if base_t is None:
+        return None
+    # Snap L, W, bore_z to matching linear dims
+    ld_l = _match_linear_dim(parsed.get("linear_dims") or [], L_mm, view_type="front", axis="H", tol_mm=0.3)
+    if ld_l:
+        L_mm = round(float(ld_l["value_mm"]), 3)
+    ld_w = _match_linear_dim(parsed.get("linear_dims") or [], W_mm, view_type="top", axis="V", tol_mm=0.3)
+    if ld_w:
+        W_mm = round(float(ld_w["value_mm"]), 3)
+    ld_bz = _match_linear_dim(parsed.get("linear_dims") or [], bore_z, view_type="front", axis="V", tol_mm=0.3)
+    if ld_bz:
+        bore_z = round(float(ld_bz["value_mm"]), 3)
+    # Separate symmetric base holes from optional center oil hole in Top view
+    oil_circs = [c for c in t_circs if abs((c["cx"] - top_v["cx"]) * mm_per_pt) <= 1.0 and abs((c["cy"] - top_v["cy"]) * mm_per_pt) <= 1.0]
+    base_circs = [c for c in t_circs if c not in oil_circs]
+    if len(base_circs) < 2:
+        return None
+
+    # Build genuine editable profile polygon in XZ plane (base + arch upright) extruded along Y=W_mm!
+    n_arc = 28
+    poly_xz: List[List[float]] = [
+        [-L_mm / 2.0, -H_mm / 2.0],
+        [L_mm / 2.0, -H_mm / 2.0],
+        [L_mm / 2.0, -H_mm / 2.0 + base_t],
+        [arch_r, -H_mm / 2.0 + base_t],
+    ]
+    z_bc = -H_mm / 2.0 + bore_z
+    for i in range(n_arc + 1):
+        ang = math.pi * i / n_arc
+        poly_xz.append([round(arch_r * math.cos(ang), 4), round(z_bc + arch_r * math.sin(ang), 4)])
+    poly_xz.extend([
+        [-arch_r, -H_mm / 2.0 + base_t],
+        [-L_mm / 2.0, -H_mm / 2.0 + base_t],
+    ])
+    # Cut horizontal axial bore as a GENUINE circular extrude_cut op (creates a true GeomAbs_Cylinder
+    # face in OpenCASCADE instead of 36 flat polygon facets — keeps CHECK_E exact at 0.000 mm!).
+    ops: List[Dict[str, Any]] = [
+        {
+            "id": "axial_bore",
+            "name": f"Axial Bore Ø{bore_d:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XZ", "offset": 0.0, "origin": [0, 0, 0], "normal": [0, -1, 0], "x_dir": [1, 0, 0]},
+            "entities": [{"id": "pb_bore", "kind": "circle", "cx": 0.0, "cy": z_bc, "r": round(bore_d / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": W_mm + 4.0, "direction": "+", "both": True},
+        }
+    ]
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
+        },
+        {
+            "id": "arch_radius",
+            "feature_type": "fillet",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"radius_mm": arch_r},
+        },
+        {
+            "id": "axial_bore",
+            "feature_type": "central_bore",
+            "position_mm": [0.0, round(-W_mm / 2.0, 3), z_bc],
+            "orientation": [0.0, 1.0, 0.0],
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": bore_d, "depth_mm": W_mm},
+        },
+    ]
+    # Note: cad_engine custom_profile uses Plane.XZ (normal = -Y), so extruded solid spans Y ∈ [-W_mm, 0]!
+    for hi, c in enumerate(base_circs):
+        hd = round(c["diameter"] * mm_per_pt, 3)
+        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        hy = round((top_v["cy"] - c["cy"]) * mm_per_pt - W_mm / 2.0, 3)
+        ops.append({
+            "id": f"base_hole_{hi + 1}",
+            "name": f"Base Mounting Hole Ø{hd:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(-H_mm / 2.0 + base_t + 2.0, 3), "origin": [0, 0, round(-H_mm / 2.0 + base_t + 2.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": f"pbh_{hi}", "kind": "circle", "cx": hx, "cy": hy, "r": round(hd / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": base_t + 6.0, "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": f"base_hole_{hi + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [hx, hy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": hd, "depth_mm": base_t},
+        })
+    for oi, c in enumerate(oil_circs):
+        od = round(c["diameter"] * mm_per_pt, 3)
+        ox = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        oy = round((top_v["cy"] - c["cy"]) * mm_per_pt - W_mm / 2.0, 3)
+        oil_depth = round(arch_r - bore_d / 2.0 + 3.0, 3)
+        ops.append({
+            "id": f"oil_hole_{oi + 1}",
+            "name": f"Oil Hole Ø{od:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(H_mm / 2.0 + 2.0, 3), "origin": [0, 0, round(H_mm / 2.0 + 2.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": f"pbo_{oi}", "kind": "circle", "cx": ox, "cy": oy, "r": round(od / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": oil_depth + 2.0, "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": f"oil_hole_{oi + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [ox, oy, H_mm / 2.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": od, "depth_mm": oil_depth},
+        })
+
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=f"Pillow Block ({L_mm:g}×{W_mm:g}×{H_mm:g} mm, Ø{bore_d:g})",
+        units="mm",
+        projection=projection,
+        length=L_mm,
+        width=H_mm,
+        height=W_mm,
+        profile_polygon=poly_xz,
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+        operations=ops,
+    )
+    return spec, features_meta
+
+
+def _try_build_clevis(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector I: U-fork clevis block (front/section U-slot + side cross-pin hole + optional base blind/thru hole)."""
+    front_v = views_by_type.get("front")
+    side_v = views_by_type.get("side")
+    if not front_v or not side_v:
+        return None
+    if list(front_v.get("circles") or []) or len(side_v.get("circles") or []) != 1:
+        return None
+    W_mm = round(front_v["w"] * mm_per_pt, 3)
+    H_mm = round(front_v["h"] * mm_per_pt, 3)
+    D_mm = round(side_v["w"] * mm_per_pt, 3)
+    if abs(side_v["h"] * mm_per_pt - H_mm) > max(1.0, H_mm * 0.03):
+        return None
+    # Detect symmetric interior U-slot walls in front_v vertical levels
+    h_lvls, v_lvls = _view_hv_levels(front_v, mm_per_pt)
+    if len(v_lvls) < 4 or len(h_lvls) < 3:
+        return None
+    # Candidate inner slot wall pairs symmetric around W_mm/2
+    slot_pair = None
+    for i in range(1, len(v_lvls) - 1):
+        for j in range(i + 1, len(v_lvls) - 1):
+            xl, xr = v_lvls[i], v_lvls[j]
+            if abs((xl) - (W_mm - xr)) <= 0.8 and (xr - xl) >= W_mm * 0.20 and (xr - xl) <= W_mm * 0.75:
+                # Prefer widest symmetric inner slot that matches a front H linear dim!
+                if _match_linear_dim(parsed.get("linear_dims") or [], xr - xl, view_type="front", axis="H", tol_mm=0.35):
+                    slot_pair = (xl, xr)
+                    break
+        if slot_pair:
+            break
+    if slot_pair is None:
+        return None
+    slot_w = round(slot_pair[1] - slot_pair[0], 3)
+    # Slot floor height (measured bottom-up in mm) matching a front V linear dim (slot_depth = H - floor_z)!
+    floor_z = None
+    for lv in h_lvls[1:-1]:
+        if 3.0 <= lv <= H_mm * 0.75:
+            if _match_linear_dim(parsed.get("linear_dims") or [], H_mm - lv, view_type="front", axis="V", tol_mm=0.35):
+                floor_z = round(lv, 3)
+                break
+    if floor_z is None:
+        return None
+    ear_t = round((W_mm - slot_w) / 2.0, 3)
+    # U-fork profile in XZ plane centered at (0, 0)
+    poly_xz = [
+        [-W_mm / 2.0, -H_mm / 2.0],
+        [W_mm / 2.0, -H_mm / 2.0],
+        [W_mm / 2.0, H_mm / 2.0],
+        [W_mm / 2.0 - ear_t, H_mm / 2.0],
+        [W_mm / 2.0 - ear_t, -H_mm / 2.0 + floor_z],
+        [-W_mm / 2.0 + ear_t, -H_mm / 2.0 + floor_z],
+        [-W_mm / 2.0 + ear_t, H_mm / 2.0],
+        [-W_mm / 2.0, H_mm / 2.0],
+    ]
+    # Cross-pin circle from side_v (cuts along X through both ears!).
+    # Note: cad_engine custom_profile uses Plane.XZ (normal = -Y), so extruded solid spans Y ∈ [-D_mm, 0]!
+    pin = side_v["circles"][0]
+    pin_d = round(pin["diameter"] * mm_per_pt, 3)
+    pin_y = round((pin["cx"] - side_v["cx"]) * mm_per_pt - D_mm / 2.0, 3)
+    pin_z = round((side_v["cy"] - pin["cy"]) * mm_per_pt, 3)
+    ops: List[Dict[str, Any]] = [
+        {
+            "id": "cross_pin_hole",
+            "name": f"Cross-Pin Hole Ø{pin_d:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "YZ", "offset": 0.0, "origin": [0, 0, 0], "normal": [1, 0, 0], "x_dir": [0, 1, 0]},
+            "entities": [{"id": "cp_c", "kind": "circle", "cx": pin_y, "cy": pin_z, "r": round(pin_d / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": W_mm + 4.0, "direction": "+", "both": True},
+        }
+    ]
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": W_mm, "width_mm": D_mm, "height_mm": H_mm},
+        },
+        {
+            "id": "cross_pin_hole",
+            "feature_type": "through_hole",
+            "position_mm": [0.0, pin_y, pin_z],
+            "orientation": [1.0, 0.0, 0.0],
+            "source_view": "side",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": pin_d, "depth_mm": W_mm},
+        },
+    ]
+    # Optional bottom vertical hole (blind or thru) from front/section diameter leader!
+    leaders = parsed.get("leader_callouts") or []
+    bot_lds = [lc for lc in leaders if lc["kind"] == "diameter" and lc.get("view_type") in ("front", "section")]
+    if bot_lds:
+        bd_mm = round(float(bot_lds[0]["value_mm"]), 3)
+        # Check for explicit blind depth dim strictly < floor_z (e.g. 18 mm on 20 mm floor!)
+        b_depth = None
+        for ld in (parsed.get("linear_dims") or []):
+            if ld.get("view_type") in ("front", "section") and ld.get("axis") == "V":
+                v = float(ld["value_mm"])
+                if 2.0 <= v < floor_z - 0.5:
+                    b_depth = round(v, 3)
+                    break
+        cut_d = b_depth if b_depth is not None else (floor_z + 4.0)
+        ops.append({
+            "id": "base_center_hole",
+            "name": f"Base Hole Ø{bd_mm:g} mm" + (f" (depth {b_depth:g} mm)" if b_depth is not None else " (THRU)"),
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(-H_mm / 2.0 - 0.5, 3), "origin": [0, 0, round(-H_mm / 2.0 - 0.5, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": "bch_c", "kind": "circle", "cx": 0.0, "cy": round(-D_mm / 2.0, 3), "r": round(bd_mm / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": cut_d + 0.5, "direction": "+", "both": False},
+        })
+        features_meta.append({
+            "id": "base_center_hole",
+            "feature_type": "blind_hole" if b_depth is not None else "through_hole",
+            "position_mm": [0.0, round(-D_mm / 2.0, 3), round(-H_mm / 2.0, 3)],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": bd_mm, "depth_mm": b_depth if b_depth is not None else floor_z},
+        })
+
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=f"Clevis ({W_mm:g}×{D_mm:g}×{H_mm:g} mm, slot {slot_w:g})",
+        units="mm",
+        projection=projection,
+        length=W_mm,
+        width=H_mm,
+        height=D_mm,
+        profile_polygon=poly_xz,
+        hole_pattern_type="none",
+        hole_pattern_count=0,
         operations=ops,
     )
     return spec, features_meta
@@ -1175,12 +1717,20 @@ def reconstruct_cad_vector_pdf(
         vt = v.get("view_type")
         if vt in ("top", "front", "side") and vt not in views_by_type:
             views_by_type[vt] = v
+    # A Section view acts as Front/elevation when no separate Front view is present!
+    if "front" not in views_by_type:
+        sec_v = next((v for v in views if v.get("view_type") == "section"), None)
+        if sec_v is not None:
+            views_by_type["front"] = sec_v
 
     built_pair: Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]] = None
     if scale_ok:
         for builder in (
+            _try_build_flange_with_bolt_circle,
             _try_build_revolved_bushing,
             _try_build_shell_enclosure,
+            _try_build_pillow_block,
+            _try_build_clevis,
             _try_build_l_or_u_bracket,
             _try_build_base_with_cyl_boss,
             _try_build_single_view_stepped_shaft,
