@@ -536,6 +536,28 @@ def render_verification_sheet(
     return out_path
 
 
+def geometry_is_impossible(integrity: Dict[str, Any], failed_features: Optional[List[Any]] = None) -> bool:
+    """True only for pipeline/geometry impossibility, not for a hard check FAIL.
+
+    Invalid B-Rep topology, zero solid bodies, non-positive volume, or a
+    failed feature operation mean no usable geometry was produced. A valid
+    but disconnected solid (solid_count > 1), a dimension miss, or a
+    projection mismatch is a hard FAIL that missing/ambiguous drawing
+    information (e.g. an unconfirmed unit conflict) can still explain.
+    """
+    if failed_features:
+        return True
+    if not integrity:
+        return False
+    vol = integrity.get("volume_mm3")
+    return bool(
+        integrity.get("is_valid_solid") is False
+        or integrity.get("brep_check_valid") is False
+        or integrity.get("solid_count") == 0
+        or (vol is not None and float(vol) <= 0.01)
+    )
+
+
 def map_verification_status(
     accuracy_status: str,
     integrity_status: str,
@@ -543,9 +565,25 @@ def map_verification_status(
     dim_unverified: int,
     missing_list: List[str],
     has_critical_mismatch: bool = False,
+    geometry_impossible: bool = False,
+    hard_fail_missing_list: Optional[List[str]] = None,
 ) -> str:
-    """Honest 4-tier verification status: VERIFIED | PARTIALLY VERIFIED | FAILED | NEEDS CLARIFICATION."""
+    """Honest 4-tier verification status: VERIFIED | PARTIALLY VERIFIED | FAILED | NEEDS CLARIFICATION.
+
+    Phase 12: a hard check FAIL (CHECK A-F, dimension, critical mismatch)
+    combined with missing information is NEEDS CLARIFICATION, not FAILED —
+    the failure may stem from the unconfirmed information, and export stays
+    blocked either way. FAILED is reserved for geometry impossibility
+    (invalid B-Rep / no solid / failed feature) or a hard FAIL with
+    complete information, where the geometry is proven wrong.
+    """
+    # Only genuine drawing-information gaps downgrade a hard FAIL; internal
+    # pipeline notes (e.g. legacy feature-binding missing) still block
+    # VERIFIED via missing_list below but do not excuse proven-wrong dims.
+    downgrade_missing = missing_list if hard_fail_missing_list is None else hard_fail_missing_list
     if integrity_status != "PASS" or dim_failed > 0 or has_critical_mismatch:
+        if downgrade_missing and not geometry_impossible:
+            return "NEEDS CLARIFICATION"
         return "FAILED"
     if accuracy_status == "INSUFFICIENT_INFO" or (missing_list and accuracy_status != "VERIFIED"):
         return "NEEDS CLARIFICATION"
@@ -585,7 +623,10 @@ def _compute_aligned_view_comparison(
     }
     if not original_image_path or not original_image_path.is_file() or not view_bounds:
         return out
-    if view_bounds.get("w", 0) < 24 or view_bounds.get("h", 0) < 24:
+    _vw, _vh = float(view_bounds.get("w", 0) or 0), float(view_bounds.get("h", 0) or 0)
+    # A thin-plate elevation is a legitimate narrow strip (e.g. 12x346 px
+    # for a 2 mm cover): accept it when the long axis carries evidence.
+    if min(_vw, _vh) < 8 or max(_vw, _vh) < 24 or (min(_vw, _vh) < 24 and max(_vw, _vh) < 80):
         return out
 
     try:
@@ -600,14 +641,20 @@ def _compute_aligned_view_comparison(
         x1 = min(iw, int(view_bounds["x"] + view_bounds["w"]))
         y1 = min(ih, int(view_bounds["y"] + view_bounds["h"]))
         roi = img[y0:y1, x0:x1]
-        if roi.size == 0 or roi.shape[0] < 20 or roi.shape[1] < 20:
+        if roi.size == 0 or min(roi.shape[:2]) < 8 or max(roi.shape[:2]) < 20:
             return out
         if float(np.mean(roi)) < 110:
             roi = cv2.bitwise_not(roi)
 
         _, th = cv2.threshold(cv2.GaussianBlur(roi, (3, 3), 0), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
-        # Morphological close thickens thin lines uniformly so line-thickness variation doesn't break contour matching
-        closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+        # Morphological close thickens thin lines uniformly so line-thickness variation doesn't break contour matching.
+        # On a narrow strip crop a 5x5x2 close fills the strip interior
+        # entirely (erasing its inner contour / stroke evidence), so
+        # scale the kernel to the crop's thin dimension.
+        if min(roi.shape[:2]) < 48:
+            closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1)
+        else:
+            closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
         cnts, hier = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
         if not cnts or hier is None:
             return out
@@ -638,12 +685,70 @@ def _compute_aligned_view_comparison(
         bx = min(r[0] for r in rects); by = min(r[1] for r in rects)
         bw = max(r[0] + r[2] for r in rects) - bx
         bh = max(r[1] + r[3] for r in rects) - by
-        if bw < 14 or bh < 14:
+        if min(bw, bh) < 6 or max(bw, bh) < 14:
             return out
 
-        draw_ar = round(float(bh) / float(bw), 3)
+        # Aspect extents at stroke centerlines: the closed outer contour
+        # bounds the OUTSIDE of the boundary stroke (plus closing spread),
+        # which inflates a thin dimension (e.g. a 27 px plate-thickness
+        # strip measured as 33 px) far more than the long one and skews
+        # the aspect ratio. The union of the outer contour's direct
+        # interior children bounds the INSIDE of the same stroke, so the
+        # mean of the two extents estimates the true edge-to-edge size.
+        # Single-body crops only; mask/IoU below are untouched, and the
+        # 15% aspect threshold is unchanged.
+        ar_w, ar_h = float(bw), float(bh)
+        stroke_inset_px = 0.0
+        if len(body_idxs) == 1:
+            _child_rects = []
+            _ci = int(hier[0][outer_idx][2])
+            while _ci != -1:
+                if float(cv2.contourArea(cnts[_ci])) >= 0.01 * outer_area:
+                    _child_rects.append(cv2.boundingRect(cnts[_ci]))
+                _ci = int(hier[0][_ci][0])
+            if _child_rects:
+                _iw = max(r[0] + r[2] for r in _child_rects) - min(r[0] for r in _child_rects)
+                _ih = max(r[1] + r[3] for r in _child_rects) - min(r[1] for r in _child_rects)
+                if _iw >= 0.5 * bw and _ih >= 0.5 * bh:
+                    # Per-side stroke+closing spread around the true edge.
+                    # Use the SMALLER axis inset: the larger one is often
+                    # not stroke at all (end/feature lines truncating the
+                    # interior child of a thin strip, or a second edge
+                    # line inside the outer contour), and applying it to
+                    # both axes skews the aspect of thin views.
+                    stroke_inset_px = 0.5 * min(bw - _iw, bh - _ih)
+                    ar_w = bw - stroke_inset_px
+                    ar_h = bh - stroke_inset_px
+        # Thin-strip aspect: at ~6 px thickness the outer/inner contour
+        # extents are stroke-quantized (8/6 px for a true 6 px strip,
+        # +25% aspect error). The two long edge strokes are ink runs
+        # spanning the strip length; the distance between their ink
+        # centroids is the stroke-centerline thickness directly.
+        if len(body_idxs) == 1 and min(bw, bh) <= 32 and max(bw, bh) >= 8 * min(bw, bh):
+            _crop = th[by:by + bh, bx:bx + bw] > 0
+            _prof = _crop.mean(axis=0) if bw < bh else _crop.mean(axis=1)
+            _runs: List[List[int]] = []
+            for _i, _v in enumerate(_prof):
+                if _v > 0.5:
+                    if _runs and _i == _runs[-1][-1] + 1:
+                        _runs[-1].append(_i)
+                    else:
+                        _runs.append([_i])
+            if len(_runs) >= 2 and _runs[0][0] <= 2 and _runs[-1][-1] >= min(bw, bh) - 3:
+                def _cent(run: List[int]) -> float:
+                    _w = np.array([_prof[i] for i in run], dtype=np.float64)
+                    return float(np.average(np.array(run, dtype=np.float64), weights=_w))
+                _thin = _cent(_runs[-1]) - _cent(_runs[0])
+                if 0.5 * min(bw, bh) <= _thin <= min(bw, bh):
+                    if bw < bh:
+                        ar_w = _thin
+                    else:
+                        ar_h = _thin
+                    out["thin_strip_centerline_px"] = round(_thin, 2)
+        draw_ar = round(ar_h / ar_w, 3) if ar_w > 0 else None
         out["drawing_aspect_h_over_w"] = draw_ar
-        if model_ar and draw_ar > 0:
+        out["drawing_extents_px"] = [round(ar_w, 1), round(ar_h, 1)]
+        if model_ar and draw_ar:
             out["aspect_deviation_pct"] = round(abs(model_ar - draw_ar) / draw_ar * 100.0, 1)
 
         dm_raw = np.zeros((bh, bw), dtype=np.uint8)
@@ -662,35 +767,422 @@ def _compute_aligned_view_comparison(
                 c_i = int(hier[0][c_i][0])
             return res
 
-        def _is_compact_hole(ci: int, max_area_frac: float) -> bool:
+        def _is_void_ring(ci: int, max_area_frac: float, allow_slot: bool = True) -> bool:
+            """Closed internal ring that bounds a through void in silhouette.
+
+            Shape classes (all strictly inside the outer contour):
+            compact holes/bores (circles, hexes), elongated rounded
+            slots/windows, and large sharp rectangles (LCD window).
+            A uniform inner wall frame (candidate inset by a similar
+            small margin on every side, covering most of the outer
+            area) is a cavity/wall edge with material behind it, not
+            a through window, and is never punched. Stepped faces are
+            handled by _nested_feature_rings descending instead.
+            """
             c_area = float(cv2.contourArea(cnts[ci]))
             if c_area < 0.005 * outer_area or c_area > max_area_frac * outer_area:
                 return False
             cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
-            if cx <= bx + bw * 0.04 or (cx + cw) >= bx + bw * 0.96 or cy <= by + bh * 0.04 or (cy + ch_h) >= by + bh * 0.96:
+            if cx <= bx + bw * 0.02 or (cx + cw) >= bx + bw * 0.98 or cy <= by + bh * 0.02 or (cy + ch_h) >= by + bh * 0.98:
+                return False
+            # Uniform wall frame: near-full-size inset rectangle.
+            _ml, _mr = cx - bx, (bx + bw) - (cx + cw)
+            _mt, _mb = cy - by, (by + bh) - (cy + ch_h)
+            if (c_area > 0.55 * outer_area
+                    and max(_ml, _mr) < 0.15 * bw and max(_mt, _mb) < 0.15 * bh):
                 return False
             perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
             extent = c_area / max(float(cw * ch_h), 1.0)
-            # Exclude 4-corner sharp rectangles (e.g. blind pockets, step faces, inner wall frames)
             approx = cv2.approxPolyDP(cnts[ci], 0.03 * perim, True)
-            if len(approx) <= 5 and extent >= 0.88:
-                return False
             hull_area = max(float(cv2.contourArea(cv2.convexHull(cnts[ci]))), 1e-6)
             solidity = c_area / hull_area
             circ = (4.0 * math.pi * c_area) / (perim * perim)
-            return circ >= 0.60 or (solidity >= 0.88 and 0.68 <= extent <= 0.89 and 0.75 <= (cw / max(float(ch_h), 1.0)) <= 1.33)
+            # Compact hole/bore/hex (unchanged criteria). Sharp
+            # rectangles are excluded here even when near-square
+            # (circularity ~0.78): in an elevation they are material
+            # compartments partitioned by step/bore lines. A genuine
+            # sharp window is caught by the slot class below, which
+            # only applies to rings enclosed in the main interior.
+            _sharp_rect = len(approx) <= 5 and extent >= 0.88
+            if not _sharp_rect and (circ >= 0.60 or (solidity >= 0.88 and 0.68 <= extent <= 0.89
+                                and 0.75 <= (cw / max(float(ch_h), 1.0)) <= 1.33)):
+                return True
+            # Elongated slot/window or large sharp rectangle: a solid
+            # rounded/sharp closed ring well inside the outline. Small
+            # sharp rectangles stay unpunched (pocket/step ambiguity
+            # dominates at that size); a window/slot large enough to
+            # move silhouette IoU is punched like a bore is.
+            if (allow_slot and c_area >= 0.03 * outer_area and extent >= 0.80
+                    and solidity >= 0.85 and len(approx) <= 8):
+                return True
+            return False
 
+        # Backwards-compatible alias (nested-ring checks below).
+        _is_compact_hole = _is_void_ring
+
+        def _nested_feature_rings(ci: int) -> List[int]:
+            """Inner rings proving ci is a stepped face, not a void.
+
+            Concentric step/counterbore edges (flanged bushing end view:
+            flange OD > body OD > bore) nest a further substantial,
+            roughly concentric closed ring inside the candidate; a true
+            through-hole contains only its stroke interior / centerline
+            fragments. Punching the step ring would erase solid material
+            from the drawing silhouette, so descend to the innermost
+            ring (the actual bore) instead. The nested ring may be a
+            direct child (centerlines bridging the step stroke merge
+            the hierarchy levels) or a grandchild (stroke interior in
+            between); a stroke-interior ring is near-identical in size
+            to its parent (area ratio > 0.80) and never counts.
+            """
+            c_area = float(cv2.contourArea(cnts[ci]))
+            cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+            rings = []
+            _seen = set()
+            _cands: List[int] = []
+            for child in _children_of(ci):
+                _cands.append(child)
+                _cands.extend(_children_of(child))
+            for gi in _cands:
+                if gi in _seen:
+                    continue
+                _seen.add(gi)
+                g_area = float(cv2.contourArea(cnts[gi]))
+                if not (0.02 * c_area <= g_area <= 0.80 * c_area):
+                    continue
+                gx, gy, gw, gh = cv2.boundingRect(cnts[gi])
+                if gw < 0.25 * cw or gh < 0.25 * ch_h:
+                    continue
+                if gx <= cx or gy <= cy or gx + gw >= cx + cw or gy + gh >= cy + ch_h:
+                    continue
+                if abs((gx + gw / 2.0) - (cx + cw / 2.0)) > 0.20 * cw:
+                    continue
+                if abs((gy + gh / 2.0) - (cy + ch_h / 2.0)) > 0.20 * ch_h:
+                    continue
+                if _is_void_ring(gi, max_area_frac=0.88):
+                    rings.append(gi)
+            # A direct child and its own stroke interior can both be
+            # listed; keep only the outermost ring per nest so the
+            # recursion descends one level at a time.
+            return [gi for gi in rings
+                    if not any(gi in _children_of(other) for other in rings if other != gi)]
+
+        def _is_circular_void_face(ci: int) -> bool:
+            """Circular bore/hole face inside a partitioned view, as
+            opposed to a polygonal compartment cut by straight
+            step/hidden/leader lines. Two signatures:
+            - a full enclosed ring interior (pi/4 extent, high
+              circularity, many polygon vertices), or
+            - a disk sector: centerlines through a bore partition its
+              interior into quadrant/semicircle faces whose boundary
+              is mostly arc — under CHAIN_APPROX_SIMPLE the straight
+              radii compress to endpoints, so >= 75% of contour points
+              sit at ~max distance from the sector's rect corner
+              (the bore center). Straight-cut compartments score
+              <= ~50% on that arc fraction."""
+            c_area = float(cv2.contourArea(cnts[ci]))
+            cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+            perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
+            extent = c_area / max(float(cw * ch_h), 1.0)
+            circ = (4.0 * math.pi * c_area) / (perim * perim)
+            aspect = cw / max(float(ch_h), 1.0)
+            if not (0.70 <= extent <= 0.86 and circ >= 0.70):
+                return False
+            approx = cv2.approxPolyDP(cnts[ci], 0.03 * perim, True)
+            if circ >= 0.80 and 0.80 <= aspect <= 1.25 and len(approx) >= 6:
+                return True
+            if not (0.45 <= aspect <= 2.2):
+                return False
+            pts = cnts[ci][:, 0, :].astype(np.float64)
+            if len(pts) < 8:
+                return False
+            for corner in ((cx, cy), (cx + cw, cy),
+                           (cx, cy + ch_h), (cx + cw, cy + ch_h)):
+                dist = np.hypot(pts[:, 0] - corner[0],
+                                pts[:, 1] - corner[1])
+                if float((dist > 0.93 * dist.max()).mean()) >= 0.75:
+                    return True
+            return False
+
+        # Ring-bounded punched voids (bore/hole/window rings inside the
+        # main interior, allow_slot=True): their contour is the OUTSIDE
+        # of the ring stroke, so the punched void is already at/beyond
+        # the stroke centerline. Tracked so stroke-centerline erosion
+        # below does not expand them further (that eroded the annulus
+        # wall from both faces and destroyed bore-size discrimination:
+        # exact-bore IoU fell to 0.87, 2 mm-wrong bore to 0.831).
+        ring_void_mask = np.zeros((bh, bw), dtype=np.uint8)
+
+        def _punch_hole_or_descend(ci: int, max_area_frac: float, depth: int = 0,
+                                   allow_slot: bool = True,
+                                   partitioned_face: bool = False) -> None:
+            if depth > 4 or not _is_void_ring(ci, max_area_frac=max_area_frac,
+                                              allow_slot=allow_slot):
+                return
+            rings = _nested_feature_rings(ci)
+            if rings:
+                for gi in rings:
+                    _punch_hole_or_descend(gi, max_area_frac=0.88, depth=depth + 1)
+                return
+            if depth == 0 and not allow_slot:
+                # Depth-1 candidate with no nested ring: it is a white
+                # face of the view, not a ring inside a face. Two
+                # compartment signatures must not be punched as voids:
+                # (i) it abuts the outer boundary stroke (rect margin
+                # within the measured stroke+closing inset) — an
+                # enclosed void interior is separated from the outline
+                # by material, a face compartment is not. The 2%-of-
+                # view margin in _is_void_ring is below the stroke
+                # inset on small crops, which admitted edge
+                # compartments of a step-block side view.
+                # (ii) the view face is partitioned (no dominant main
+                # interior; sibling compartments tile it) and the
+                # candidate is not a strongly circular enclosed ring:
+                # step/hidden/leader lines tiling an elevation make
+                # polygonal compartments whose extent/circularity can
+                # mimic compact holes once closing rounds their
+                # corners. Punching them erases solid material
+                # (step-block side IoU 0.565). A genuine bore face in
+                # such a view stays punchable via _is_circular_void_face.
+                cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+                margin = min(cx - bx, (bx + bw) - (cx + cw),
+                             cy - by, (by + bh) - (cy + ch_h))
+                abut_px = min(max(stroke_inset_px, 3.0), 6.0) + 1.5
+                if margin <= abut_px:
+                    return
+                if partitioned_face and not _is_circular_void_face(ci):
+                    return
+            cv2.drawContours(dm_raw, [cnts[ci] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
+            if allow_slot:
+                cv2.drawContours(ring_void_mask,
+                                 [cnts[ci] - np.array([[[bx, by]]])],
+                                 -1, 255, thickness=-1)
+
+        slot_void_mask = None
         direct_children = _children_of(outer_idx)
         if direct_children:
             main_int_idx = max(direct_children, key=lambda i: cv2.contourArea(cnts[i]))
-            # (b) extra depth-1 white interiors (bridged by centerlines/leaders)
+            # Partitioned face: internal step/hidden/center/leader
+            # lines tile the view into sibling compartments and no
+            # single interior face dominates, so extra depth-1
+            # children are compartments, not bridged hole interiors.
+            # When a main interior does dominate, extra children keep
+            # the bridged-hole treatment below.
+            _child_areas = [float(cv2.contourArea(cnts[i]))
+                            for i in direct_children]
+            partitioned_face = (
+                len(direct_children) >= 3
+                and max(_child_areas) < 0.40 * outer_area
+                and sum(_child_areas) >= 0.55 * outer_area)
+            if partitioned_face:
+                out["partitioned_face_compartments"] = len(direct_children)
+            # Open slot/fork void in a partitioned face (clevis side
+            # view): the slot interior is a depth-1 compartment, often
+            # the largest, bridged at its mouth by dimension arc/text
+            # ink so the outer contour fills it as material. It is
+            # distinguished from material compartments (which abut the
+            # outline, REAL_10) and from an interior pad/step face
+            # (surrounded by material compartments) by the fork
+            # signature: an elongated rectangular compartment that
+            # abuts no outline edge, is flanked on both long sides by
+            # sibling compartments abutting the opposite outer edges
+            # with inner edges aligned to the slot walls, and whose
+            # mouth corridor to one outer edge crosses no sibling
+            # compartment (only dimension/leader ink bridges the
+            # opening). Punch it like a through void; thresholds
+            # unchanged.
+            slot_void_idxs: List[Tuple[int, str]] = []
+            if partitioned_face:
+                _abut = min(max(stroke_inset_px, 3.0), 6.0) + 1.5
+                _rects = {i: cv2.boundingRect(cnts[i])
+                          for i in direct_children}
+                for ci in direct_children:
+                    c_area = float(cv2.contourArea(cnts[ci]))
+                    if not (0.06 * outer_area <= c_area <= 0.40 * outer_area):
+                        continue
+                    cx, cy, cw, ch_h = _rects[ci]
+                    if c_area / max(float(cw * ch_h), 1.0) < 0.85:
+                        continue
+                    perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
+                    if len(cv2.approxPolyDP(cnts[ci], 0.03 * perim, True)) > 8:
+                        continue
+                    hull = max(float(cv2.contourArea(
+                        cv2.convexHull(cnts[ci]))), 1e-6)
+                    if c_area / hull < 0.85:
+                        continue
+                    margins = {"left": cx - bx, "right": (bx + bw) - (cx + cw),
+                               "top": cy - by, "bottom": (by + bh) - (cy + ch_h)}
+                    if min(margins.values()) <= _abut:
+                        continue  # abuts outline: material compartment
+                    if _nested_feature_rings(ci):
+                        continue  # stepped face, not a void
+                    vertical = ch_h >= cw
+                    long_dim, cross_dim = ((ch_h, cw) if vertical
+                                           else (cw, ch_h))
+                    if long_dim < 2.2 * cross_dim:
+                        continue
+                    outer_long = bh if vertical else bw
+                    outer_cross = bw if vertical else bh
+                    if cross_dim > 0.65 * outer_cross:
+                        continue
+                    mouths = (("top", "bottom") if vertical
+                              else ("left", "right"))
+                    shrink = max(2.0, 0.05 * cross_dim)
+                    for mouth in mouths:
+                        opp = mouths[1] if mouth == mouths[0] else mouths[0]
+                        if margins[mouth] > margins[opp]:
+                            continue
+                        if margins[mouth] > 0.35 * outer_long:
+                            continue
+                        # Mouth corridor: candidate cross-span extended
+                        # to the outer edge on the mouth side.
+                        if mouth == "top":
+                            corr = (cx + shrink, float(by),
+                                    cx + cw - shrink, float(cy))
+                        elif mouth == "bottom":
+                            corr = (cx + shrink, float(cy + ch_h),
+                                    cx + cw - shrink, float(by + bh))
+                        elif mouth == "left":
+                            corr = (float(bx), cy + shrink,
+                                    float(cx), cy + ch_h - shrink)
+                        else:
+                            corr = (float(cx + cw), cy + shrink,
+                                    float(bx + bw), cy + ch_h - shrink)
+                        corr_area = max((corr[2] - corr[0])
+                                        * (corr[3] - corr[1]), 1.0)
+                        blocked = False
+                        for sj in direct_children:
+                            if sj == ci:
+                                continue
+                            sx_, sy_, sw_, sh_ = _rects[sj]
+                            ox_ = max(0.0, min(corr[2], sx_ + sw_)
+                                      - max(corr[0], float(sx_)))
+                            oy_ = max(0.0, min(corr[3], sy_ + sh_)
+                                      - max(corr[1], float(sy_)))
+                            if ox_ * oy_ > max(0.02 * corr_area,
+                                               0.005 * outer_area):
+                                blocked = True
+                                break
+                        if blocked:
+                            continue
+                        # Flanks: siblings abutting both opposite
+                        # outer edges, inner edges aligned with the
+                        # slot walls, overlapping its long span.
+                        align = max(_abut, 0.10 * cross_dim)
+                        flank_ok = [False, False]
+                        for sj in direct_children:
+                            if sj == ci:
+                                continue
+                            sx_, sy_, sw_, sh_ = _rects[sj]
+                            if vertical:
+                                overlap = (min(cy + ch_h, sy_ + sh_)
+                                           - max(cy, sy_))
+                                if overlap < 0.35 * ch_h:
+                                    continue
+                                if (sx_ - bx <= _abut + 2.0
+                                        and abs((sx_ + sw_) - cx) <= align):
+                                    flank_ok[0] = True
+                                if ((bx + bw) - (sx_ + sw_) <= _abut + 2.0
+                                        and abs(sx_ - (cx + cw)) <= align):
+                                    flank_ok[1] = True
+                            else:
+                                overlap = (min(cx + cw, sx_ + sw_)
+                                           - max(cx, sx_))
+                                if overlap < 0.35 * cw:
+                                    continue
+                                if (sy_ - by <= _abut + 2.0
+                                        and abs((sy_ + sh_) - cy) <= align):
+                                    flank_ok[0] = True
+                                if ((by + bh) - (sy_ + sh_) <= _abut + 2.0
+                                        and abs(sy_ - (cy + ch_h)) <= align):
+                                    flank_ok[1] = True
+                        if all(flank_ok):
+                            slot_void_idxs.append((ci, mouth))
+                            break
+                if slot_void_idxs:
+                    slot_void_mask = np.zeros((bh, bw), dtype=np.uint8)
+                for ci, mouth in slot_void_idxs:
+                    cv2.drawContours(
+                        dm_raw, [cnts[ci] - np.array([[[bx, by]]])],
+                        -1, 0, thickness=-1)
+                    cv2.drawContours(
+                        slot_void_mask,
+                        [cnts[ci] - np.array([[[bx, by]]])],
+                        -1, 255, thickness=-1)
+                    # The slot is open at its mouth: the compartment
+                    # was truncated by dimension/leader ink bridging
+                    # the opening, and the corridor to the outer edge
+                    # was proven free of material compartments, so
+                    # extend the void through the corridor to the
+                    # outline (notch silhouette, not a closed window).
+                    cx, cy, cw, ch_h = _rects[ci]
+                    if mouth == "top":
+                        _c0, _c1 = (cx - bx, 0), (cx + cw - bx, cy - by)
+                    elif mouth == "bottom":
+                        _c0 = (cx - bx, cy + ch_h - by)
+                        _c1 = (cx + cw - bx, bh)
+                    elif mouth == "left":
+                        _c0, _c1 = (0, cy - by), (cx - bx, cy + ch_h - by)
+                    else:
+                        _c0 = (cx + cw - bx, cy - by)
+                        _c1 = (bw, cy + ch_h - by)
+                    cv2.rectangle(dm_raw, _c0, _c1, 0, thickness=-1)
+                    cv2.rectangle(slot_void_mask, _c0, _c1, 255,
+                                  thickness=-1)
+                if slot_void_idxs:
+                    out["slot_void_compartments_punched"] = len(
+                        slot_void_idxs)
+            _slot_void_set = {ci for ci, _m in slot_void_idxs}
+            # (b) extra depth-1 white interiors (bridged by centerlines/leaders).
+            # Compact rings only: depth-1 rectangles are usually material
+            # compartments partitioned by bore/step lines in an elevation
+            # (flanged-bushing front), not enclosed window rings. Slot/
+            # window punching applies to depth-2 rings inside the main
+            # interior, where the ring is fully enclosed by material.
             for ci in direct_children:
-                if ci != main_int_idx and _is_compact_hole(ci, max_area_frac=0.65):
-                    cv2.drawContours(dm_raw, [cnts[ci] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
+                if ci != main_int_idx and ci not in _slot_void_set:
+                    _punch_hole_or_descend(
+                        ci, max_area_frac=0.65, allow_slot=False,
+                        partitioned_face=partitioned_face)
             # (a) detached depth-2 closed hole/bore rings sitting strictly inside main_int_idx
-            for gi in _children_of(main_int_idx):
-                if _is_compact_hole(gi, max_area_frac=0.88):
-                    cv2.drawContours(dm_raw, [cnts[gi] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
+            if main_int_idx not in _slot_void_set:
+                for gi in _children_of(main_int_idx):
+                    _punch_hole_or_descend(gi, max_area_frac=0.88)
+        # The filled drawing mask bounds the OUTSIDE of every boundary
+        # stroke, so thin walls/strips measure stroke+closing spread too
+        # thick on both faces (U-bracket front wall 28 px vs 22.5 px at
+        # stroke centerlines; IoU capped at 0.779). Erode by half the
+        # measured per-side inset to approximate centerline edges.
+        # IoU threshold (0.78) unchanged.
+        # An inset above ~5 px is a second edge line inside the outer
+        # contour (double-drawn flange edge), not stroke spread;
+        # eroding by it would shrink the true silhouette.
+        _erode_px = int(round(stroke_inset_px / 2.0)) if stroke_inset_px <= 5.0 else 0
+        if 1 <= _erode_px <= 3 and min(bw, bh) > 8 * _erode_px:
+            _dm_before_erode = dm_raw
+            dm_raw = cv2.erode(dm_raw, np.ones((3, 3), np.uint8), iterations=_erode_px)
+            _void_masks = [m for m in (slot_void_mask, ring_void_mask)
+                           if m is not None and np.any(m)]
+            if _void_masks:
+                # Erosion corrects the OUTER contour (filled to the
+                # outside of its stroke). A punched slot void is
+                # bounded by the compartment edge, already inside
+                # the slot-wall stroke, and a punched bore/hole ring
+                # void is bounded by the outside of its ring stroke,
+                # already at/beyond centerline — eroding expands
+                # either void and thins the surrounding wall/prongs
+                # from both faces, which also flattens bore-size
+                # discrimination in IoU. Restore the material band
+                # adjacent to punched voids; the outer boundary
+                # keeps its centerline erosion.
+                _void_union = _void_masks[0]
+                for _m in _void_masks[1:]:
+                    _void_union = cv2.bitwise_or(_void_union, _m)
+                _void_band = cv2.dilate(
+                    _void_union, np.ones((3, 3), np.uint8),
+                    iterations=_erode_px)
+                dm_raw[(_dm_before_erode > 0) & (_void_band > 0)] = 255
+            out["stroke_centerline_erode_px"] = _erode_px
         # Use the exact same float padding (6%) as `_project_silhouette_mask()` so thin-walled
         # brackets/channels align pixel-for-pixel instead of shifting by 4% (8 px) across scales!
         pad = canvas_size * 0.06
@@ -726,6 +1218,17 @@ def _compute_aligned_view_comparison(
         out["silhouette_iou"] = round(best_iou, 3)
         out["contour_coverage_pct"] = round(best_cov, 1)
         out["best_rotation_deg"] = best_rot
+        # Aspect deviation must use the same orientation as the winning
+        # IoU rotation: a side elevation drawn as a vertical strip
+        # (best rotation 90°) has reciprocal h/w vs the model projection.
+        # Comparing unrotated aspects marked IoU-0.93 strips WARN.
+        # Threshold (15%) unchanged.
+        if model_ar and draw_ar:
+            eff_draw_ar = draw_ar if best_rot in (0, 180) else 1.0 / draw_ar
+            out["effective_drawing_aspect_h_over_w"] = round(eff_draw_ar, 3)
+            out["aspect_deviation_pct"] = round(
+                abs(model_ar - eff_draw_ar) / eff_draw_ar * 100.0, 1
+            )
         ar_ok = out["aspect_deviation_pct"] is not None and out["aspect_deviation_pct"] <= 15.0
         out["status"] = "PASS" if (best_iou >= 0.78 and ar_ok) else ("WARN" if best_iou >= 0.55 else "FAIL")
     except Exception as exc:
@@ -1096,6 +1599,19 @@ def verify_cad_against_drawing(
     check_a_status = front_cmp["status"] if front_cmp["available"] else (
         "PASS" if (contour.get("aspect_deviation_pct") is not None and contour["aspect_deviation_pct"] <= 15) else "WARN"
     )
+    check_a_evidence = "front projection" if front_cmp["available"] else "front contour aspect"
+    if (
+        not front_cmp["available"]
+        and check_a_status != "PASS"
+        and side_cmp.get("available") and side_cmp.get("status") == "PASS"
+        and top_cmp.get("available") and top_cmp.get("status") == "PASS"
+    ):
+        # Sheet has no front view (e.g. top+side only): CHECK_A's
+        # projection evidence is satisfied by BOTH remaining orthogonal
+        # projections passing — stricter than one front PASS, and never
+        # used to override an available front WARN/FAIL.
+        check_a_status = "PASS"
+        check_a_evidence = "front view absent; side+top orthogonal projections both PASS"
     fdg_ambiguities = list((feature_dim_graph or {}).get("ambiguities") or [])
     dim_checks_list = list(dim_check.get("checks") or [])
     all_deltas_within_01 = bool(dim_checks_list) and all(
@@ -1104,6 +1620,9 @@ def verify_cad_against_drawing(
     )
     check_b_ok = (side_cmp.get("status") == "PASS") if side_cmp.get("available") else True
     check_c_ok = (top_cmp.get("status") == "PASS") if top_cmp.get("available") else True
+    # Genuine drawing-information gaps (caller missing + hole-depth gaps),
+    # snapshotted before the internal legacy-binding note is appended.
+    info_missing = list(missing_list)
     # Phase 7 Step 1: BOTH VERIFIED paths strictly require feature_linked dimension binding!
     if dim_check.get("mode") != "feature_linked":
         legacy_msg = (
@@ -1113,54 +1632,45 @@ def verify_cad_against_drawing(
         if legacy_msg not in missing_list:
             missing_list.append(legacy_msg)
 
-    deterministic_verified = (
-        critic_verdict is None
-        and dim_check.get("mode") == "feature_linked"
-        and check_a_status == "PASS"
-        and check_b_ok
-        and check_c_ok
-        and section["status"] == "PASS"
-        and dim_check.get("status") == "PASS"
-        and int(dim_check.get("failed_count", 0)) == 0
-        and int(dim_check.get("unverified_count", 0)) == 0
-        and int(dim_check.get("checked_count", 0)) > 0
-        and integrity["status"] == "PASS"
-        and len(unconsumed_callouts) == 0
-        and len(orphan_features) == 0
-        and len(fdg_ambiguities) == 0
-        and len(missing_list) == 0
-        and len(fallback_flags) == 0
-        and len(failed_features) == 0
-        and not has_critical_mismatch
-        and all_deltas_within_01
-    )
+    # Named VERIFIED conditions (identical gate as before, enumerated so
+    # a PARTIALLY cap names its exact cause instead of being opaque).
+    verified_conditions = {
+        "feature_linked": dim_check.get("mode") == "feature_linked",
+        "check_a_pass": check_a_status == "PASS",
+        "check_b_pass_or_absent": check_b_ok,
+        "check_c_pass_or_absent": check_c_ok,
+        "check_d_section_pass": section["status"] == "PASS",
+        "check_e_dimensions_pass": dim_check.get("status") == "PASS",
+        "no_failed_dimensions": int(dim_check.get("failed_count", 0)) == 0,
+        "no_unverified_dimensions": int(dim_check.get("unverified_count", 0)) == 0,
+        "dimensions_checked": int(dim_check.get("checked_count", 0)) > 0,
+        "check_f_integrity_pass": integrity["status"] == "PASS",
+        "no_unconsumed_callouts": len(unconsumed_callouts) == 0,
+        "no_orphan_features": len(orphan_features) == 0,
+        "no_fdg_ambiguities": len(fdg_ambiguities) == 0,
+        "no_missing_dimensions": len(missing_list) == 0,
+        "no_fallback_flags": len(fallback_flags) == 0,
+        "no_failed_features": len(failed_features) == 0,
+        "no_critical_mismatch": not has_critical_mismatch,
+        "all_dimension_deltas_within_0.1mm": all_deltas_within_01,
+    }
+    verified_blockers = [name for name, ok in verified_conditions.items() if not ok]
+    _all_verified_conditions = not verified_blockers
+
+    deterministic_verified = critic_verdict is None and _all_verified_conditions
 
     # AI critic VERIFIED path also requires feature_linked mode AND ALL deterministic checks!
-    critic_verified = (
-        critic_verdict == "VERIFIED"
-        and dim_check.get("mode") == "feature_linked"
-        and check_a_status == "PASS"
-        and check_b_ok
-        and check_c_ok
-        and section["status"] == "PASS"
-        and dim_check.get("status") == "PASS"
-        and int(dim_check.get("failed_count", 0)) == 0
-        and int(dim_check.get("unverified_count", 0)) == 0
-        and int(dim_check.get("checked_count", 0)) > 0
-        and integrity["status"] == "PASS"
-        and len(unconsumed_callouts) == 0
-        and len(orphan_features) == 0
-        and len(fdg_ambiguities) == 0
-        and len(missing_list) == 0
-        and len(fallback_flags) == 0
-        and len(failed_features) == 0
-        and not has_critical_mismatch
-        and all_deltas_within_01
-    )
+    critic_verified = critic_verdict == "VERIFIED" and _all_verified_conditions
+
+    geometry_impossible = geometry_is_impossible(integrity, failed_features)
 
     # Strict honest status gate: NEVER report VERIFIED just because solid is watertight!
     if integrity["status"] != "PASS" or dim_check["failed_count"] > 0 or has_critical_mismatch or failed_features:
-        accuracy_status = "NEEDS_CORRECTION"
+        # Hard FAIL + missing info (geometry itself possible) is an
+        # information gap, not proven-wrong geometry (Phase 12).
+        accuracy_status = (
+            "INSUFFICIENT_INFO" if (info_missing and not geometry_impossible) else "NEEDS_CORRECTION"
+        )
     elif fallback_flags:
         accuracy_status = "NEEDS_CORRECTION"
     elif deterministic_verified or critic_verified:
@@ -1177,6 +1687,8 @@ def verify_cad_against_drawing(
         dim_unverified=int(dim_check["unverified_count"]),
         missing_list=missing_list,
         has_critical_mismatch=has_critical_mismatch or bool(failed_features),
+        geometry_impossible=geometry_impossible,
+        hard_fail_missing_list=info_missing,
     )
     if fallback_flags and verification_status == "VERIFIED":
         verification_status = "PARTIALLY VERIFIED"
@@ -1197,10 +1709,12 @@ def verify_cad_against_drawing(
         "accuracy_status": accuracy_status,
         "verification_status": verification_status,
         "deterministic_verified": deterministic_verified,
+        "verified_blockers": verified_blockers,
         "verification_image_path": str(out_image_path),
         "checks": {
             "CHECK_A_FRONT_PROJECTION": {
                 "status": check_a_status,
+                "evidence": check_a_evidence,
                 "model_extents_mm": front_cmp["model_extents_mm"],
                 "contour_metrics": contour,
                 "aligned_comparison": front_cmp,

@@ -152,6 +152,105 @@ def _score_candidates(
     return scored
 
 
+def resolve_identical_hole_ambiguities(fdg: Dict[str, Any]) -> None:
+    """Diameter callout matching multiple identical holes is not ambiguous.
+
+    Applied inside build_feature_dim_graph so every caller/path gets
+    it (not only the vector reconstructor).  Evidence gates: role is a
+    diameter role; >=2 modeled holes/bores/counterbores in the graph
+    have diameter within +/-0.1 mm of the callout; those identical
+    features are the tied best candidates (within AMBIGUITY_MARGIN of
+    the best score, thresholds unchanged); and a quantity prefix, when
+    present, equals the number of identical modeled holes (counted in
+    the graph, not in a truncated candidate list).  Anything else
+    stays ambiguous/unassigned.
+    """
+    features = {f.get("id"): f for f in fdg.get("features") or []}
+    resolved: List[str] = []
+    kept_unassigned = []
+    for dim in fdg.get("unassigned_dimensions") or []:
+        cands = dim.get("candidates") or []
+        value = dim.get("value_mm")
+        qty_m = re.match(r"\s*\(?(\d+)\s*[xX×](?=[\sØø∅⌀\d])",
+                         str(dim.get("raw_text") or ""))
+        qty = int(qty_m.group(1)) if qty_m else None
+        identical_ids: List[str] = []
+        if isinstance(value, (int, float)) and dim.get("role") in (
+                "diameter", "inner_diameter", "counterbore_diameter"):
+            for fid, feat in features.items():
+                ftype = str(feat.get("feature_type") or "")
+                if not any(w in ftype for w in
+                           ("hole", "bore", "counterbore")):
+                    continue
+                dia = (feat.get("params") or {}).get("diameter_mm")
+                if isinstance(dia, (int, float)) \
+                        and abs(float(dia) - float(value)) <= 0.1:
+                    identical_ids.append(fid)
+        cand_by_id = {c.get("feature_id"): c for c in cands}
+        scores = [float(c["score"]) for c in cands
+                  if isinstance(c.get("score"), (int, float))]
+        tied = [
+            fid for fid in identical_ids
+            if fid in cand_by_id
+            and (not isinstance(cand_by_id[fid].get("score"), (int, float))
+                 or not scores
+                 or float(cand_by_id[fid]["score"])
+                 <= min(scores) + AMBIGUITY_MARGIN)
+        ]
+        # Every identical modeled hole must be a tied candidate; a
+        # quantity prefix must equal the identical-hole count.
+        identical = (
+            len(identical_ids) >= 2
+            and len(tied) == len(identical_ids)
+            and (qty is None or qty == len(identical_ids))
+        )
+        if not identical:
+            kept_unassigned.append(dim)
+            continue
+        for fid in identical_ids:
+            feat = features.get(fid)
+            if feat is not None:
+                feat.setdefault("associated_dimensions", []).append({
+                    "dim_id": dim.get("dim_id"),
+                    "role": dim.get("role"),
+                    "value_mm": value,
+                    "raw_text": dim.get("raw_text"),
+                    "source": dim.get("source"),
+                    "explicit": dim.get("explicit", False),
+                    "confidence": dim.get("confidence"),
+                    "note": (f"Diameter callout matches "
+                             f"{len(identical_ids)} identical holes "
+                             f"Ø{float(value):g} mm — not ambiguous."),
+                    "match_score": dim.get("match_score"),
+                })
+        resolved.append(
+            f"Diameter {float(value):g} mm callout matches "
+            f"{len(identical_ids)} identical holes "
+            f"({', '.join(identical_ids)}) — resolved, not ambiguous.")
+    if not resolved:
+        return
+    fdg["unassigned_dimensions"] = kept_unassigned
+    resolved_values = []
+    for note in resolved:
+        m = re.search(r"Diameter (\S+) mm", note)
+        if m:
+            resolved_values.append(m.group(1))
+    fdg["ambiguities"] = [
+        a for a in fdg.get("ambiguities") or []
+        if not (a.startswith("Ambiguous diameter")
+                and any(f"diameter {v} mm" in a for v in resolved_values))
+    ]
+    fdg["resolved_ambiguities"] = list(
+        fdg.get("resolved_ambiguities") or []) + resolved
+    summary = fdg.get("summary") or {}
+    summary["unassigned_dim_count"] = len(kept_unassigned)
+    summary["ambiguity_count"] = len(fdg["ambiguities"])
+    summary["explicit_associated_dim_count"] = sum(
+        1 for f in fdg.get("features") or []
+        for a in f.get("associated_dimensions") or [] if a.get("explicit"))
+    fdg["summary"] = summary
+
+
 def build_feature_dim_graph(
     features: List[Dict[str, Any]],
     extracted_dims: List[Dict[str, Any]],
@@ -198,7 +297,7 @@ def build_feature_dim_graph(
                 return q
         for field in (dim.get("raw_text"), dim.get("label")):
             s = str(field or "")
-            m = re.search(r"\b(\d+)\s*[x×\-]\s*(?:holes?\s*)?(?:Ø|ø|∅|⌀|Φ|φ|dia\.?)\s*\d", s, re.IGNORECASE)
+            m = re.search(r"\b(\d+)\s*[x×]\s*(?:holes?\s*)?(?:Ø|ø|∅|⌀|Φ|φ|dia\.?)?\s*\d", s, re.IGNORECASE)
             if m:
                 q = int(m.group(1))
                 if q >= 2:
@@ -226,7 +325,11 @@ def build_feature_dim_graph(
                 "score": round(float(sc), 4),
                 "feature_value_mm": round(float(cv), 3) if cv > 0.0 else None,
             }
-            for sc, cv, c in scored[:5]
+            # First five plus every tied-best candidate: truncating a
+            # tie at five identical holes (6X Ø4) would hide the sixth
+            # and make quantity reconciliation impossible.
+            for i, (sc, cv, c) in enumerate(scored)
+            if i < 5 or sc <= scored[0][0] + AMBIGUITY_MARGIN
         ]
         best_score, _, best_c = scored[0]
         is_ambiguous = (
@@ -306,7 +409,11 @@ def build_feature_dim_graph(
                     cd = float(cp.get("diameter_mm") or 0.0)
                     if cd > 0.0:
                         dv = abs(cd - val_mm) / max(val_mm, cd, 1.0)
-                        if dv <= MATCH_SCORE_THRESHOLD:
+                        # Quantity group = identical holes: diameter
+                        # within +/-0.1 mm, not merely within the
+                        # relative match threshold (Ø3 vs Ø4 callout
+                        # scores exactly 0.25 and is a different hole).
+                        if abs(cd - val_mm) <= 0.1:
                             matching_grp.append((dv, hc))
                 # If view-scoped group didn't match qty, check full pool ONLY when total == qty
                 if len(matching_grp) != qty and active_pool is not hole_cands:
@@ -316,7 +423,7 @@ def build_feature_dim_graph(
                         cd = float(cp.get("diameter_mm") or 0.0)
                         if cd > 0.0:
                             dv = abs(cd - val_mm) / max(val_mm, cd, 1.0)
-                            if dv <= MATCH_SCORE_THRESHOLD:
+                            if abs(cd - val_mm) <= 0.1:
                                 full_grp.append((dv, hc))
                     if len(full_grp) == qty:
                         matching_grp = full_grp
@@ -413,7 +520,7 @@ def build_feature_dim_graph(
     )
     inferred_count = sum(1 for f in feat_list if f["explicit_or_inferred"] != "explicit")
 
-    return {
+    graph = {
         "features": feat_list,
         "unassigned_dimensions": unassigned_dims,
         "ambiguities": amb_list,
@@ -428,6 +535,10 @@ def build_feature_dim_graph(
             "ambiguity_count": len(amb_list),
         },
     }
+    # Identical-hole ties are not ambiguity, on every path that
+    # builds a graph (quantity-prefixed groups already bound above).
+    resolve_identical_hole_ambiguities(graph)
+    return graph
 
 
 def _extract_ocp_cylinders(part: Any) -> List[Dict[str, Any]]:

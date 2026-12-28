@@ -1,23 +1,23 @@
 {
   "summary": {
     "staged_count": 23,
-    "elapsed_s": 192.2,
+    "elapsed_s": 194.7,
     "overall": {
       "count": 23,
       "VERIFIED": 5,
       "PARTIALLY VERIFIED": 0,
       "NEEDS CLARIFICATION": 18,
       "FAILED": 0,
-      "CHECK_A_PASS": 9,
-      "CHECK_A_WARN": 4,
-      "CHECK_A_FAIL": 10,
+      "CHECK_A_PASS": 10,
+      "CHECK_A_WARN": 2,
+      "CHECK_A_FAIL": 11,
       "watertight_sanity_count": 8,
       "silent_wrong_verified_count": 0,
-      "mean_boolean_iou_3d": 0.8288,
-      "mean_volume_error_pct": 3.4081,
-      "mean_max_bbox_err_mm": 9.0006,
+      "mean_boolean_iou_3d": 0.761,
+      "mean_volume_error_pct": 136.9869,
+      "mean_max_bbox_err_mm": 17.2506,
       "mean_cyl_diam_err_mm": 6.625,
-      "mean_hole_pos_err_mm": 132.2086,
+      "mean_hole_pos_err_mm": 131.4675,
       "max_hole_pos_err_mm": 999.0
     },
     "by_format": {
@@ -28,16 +28,16 @@
         "NEEDS CLARIFICATION": 1,
         "FAILED": 0,
         "CHECK_A_PASS": 0,
-        "CHECK_A_WARN": 1,
-        "CHECK_A_FAIL": 0,
+        "CHECK_A_WARN": 0,
+        "CHECK_A_FAIL": 1,
         "watertight_sanity_count": 1,
         "silent_wrong_verified_count": 0,
-        "mean_boolean_iou_3d": 0.6276,
-        "mean_volume_error_pct": 10.539,
-        "mean_max_bbox_err_mm": 24.0,
+        "mean_boolean_iou_3d": 0.0848,
+        "mean_volume_error_pct": 1079.169,
+        "mean_max_bbox_err_mm": 90.0,
         "mean_cyl_diam_err_mm": 24.0,
-        "mean_hole_pos_err_mm": 15.043,
-        "max_hole_pos_err_mm": 51.614
+        "mean_hole_pos_err_mm": 9.114,
+        "max_hole_pos_err_mm": 59.397
       },
       "png": {
         "count": 2,
@@ -81,8 +81,8 @@
         "PARTIALLY VERIFIED": 0,
         "NEEDS CLARIFICATION": 14,
         "FAILED": 0,
-        "CHECK_A_PASS": 9,
-        "CHECK_A_WARN": 3,
+        "CHECK_A_PASS": 10,
+        "CHECK_A_WARN": 2,
         "CHECK_A_FAIL": 7,
         "watertight_sanity_count": 7,
         "silent_wrong_verified_count": 0,
@@ -96,16 +96,15 @@
     },
     "blocker_taxonomy": {
       "MISSING_OR_AMBIGUOUS_INFO": 17,
-      "CHECK_A_FAIL": 10,
+      "CHECK_A_FAIL": 11,
       "UNCONSUMED_CALLOUT": 10,
+      "MISSING_THICKNESS": 7,
       "ORPHAN_FEATURE": 6,
-      "MISSING_THICKNESS": 5,
-      "SECTION_VIEW_MISSING": 5,
-      "CHECK_A_WARN": 4,
-      "SCALE_CALIBRATION_RESIDUAL": 4,
+      "SECTION_VIEW_MISSING": 3,
+      "CHECK_A_WARN": 2,
       "FALLBACK_USED": 2,
       "HOLE_DEPTH_UNCONFIRMED": 1,
-      "HOLE_COUNT_MISMATCH": 1
+      "SCALE_CALIBRATION_RESIDUAL": 1
     }
   },
   "results": [
@@ -118,7 +117,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.67,
+      "elapsed_s": 10.9,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -184,7 +183,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/l-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 6.4,
+      "elapsed_s": 8.26,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -248,7 +247,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/stepped-shaft-keyway-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.7,
+      "elapsed_s": 6.66,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -319,7 +318,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flanged-bushing-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.92,
+      "elapsed_s": 7.01,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -385,7 +384,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/electronics-enclosure-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 8.91,
+      "elapsed_s": 9.93,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -452,7 +451,7 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/formed-u-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 7.91,
+      "elapsed_s": 9.4,
       "verification_status": "VERIFIED",
       "check_a_status": "PASS",
       "blockers": [],
@@ -520,16 +519,22 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/welded-bracket-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 5.16,
+      "elapsed_s": 8.84,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+        "front view has 3 circle(s) (\u00d85.08 mm) no builder could assign to modeled holes/bores.",
+        "top view has 4 circle(s) (\u00d89 mm) no builder could assign to modeled holes/bores.",
+        "top view profile has 4 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "side view has 1 circle(s) (\u00d814 mm) no builder could assign to modeled holes/bores.",
+        "No feature builder matched the segmented views (front, top, side) with 10 linear + 2 leader dimension(s); feature/view confirmation required before solid reconstruction."
       ],
       "unconsumed_callouts_count": 2,
       "error": null,
@@ -587,7 +592,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.57,
+      "elapsed_s": 2.94,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -608,17 +613,21 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.86,
+      "elapsed_s": 1.88,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
         "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+        "front view has 2 circle(s) (\u00d89 mm) no builder could assign to modeled holes/bores.",
+        "top view has 2 circle(s) (\u00d89 mm) no builder could assign to modeled holes/bores.",
+        "No feature builder matched the segmented views (side, front, top) with 12 linear + 3 leader dimension(s); feature/view confirmation required before solid reconstruction."
       ],
       "unconsumed_callouts_count": 3,
       "error": null
@@ -632,7 +641,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.65,
+      "elapsed_s": 3.2,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -653,11 +662,10 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.69,
+      "elapsed_s": 2.46,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "PASS",
       "blockers": [
-        "CHECK_A_WARN",
         "MISSING_OR_AMBIGUOUS_INFO"
       ],
       "missing_information": [
@@ -675,7 +683,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.23,
+      "elapsed_s": 2.41,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -696,20 +704,21 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.8,
+      "elapsed_s": 1.98,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "FAIL",
+      "check_a_status": "WARN",
       "blockers": [
-        "CHECK_A_FAIL",
+        "CHECK_A_WARN",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "SCALE_CALIBRATION_RESIDUAL",
+        "MISSING_THICKNESS",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Linear dim '120' (120.00 mm) is a scale outlier in view 'front': ratio deviates 0.84% from view median (measured 119.00 mm, \u0394=1.00 mm); excluded from scale calibration.",
         "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
-        "1 unclassified annotation(s) require engineer review: '1,3'.",
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+        "front view profile has 10 horizontal / 9 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "top view profile has 10 horizontal / 11 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "No feature builder matched the segmented views (front, top) with 10 linear + 6 leader dimension(s); feature/view confirmation required before solid reconstruction."
       ],
       "unconsumed_callouts_count": 6,
       "error": null
@@ -723,21 +732,24 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.84,
+      "elapsed_s": 2.51,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "SCALE_CALIBRATION_RESIDUAL",
+        "MISSING_THICKNESS",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Linear dim '50' (50.00 mm) is a scale outlier in view 'top': ratio deviates 66.67% from view median (measured 30.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
-        "Linear dim '30' (30.00 mm) is a scale outlier in view 'top': ratio deviates 40.00% from view median (measured 50.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
         "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
-        "1 unclassified annotation(s) require engineer review: 'A-A'.",
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+        "front view has 1 circle(s) (\u00d814 mm) no builder could assign to modeled holes/bores.",
+        "front view profile has 3 horizontal / 5 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "top view has 3 circle(s) (\u00d86.6, \u00d814 mm) no builder could assign to modeled holes/bores.",
+        "top view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "side view has 1 circle(s) (\u00d814 mm) no builder could assign to modeled holes/bores.",
+        "No feature builder matched the segmented views (front, top, side) with 12 linear + 4 leader dimension(s); feature/view confirmation required before solid reconstruction."
       ],
       "unconsumed_callouts_count": 4,
       "error": null
@@ -751,7 +763,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 3.65,
+      "elapsed_s": 3.29,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "PASS",
       "blockers": [
@@ -772,7 +784,7 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.63,
+      "elapsed_s": 2.79,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -782,8 +794,8 @@
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Linear dim '130' (130.00 mm) is a scale outlier in view 'top': ratio deviates 18.18% from view median (measured 110.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
-        "Linear dim '110' (110.00 mm) is a scale outlier in view 'top': ratio deviates 15.38% from view median (measured 130.00 mm, \u0394=20.00 mm); excluded from scale calibration.",
+        "Label-span mismatch (scale outlier) in view 'top': label '130' = 130.00 mm but its paired span measures 110.00 mm (\u0394=20.00 mm, ratio deviates 18.18% from view median) \u2014 clarification required: which feature does '130' dimension? Excluded from scale calibration; does not poison the view scale.",
+        "Label-span mismatch (scale outlier) in view 'top': label '110' = 110.00 mm but its paired span measures 130.00 mm (\u0394=20.00 mm, ratio deviates 15.38% from view median) \u2014 clarification required: which feature does '110' dimension? Excluded from scale calibration; does not poison the view scale.",
         "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
         "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
       ],
@@ -799,17 +811,24 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 1.76,
+      "elapsed_s": 1.86,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "WARN",
       "blockers": [
         "CHECK_A_WARN",
         "MISSING_OR_AMBIGUOUS_INFO",
+        "MISSING_THICKNESS",
+        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
         "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
-        "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+        "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the top profile.",
+        "Only one segmented view (top) \u2014 orthogonal views needed to determine the third dimension and feature placement are missing/merged.",
+        "No front/section elevation view segmented.",
+        "top view has 5 circle(s) (\u00d85.5, \u00d822 mm) no builder could assign to modeled holes/bores.",
+        "top view profile has 8 horizontal / 4 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "No feature builder matched the segmented views (top) with 20 linear + 2 leader dimension(s); feature/view confirmation required before solid reconstruction."
       ],
       "unconsumed_callouts_count": 2,
       "error": null
@@ -823,7 +842,7 @@
       "source_url_or_ref": "https://dcc-lho.ligo.org/public/0098/D1201528/001/D1201528-v1.PDF",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 2.53,
+      "elapsed_s": 8.23,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -848,7 +867,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 23.77,
+      "elapsed_s": 23.4,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
@@ -880,30 +899,26 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 27.07,
+      "elapsed_s": 11.32,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
-        "HOLE_COUNT_MISMATCH",
+        "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
         "ORPHAN_FEATURE",
-        "SCALE_CALIBRATION_RESIDUAL",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Primary length or outer diameter not explicitly tagged.",
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-        "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-        "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-        "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line.",
-        "Scale calibration residual 47.16% exceeds \u00b10.5% tolerance (sx=3.49624, sy=1.84726 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-        "Detected 0 hole(s) inside Top view, but callout specifies 4\u00d7."
+        "14 unclassified annotation(s) require engineer review: '1.', '.089 /Drill & Tap for #4', '.149 Dia. Hole Drilled', '.063', '.83'.",
+        "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+        "Generic plate: side view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+        "front view profile has 15 horizontal / 7 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "side view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "detail view profile has 12 horizontal / 7 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+        "No feature builder matched the segmented views (front, side, detail) with 0 linear + 10 leader dimension(s); feature/view confirmation required before solid reconstruction.",
+        "13 bound dimension(s) not modeled (no solid built): '.125 Deep' (3.175 mm), '.0625 Deep' (1.5875 mm), '.0625 Deep' (1.5875 mm), '3.877' (98.4758 mm), '1.94' (49.276 mm), '.312' (7.9248 mm), '1.937' (49.1998 mm), '3.5' (88.9 mm)."
       ],
-      "unconsumed_callouts_count": 14,
+      "unconsumed_callouts_count": 10,
       "error": null
     },
     {
@@ -915,25 +930,21 @@
       "source_url_or_ref": "https://planex2d.org/docs/_static/exercises/planex2d-exercises.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 24.75,
+      "elapsed_s": 24.68,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [
         "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
         "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
         "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
         "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
         "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
       ],
-      "unconsumed_callouts_count": 12,
+      "unconsumed_callouts_count": 9,
       "error": null
     },
     {
@@ -945,27 +956,22 @@
       "source_url_or_ref": "https://www.partwork.ai/samples/flange-plate-drawing.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": true,
-      "elapsed_s": 24.67,
+      "elapsed_s": 25.07,
       "verification_status": "NEEDS CLARIFICATION",
-      "check_a_status": "WARN",
+      "check_a_status": "FAIL",
       "blockers": [
-        "CHECK_A_WARN",
+        "CHECK_A_FAIL",
         "MISSING_OR_AMBIGUOUS_INFO",
-        "MISSING_THICKNESS",
         "ORPHAN_FEATURE",
-        "SECTION_VIEW_MISSING",
         "UNCONSUMED_CALLOUT"
       ],
       "missing_information": [
-        "Primary length or outer diameter not explicitly tagged.",
-        "Part thickness / height not explicitly tagged.",
-        "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
         "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
         "Raster multi-part sheet: part region 1 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
         "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
         "Could not detect a clean Top-view envelope rectangle for pixel\u2192mm hole calibration."
       ],
-      "unconsumed_callouts_count": 7,
+      "unconsumed_callouts_count": 5,
       "error": null,
       "ref_valid": true,
       "rec_valid": true,
@@ -978,29 +984,29 @@
       ],
       "rec_bbox_mm": [
         100.0,
-        76.0,
-        10.0
+        100.0,
+        100.0
       ],
       "bbox_error_axis_mm": [
         0.0,
-        24.0,
-        0.0
+        0.0,
+        90.0
       ],
       "bbox_error_sorted_mm": [
         0.0,
-        24.0,
-        0.0
+        0.0,
+        90.0
       ],
-      "max_bbox_error_mm": 24.0,
+      "max_bbox_error_mm": 90.0,
       "ref_volume_mm3": 84339.6,
-      "rec_volume_mm3": 75450.6,
-      "volume_error_pct": 10.539,
-      "surface_area_error_pct": 20.094,
-      "boolean_iou_3d": 0.6276,
+      "rec_volume_mm3": 994506.2,
+      "volume_error_pct": 1079.169,
+      "surface_area_error_pct": 153.12,
+      "boolean_iou_3d": 0.0848,
       "alignment_used": "identity",
-      "mean_surface_dist_mm": 4.742,
-      "p95_surface_dist_mm": 10.883,
-      "hausdorff_dist_mm": 19.587,
+      "mean_surface_dist_mm": 25.103,
+      "p95_surface_dist_mm": 45.0,
+      "hausdorff_dist_mm": 45.043,
       "ref_cylinder_count": 3,
       "rec_cylinder_count": 1,
       "ref_diameters_mm": [
@@ -1012,8 +1018,8 @@
         16.0
       ],
       "max_cylinder_diam_error_mm": 24.0,
-      "hole_pos_err_mean_mm": 15.043,
-      "hole_pos_err_max_mm": 51.614
+      "hole_pos_err_mean_mm": 9.114,
+      "hole_pos_err_max_mm": 59.397
     },
     {
       "id": "REAL_23",
@@ -1024,7 +1030,7 @@
       "source_url_or_ref": "https://cdn.imagearchive.com/homemodelenginemachinist/data/attach/51/51690-Stirling-Scotch-Yoke-Engine.pdf",
       "license": "external_sample_see_MANIFEST.md",
       "has_ref": false,
-      "elapsed_s": 16.02,
+      "elapsed_s": 15.66,
       "verification_status": "NEEDS CLARIFICATION",
       "check_a_status": "FAIL",
       "blockers": [

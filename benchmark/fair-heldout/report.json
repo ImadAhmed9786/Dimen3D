@@ -1,12 +1,14 @@
 {
   "summary": {
     "n": 18,
-    "elapsed_s": 357.5,
+    "elapsed_s": 112.2,
     "automatic": {
-      "NEEDS CLARIFICATION": 18
+      "NEEDS CLARIFICATION": 10,
+      "VERIFIED": 8
     },
     "confirmed": {
-      "NEEDS CLARIFICATION": 18
+      "NEEDS CLARIFICATION": 8,
+      "VERIFIED": 10
     },
     "failed_auto": 0,
     "failed_confirmed": 0
@@ -19,24 +21,28 @@
       "part_type": "bracket (large rotational angle bracket, AP90RL/M)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 93.65% exceeds \u00b10.5% tolerance (sx=8.37006, sy=0.53154 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 20 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Gusset bracket vertical-leg thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket base thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket side-rib thickness (8.263 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Interior construction of the legs (solid vs hollow/pocketed behind the leg faces) is not determined by the orthographic views (no section) \u2014 modeled solid at the drawn envelope thickness; confirm before VERIFIED.",
+          "Tapped-hole depth not dimensioned (M6 callouts give no depth); bores modeled at major diameter through their local member for envelope/projection \u2014 confirm thread depth before VERIFIED.",
+          "9 top-face hole(s) in the vertical leg are positioned on the plan but their depth along the leg is not dimensioned \u2014 not cut; confirm depth before VERIFIED."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 93.65% exceeds \u00b10.5% tolerance (sx=8.37006, sy=0.53154 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 20 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "Gusset bracket vertical-leg thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket base thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket side-rib thickness (8.263 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Interior construction of the legs (solid vs hollow/pocketed behind the leg faces) is not determined by the orthographic views (no section) \u2014 modeled solid at the drawn envelope thickness; confirm before VERIFIED.",
+          "Tapped-hole depth not dimensioned (M6 callouts give no depth); bores modeled at major diameter through their local member for envelope/projection \u2014 confirm thread depth before VERIFIED.",
+          "9 top-face hole(s) in the vertical leg are positioned on the plan but their depth along the leg is not dimensioned \u2014 not cut; confirm depth before VERIFIED."
         ]
       }
     },
@@ -50,12 +56,7 @@
         "check_a": "FAIL",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 21 numeric OCR token(s) could not be bound to a dimension line.",
-          "Scale calibration residual 98.20% exceeds \u00b10.5% tolerance (sx=18.55046, sy=0.33311 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+          "One clarification needed \u2014 what is the depth of the Counterbored slot modeled 6.742\u00d732.156 mm through with counterbore width 13.519 mm from nested geometry (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
         ]
       },
       "confirmed": {
@@ -63,12 +64,7 @@
         "check_a": "FAIL",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 21 numeric OCR token(s) could not be bound to a dimension line.",
-          "Scale calibration residual 98.20% exceeds \u00b10.5% tolerance (sx=18.55046, sy=0.33311 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers."
+          "One clarification needed \u2014 what is the depth of the Counterbored slot modeled 6.742\u00d732.156 mm through with counterbore width 13.519 mm from nested geometry (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
         ]
       }
     },
@@ -79,29 +75,20 @@
       "part_type": "plate (MT-series base plate, MT401/M)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 4 numeric OCR token(s) could not be bound to a dimension line."
+          "Units assumed mm \u2014 confirm? (mm evidence 4.9 vs in 1.6; engineer confirmation required for VERIFIED.)"
         ]
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 4 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "confirmations": [
+          "units"
+        ],
+        "missing": []
       }
     },
     {
@@ -111,24 +98,18 @@
       "part_type": "plate (mounting base, BA2/M)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 94.43% exceeds \u00b10.5% tolerance (sx=4.73882, sy=0.26408 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 5 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "One clarification needed \u2014 what is the depth of the 3 identical counterbore(s) \u00d810.3 mm around hole \u00d86.7 mm (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Scale calibration residual 94.43% exceeds \u00b10.5% tolerance (sx=4.73882, sy=0.26408 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
-          "Detected 5 hole(s) inside Top view, but callout specifies 4\u00d7."
+          "One clarification needed \u2014 what is the depth of the 3 identical counterbore(s) \u00d810.3 mm around hole \u00d86.7 mm (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
         ]
       }
     },
@@ -139,20 +120,18 @@
       "part_type": "plate/bracket (catch plate, Essentra 012A2E)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 17,
+        "check_a": "PASS",
+        "unclassified": 0,
         "missing": [
-          "17 unclassified annotation(s) require engineer review: '6.2', 'X', 'X', '(0) (0.0) (0.00)', '1:2'.",
-          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+          "One clarification needed \u2014 what is the step height/depth of the base-region face behind the paired edge lines at 3.63, 9.31 mm from the short ends (the section plane lies within the strip, so it shows the strip band at base thickness but not the adjacent face level; that step is not modeled)? VERIFIED is blocked until this depth is confirmed."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 17,
+        "check_a": "PASS",
+        "unclassified": 0,
         "missing": [
-          "17 unclassified annotation(s) require engineer review: '6.2', 'X', 'X', '(0) (0.0) (0.00)', '1:2'.",
-          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
+          "One clarification needed \u2014 what is the step height/depth of the base-region face behind the paired edge lines at 3.63, 9.31 mm from the short ends (the section plane lies within the strip, so it shows the strip band at base thickness but not the adjacent face level; that step is not modeled)? VERIFIED is blocked until this depth is confirmed."
         ]
       }
     },
@@ -162,30 +141,16 @@
       "format": "vector_pdf",
       "part_type": "flanged_bushing",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 12 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 12 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       }
     },
     {
@@ -194,30 +159,16 @@
       "format": "vector_pdf",
       "part_type": "flanged_bushing",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 8 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       }
     },
     {
@@ -226,22 +177,16 @@
       "format": "vector_pdf",
       "part_type": "flanged_key_hub",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 19,
-        "missing": [
-          "19 unclassified annotation(s) require engineer review: '.239', '.250', '.235', '.098', '.094'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 19,
-        "missing": [
-          "19 unclassified annotation(s) require engineer review: '.239', '.250', '.235', '.098', '.094'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       }
     },
     {
@@ -250,22 +195,16 @@
       "format": "vector_pdf",
       "part_type": "flanged_hex_hub",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 31,
-        "missing": [
-          "31 unclassified annotation(s) require engineer review: '0.005 B C', '6/18/2019 N. LAWRENCE', '5/28/2021 N. MASSOUDA', '.201 THRU (6)', '1/13/2022 N. LAWRENCE'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 31,
-        "missing": [
-          "31 unclassified annotation(s) require engineer review: '0.005 B C', '6/18/2019 N. LAWRENCE', '5/28/2021 N. MASSOUDA', '.201 THRU (6)', '1/13/2022 N. LAWRENCE'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       }
     },
     {
@@ -276,17 +215,17 @@
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 12,
+        "unclassified": 0,
         "missing": [
-          "12 unclassified annotation(s) require engineer review: '10.99', '.433', '13.72', '.500', '3.000'."
+          "One clarification needed \u2014 what is the tapped-bore depth/axial extent of the 5/16-18 thread (depiction circle(s) \u00d86.523, \u00d87.033 mm in the end view assigned as tap/minor depiction; not dimensioned in the elevation)? The bound callout(s) '7.94' (dual_unit_dimension, 7.9375 mm); '5/16-18 UNC' (thread_callout, 7.9375 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 12,
+        "unclassified": 0,
         "missing": [
-          "12 unclassified annotation(s) require engineer review: '10.99', '.433', '13.72', '.500', '3.000'."
+          "One clarification needed \u2014 what is the tapped-bore depth/axial extent of the 5/16-18 thread (depiction circle(s) \u00d86.523, \u00d87.033 mm in the end view assigned as tap/minor depiction; not dimensioned in the elevation)? The bound callout(s) '7.94' (dual_unit_dimension, 7.9375 mm); '5/16-18 UNC' (thread_callout, 7.9375 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
         ]
       }
     },
@@ -297,28 +236,28 @@
       "part_type": "hex_shaft_coupler_hub",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 17,
+        "check_a": "WARN",
+        "unclassified": 0,
         "missing": [
-          "Linear dim '.750' (19.05 mm) is a scale outlier in view 'top': ratio deviates 50.04% from view median (measured 38.13 mm, \u0394=19.08 mm); excluded from scale calibration.",
-          "Linear dim '19.59' (497.59 mm) is a scale outlier in view 'top': ratio deviates 1168.90% from view median (measured 39.21 mm, \u0394=458.37 mm); excluded from scale calibration.",
-          "Linear dim '.375' (9.53 mm) is a scale outlier in view 'top': ratio deviates 91.91% from view median (measured 117.68 mm, \u0394=108.15 mm); excluded from scale calibration.",
-          "Linear dim '9.53' (242.06 mm) is a scale outlier in view 'top': ratio deviates 80.99% from view median (measured 133.75 mm, \u0394=108.32 mm); excluded from scale calibration.",
-          "17 unclassified annotation(s) require engineer review: '9.79', '4.76', '.386', '.188', '19.05'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Hex coupler slit width (0.988 mm from calibrated drawn profile) is not dimensioned \u2014 modeled at drawn width; confirm before VERIFIED.",
+          "8 clamp-screw position(s) are dimensioned (columns \u00b19.804 mm, pitch 9.525 mm) but clamp-screw hole/counterbore diameters and depths are not dimensioned (screw callout only) \u2014 holes not cut; confirm before VERIFIED.",
+          "End chamfers are drawn but not dimensioned \u2014 not modeled; confirm before VERIFIED.",
+          "Full-length slits separate the body into two clamp halves held by the clamp screws \u2014 confirm two-piece construction before VERIFIED.",
+          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED.",
+          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 17,
+        "check_a": "WARN",
+        "unclassified": 0,
         "missing": [
-          "Linear dim '.750' (19.05 mm) is a scale outlier in view 'top': ratio deviates 50.04% from view median (measured 38.13 mm, \u0394=19.08 mm); excluded from scale calibration.",
-          "Linear dim '19.59' (497.59 mm) is a scale outlier in view 'top': ratio deviates 1168.90% from view median (measured 39.21 mm, \u0394=458.37 mm); excluded from scale calibration.",
-          "Linear dim '.375' (9.53 mm) is a scale outlier in view 'top': ratio deviates 91.91% from view median (measured 117.68 mm, \u0394=108.15 mm); excluded from scale calibration.",
-          "Linear dim '9.53' (242.06 mm) is a scale outlier in view 'top': ratio deviates 80.99% from view median (measured 133.75 mm, \u0394=108.32 mm); excluded from scale calibration.",
-          "17 unclassified annotation(s) require engineer review: '9.79', '4.76', '.386', '.188', '19.05'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Hex coupler slit width (0.988 mm from calibrated drawn profile) is not dimensioned \u2014 modeled at drawn width; confirm before VERIFIED.",
+          "8 clamp-screw position(s) are dimensioned (columns \u00b19.804 mm, pitch 9.525 mm) but clamp-screw hole/counterbore diameters and depths are not dimensioned (screw callout only) \u2014 holes not cut; confirm before VERIFIED.",
+          "End chamfers are drawn but not dimensioned \u2014 not modeled; confirm before VERIFIED.",
+          "Full-length slits separate the body into two clamp halves held by the clamp screws \u2014 confirm two-piece construction before VERIFIED.",
+          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED.",
+          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
         ]
       }
     },
@@ -329,29 +268,20 @@
       "part_type": "shaft_collar",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 13,
+        "check_a": "PASS",
+        "unclassified": 0,
         "missing": [
-          "Glyph dimension label unreadable: What is the dimension label for the 85.04 pt V span at region [406.15, 471.37, 440.15, 561.37] (page points)? OCR candidates: '0.24i' (1.00), '5.0mm' (0.97).",
-          "Glyph dimension label unreadable: What is the dimension label for the 113.386 pt V span at region [406.96, 174.38, 440.96, 264.38] (page points)? OCR candidates: '3.0mm' (1.00), '0.31in' (1.00), '\u4e00' (0.71).",
-          "Units assumed mm \u2014 confirm? (conflicting evidence (mm 2.1 vs in 2.1); engineer confirmation required for VERIFIED.)",
-          "13 unclassified annotation(s) require engineer review: '8.0mm', '0.31in', '6.0mm 13.0mm', '0.24in 0.51in', 'X \u00b1 0.50 MM'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 3.6); engineer confirmation required for VERIFIED.)"
         ]
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 13,
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
         "confirmations": [
           "units"
         ],
-        "missing": [
-          "Glyph dimension label unreadable: What is the dimension label for the 85.04 pt V span at region [406.15, 471.37, 440.15, 561.37] (page points)? OCR candidates: '0.24i' (1.00), '5.0mm' (0.97).",
-          "Glyph dimension label unreadable: What is the dimension label for the 113.386 pt V span at region [406.96, 174.38, 440.96, 264.38] (page points)? OCR candidates: '3.0mm' (1.00), '0.31in' (1.00), '\u4e00' (0.71).",
-          "13 unclassified annotation(s) require engineer review: '8.0mm', '0.31in', '6.0mm 13.0mm', '0.24in 0.51in', 'X \u00b1 0.50 MM'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
-        ]
+        "missing": []
       }
     },
     {
@@ -360,30 +290,16 @@
       "format": "vector_pdf",
       "part_type": "mount/end plate (machined plate, holes + thread callouts)",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 38 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 38 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       }
     },
     {
@@ -392,30 +308,16 @@
       "format": "vector_pdf",
       "part_type": "gusset/frame connector mount plate (triangular cutout, R100/R111 radii)",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
-        ]
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px).",
-          "Base mounting foot thickness, hole spacing & rib thickness inferred from orthographic proportions \u2014 verify against drawing.",
-          "Raster multi-part sheet: 3 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale."
-        ]
+        "missing": []
       }
     },
     {
@@ -424,30 +326,16 @@
       "format": "vector_pdf",
       "part_type": "cover plate (flat cover with rectangular window)",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 17 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Primary length or outer diameter not explicitly tagged.",
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: 2 candidate part regions on one sheet; select/isolate one part before reconstruction.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 17 numeric OCR token(s) could not be bound to a dimension line."
-        ]
+        "missing": []
       }
     },
     {
@@ -457,20 +345,22 @@
       "part_type": "housing/enclosure cover (bent sheet metal, vent slots, sections)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 35,
+        "check_a": "PASS",
+        "unclassified": 0,
         "missing": [
-          "35 unclassified annotation(s) require engineer review: '65.00', '85.0', '128.0', '135.0', '142.0'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "SECTION B-B: bottom-wall rectangular feature x=66.7\u201397 mm, depth 10\u201332 mm contains 4 slot loop(s) with no callout determining whether the rectangle is a through cutout, recess or grille frame \u2014 not modeled; confirm its construction.",
+          "Threaded inserts not modeled: 1X FH-M3-10ZI (M3) on the panel face (SECTION C-C); 2X FEX-M3 (M3) on the top face (SECTION A-A) \u2014 insert positions are dimensioned in the section views but the install-hole diameter / insert geometry is not dimensioned anywhere on the drawing; confirm install-hole diameter before VERIFIED.",
+          "Sheet-metal bend inside radius is not dimensioned anywhere on the drawing (notes and section views searched; stock 2.032 mm) \u2014 bends modeled sharp; what is the bend inside radius (and seam-weld corner construction) before VERIFIED?"
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 35,
+        "check_a": "PASS",
+        "unclassified": 0,
         "missing": [
-          "35 unclassified annotation(s) require engineer review: '65.00', '85.0', '128.0', '135.0', '142.0'.",
-          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually."
+          "SECTION B-B: bottom-wall rectangular feature x=66.7\u201397 mm, depth 10\u201332 mm contains 4 slot loop(s) with no callout determining whether the rectangle is a through cutout, recess or grille frame \u2014 not modeled; confirm its construction.",
+          "Threaded inserts not modeled: 1X FH-M3-10ZI (M3) on the panel face (SECTION C-C); 2X FEX-M3 (M3) on the top face (SECTION A-A) \u2014 insert positions are dimensioned in the section views but the install-hole diameter / insert geometry is not dimensioned anywhere on the drawing; confirm install-hole diameter before VERIFIED.",
+          "Sheet-metal bend inside radius is not dimensioned anywhere on the drawing (notes and section views searched; stock 2.032 mm) \u2014 bends modeled sharp; what is the bend inside radius (and seam-weld corner construction) before VERIFIED?"
         ]
       }
     },
@@ -481,28 +371,22 @@
       "part_type": "block/cage plate, bearing-seat-like (square plate, central SM1 threaded bore, 4 rod holes)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 9 numeric OCR token(s) could not be bound to a dimension line.",
-          "Front width (580 px) and Top width (868 px) differ by 33% \u2014 check view pairing."
+          "Units assumed mm \u2014 confirm? (mm evidence 7.8 vs in 2; engineer confirmation required for VERIFIED.)",
+          "One clarification needed \u2014 what is the depth of the 4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm (counterbore depth not determined by callout or companion elevation), and what is the face and depth of the 2\u00d7 #4-40 cross-hole(s) (side-view companion circles at (4.43035, 10.0453) mm, (4.43035, 32.7024) mm; thread #4-40 depiction, major \u00d82.8448 mm; cross-hole face/depth not determined by the generic plate builder)? The bound callout(s) '#4-40 LOCKING SET SCREW' (thread_callout, thread callout); '0.050in' (explicit_unit_dimension, 1.27 mm); '[1.3mm] HEX' (hex_callout, 1.3 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
         "missing": [
-          "Part thickness / height not explicitly tagged.",
-          "No hatched sectional view detected \u2014 internal bores/cavities require manual confirmation or section view.",
-          "Raster multi-part sheet: part region 0 isolation low-confidence: contains a possibly-multi-part merged mega-view; parts inside it are not isolated; contains a low-confidence view region.",
-          "Raster multi-part sheet: no view has >=2 usable bound dimensions with a consistent per-view scale.",
-          "Raster multi-part sheet: 9 numeric OCR token(s) could not be bound to a dimension line.",
-          "Front width (580 px) and Top width (868 px) differ by 33% \u2014 check view pairing."
+          "One clarification needed \u2014 what is the depth of the 4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm (counterbore depth not determined by callout or companion elevation), and what is the face and depth of the 2\u00d7 #4-40 cross-hole(s) (side-view companion circles at (4.43035, 10.0453) mm, (4.43035, 32.7024) mm; thread #4-40 depiction, major \u00d82.8448 mm; cross-hole face/depth not determined by the generic plate builder)? The bound callout(s) '#4-40 LOCKING SET SCREW' (thread_callout, thread callout); '0.050in' (explicit_unit_dimension, 1.27 mm); '[1.3mm] HEX' (hex_callout, 1.3 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
         ]
       }
     },
@@ -512,22 +396,16 @@
       "format": "vector_pdf",
       "part_type": "clevis/fork joint (turned stem + fork, cross hole)",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 27,
-        "missing": [
-          "27 unclassified annotation(s) require engineer review: '4X16', '8 h11', '8 \u00b10.5', 'H9', '4 \u00b10.5'.",
-          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       },
       "confirmed": {
-        "verdict": "NEEDS CLARIFICATION",
-        "check_a": "WARN",
-        "unclassified": 27,
-        "missing": [
-          "27 unclassified annotation(s) require engineer review: '4X16', '8 h11', '8 \u00b10.5', 'H9', '4 \u00b10.5'.",
-          "Complex multi-view geometry requires additional feature/view confirmation before solid reconstruction."
-        ]
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
       }
     }
   ]

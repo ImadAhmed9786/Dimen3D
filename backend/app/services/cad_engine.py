@@ -117,12 +117,16 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
         clean_segs = []
         for s in segs:
             x0, x1 = float(s.get("x0", 0.0)), float(s.get("x1", 0.0))
-            if x1 <= x0 + 0.5:
+            if x1 <= x0 + 0.05:
+                # Only degenerate slivers are dropped; a 0.5 mm
+                # chamfer/taper band is legitimate geometry.
                 continue
-            ro = max(3.0, float(s.get("r_out", 20.0)))
+            ro = max(0.5, float(s.get("r_out", 20.0)))
             ri = max(0.0, float(s.get("r_in", 0.0)))
-            if ri >= ro - 1.5:
-                ri = max(0.0, ro - 3.0)
+            # Thin-wall bushings are legitimate (wall < 1.5mm); only an
+            # impossible bore (ri >= ro) is clamped, never a thin wall.
+            if ri >= ro:
+                ri = max(0.0, ro - 0.5)
             # Phase 11: tapered/bevel segment ends (r_out0/r_out1, r_in0/r_in1)
             ro0 = max(0.5, float(s.get("r_out0", ro)))
             ro1 = max(0.5, float(s.get("r_out1", ro)))
@@ -162,6 +166,10 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
                 if rev_axis == "Z":
                     # Rotate -90° around Y so axial +X maps cleanly onto +Z (Top view X-Y is circular!)
                     part = centered.rotate(bd.Axis.Y, -90.0)
+                elif rev_axis == "X":
+                    # Native axis: Front X-Z is the axial elevation and the
+                    # Side Y-Z view is circular (axial-horizontal drawing).
+                    part = centered
                 else:
                     # Rotate +90° around Z so revolution axis lies along Y (Front X-Z is circular!)
                     part = centered.rotate(bd.Axis.Z, 90.0)
@@ -174,6 +182,31 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
                     "parameters": {"step_count": len(clean_segs), "max_od_mm": round(2 * max_outer_r, 2), "length_mm": round(axial_len, 2), "axis": rev_axis},
                     "status": "ok",
                 })
+
+    if part is None and isinstance(fg.get("base_box"), dict):
+        # Explicit prismatic base member (e.g. gusset-bracket base leg);
+        # remaining members/holes arrive as spec.operations.  Size is
+        # builder-determined geometry, origin is the box bottom centre.
+        bb_cfg = fg["base_box"]
+        bs = [max(0.5, float(v)) for v in (bb_cfg.get("size") or [])]
+        bo = [float(v) for v in (bb_cfg.get("origin") or [0.0, 0.0, 0.0])]
+        while len(bs) < 3:
+            bs.append(1.0)
+        while len(bo) < 3:
+            bo.append(0.0)
+        part = bd.Box(bs[0], bs[1], bs[2],
+                      align=(bd.Align.CENTER, bd.Align.CENTER,
+                             bd.Align.MIN)).moved(
+            bd.Location((bo[0], bo[1], bo[2])))
+        axial_len = bs[1]
+        max_outer_r = min(bs[0], bs[2]) / 2.0
+        feature_log.append({
+            "id": "mv_base_box",
+            "name": f"Base Member ({bs[0]:.1f}×{bs[1]:.1f}×{bs[2]:.1f} mm)",
+            "type": "extrude",
+            "parameters": {"length": bs[0], "width": bs[1], "height": bs[2]},
+            "status": "ok",
+        })
 
     if part is None:
         # Prismatic multi-view fallback (actual Front × Top × Side box extrude, NEVER 2D blob silhouette!)
@@ -323,6 +356,21 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
                 hy = r_pcd * math.sin(ang)
                 hc = bd.Cylinder(radius=hd / 2.0, height=cut_len).moved(
                     bd.Location((hx, hy, z_cut_c))
+                )
+                part = _as_single_solid(part - hc)
+        elif rev_axis_bp == "X":
+            if flange_span is not None:
+                x_cut0, x_cut1 = flange_span[0] - 2.0, flange_span[1] + 2.0
+            else:
+                x_cut0, x_cut1 = float(bb.min.X) - 2.0, float(bb.max.X) + 2.0
+            cut_len = max(4.0, x_cut1 - x_cut0)
+            x_cut_c = 0.5 * (x_cut0 + x_cut1)
+            for i in range(cnt):
+                ang = math.radians(phase_deg) + 2.0 * math.pi * i / cnt
+                hy = r_pcd * math.cos(ang)
+                hz = r_pcd * math.sin(ang)
+                hc = bd.Cylinder(radius=hd / 2.0, height=cut_len).rotate(bd.Axis.Y, 90.0).moved(
+                    bd.Location((x_cut_c, hy, hz))
                 )
                 part = _as_single_solid(part - hc)
         else:
@@ -829,6 +877,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
 
     elif spec.part_type == "custom_profile":
         # Genuine OpenCASCADE B-Rep extrusion of the actual extracted 2D drawing silhouette & inner holes!
+        # Profile plane convention (feature_graph["profile_plane"]):
+        #   "XY" = plate footprint in X-Y, thickness spec.height along Z
+        #          (centred, matching plate_with_holes; holes along Z).
+        #   default "XZ" = front silhouette in X-Z, extrusion spec.height
+        #          along -Y (L/U brackets, pillow block, clevis, stepped
+        #          block, blind/AI front-profile extrusions).
+        profile_plane = str((spec.feature_graph or {}).get("profile_plane") or "XZ").upper()
+        is_xy_plate = profile_plane == "XY"
         poly_pts = spec.profile_polygon
         depth = float(spec.height) if spec.height > 0.5 else 25.0
         target_w = float(spec.length) if spec.length > 0.5 else 100.0
@@ -842,11 +898,14 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             cy = (max(ys) + min(ys)) / 2.0
             outer_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in poly_pts]
             with bd.BuildPart() as bp_prof:
-                with bd.BuildSketch(bd.Plane.XZ):
+                with bd.BuildSketch(bd.Plane.XY if is_xy_plate else bd.Plane.XZ):
                     bd.Polygon(*outer_scaled, align=None)
                 bd.extrude(amount=depth)
             part = bp_prof.part
-            # Optional sheet-metal / bracket bend fillets along Y-axis corners (explicitly dimensioned only!)
+            if is_xy_plate:
+                part = part.moved(bd.Location((0, 0, -depth / 2.0)))
+            # Optional sheet-metal / bracket bend fillets along extrusion-axis
+            # corners (explicitly dimensioned only!)
             bf = (spec.feature_graph or {}).get("bend_fillets")
             if isinstance(bf, dict):
                 r_in = float(bf.get("inner_radius") or 0.0)
@@ -854,17 +913,21 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 def _fillet_y_corners(shape: Any, pts_xz: List[List[float]], rad: float, tag: str) -> Any:
                     if rad <= 0.05 or not pts_xz:
                         return shape
-                    # Match edges parallel to Y axis whose (X, Z) center lies within 0.6 mm of the target bend corner
+                    # Match edges parallel to the extrusion axis (Z for an XY
+                    # plate, Y for an XZ front profile) whose profile-plane
+                    # center lies within 0.6 mm of the target bend corner.
                     y_edges = []
                     for e in shape.edges():
                         try:
-                            if abs(e.tangent_at(0.5).Y) < 0.95:
+                            tang = e.tangent_at(0.5)
+                            if abs(tang.Z if is_xy_plate else tang.Y) < 0.95:
                                 continue
                             ec = e.bounding_box().center()
                             for px, pz in pts_xz:
                                 sx = (float(px) - cx) * scale
                                 sz = (float(pz) - cy) * scale
-                                if math.hypot(float(ec.X) - sx, float(ec.Z) - sz) <= 0.6:
+                                ec_v = float(ec.Y) if is_xy_plate else float(ec.Z)
+                                if math.hypot(float(ec.X) - sx, ec_v - sz) <= 0.6:
                                     y_edges.append(e)
                                     break
                         except Exception:
@@ -891,10 +954,11 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 "id": "profile_extrude",
                 "name": f"Drawing Silhouette Extrude ({len(outer_scaled)} pts, W={target_w:g}, D={depth:g} mm)",
                 "type": "extrude",
-                "parameters": {"width": target_w, "depth": depth, "vertices": len(outer_scaled)},
+                "parameters": {"width": target_w, "depth": depth, "vertices": len(outer_scaled),
+                               "profile_plane": "XY" if is_xy_plate else "XZ"},
                 "status": "ok",
             })
-            # Cut detected inner holes/slots
+            # Cut detected inner holes/slots (through the extrusion axis)
             holes_cut = 0
             for idx_h, h_pts in enumerate(spec.profile_holes):
                 if len(h_pts) < 3:
@@ -902,10 +966,11 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 h_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in h_pts]
                 try:
                     with bd.BuildPart() as bp_h:
-                        with bd.BuildSketch(bd.Plane.XZ):
+                        with bd.BuildSketch(bd.Plane.XY if is_xy_plate else bd.Plane.XZ):
                             bd.Polygon(*h_scaled, align=None)
                         bd.extrude(amount=depth + 4.0)
-                    part = part - bp_h.part.moved(bd.Location((0, 2.0, 0)))
+                    cutter_loc = (0, 0, -depth / 2.0 - 2.0) if is_xy_plate else (0, 2.0, 0)
+                    part = part - bp_h.part.moved(bd.Location(cutter_loc))
                     holes_cut += 1
                 except Exception as exc:
                     logger.warning("Profile hole %d skipped: %s", idx_h, exc)

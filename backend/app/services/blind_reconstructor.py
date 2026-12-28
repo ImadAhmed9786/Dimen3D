@@ -34,6 +34,1599 @@ def _to_mm(v: float, unit: str = "mm") -> float:
     return float(v) * 25.4 if str(unit).lower() == "in" else float(v)
 
 
+# Phase 12: vector-vs-raster sheet routing. A CAD-exported sheet often embeds
+# a shaded isometric render (or a full-page background image) alongside real
+# vector views + extractable dimension text. Raster part-isolation on the
+# rendered preview then mistakes the iso view for a second part and blocks
+# reconstruction. When extractable vector evidence is strong, the vector
+# sheet is authoritative and raster isolation must never run; genuine scans
+# (near-zero vector primitives, no extractable dim labels) keep it.
+_DIM_LABEL_RE = re.compile(r'^[⌀ØøRr]?-?\d+(?:[.,]\d+)?(?:mm|in|"|°)?$')
+
+
+def _sheet_routing_evidence(
+    prep: Dict[str, Any], drawing_path: Path, page_index: int = 0
+) -> Dict[str, Any]:
+    """Generic routing evidence for a PDF sheet (no vendor/filename cues).
+
+    vector_primitives: extracted vector path items (lines+rects+circles).
+    dim_labels: extractable text tokens that parse as dimension values.
+    image_coverage_ratio: embedded-image area / page area (iso renders and
+    background images inflate this, so it only gates the moderate tier).
+    """
+    primitives = (
+        len(prep.get("pdf_vector_lines") or [])
+        + len(prep.get("pdf_vector_rects") or [])
+        + len(prep.get("pdf_vector_circles") or [])
+    )
+    dim_labels = sum(
+        1
+        for t in prep.get("texts") or []
+        if _DIM_LABEL_RE.match(str(t.get("text", "")).strip().strip("()[]"))
+    )
+    coverage: Optional[float] = None
+    try:
+        import fitz
+
+        doc = fitz.open(str(drawing_path))
+        try:
+            page = doc[min(max(page_index, 0), len(doc) - 1)]
+            page_area = float(page.rect.width * page.rect.height)
+            if page_area > 0:
+                img_area = sum(
+                    max(0.0, float(b[2]) - float(b[0])) * max(0.0, float(b[3]) - float(b[1]))
+                    for b in (info.get("bbox") or (0, 0, 0, 0) for info in page.get_image_info())
+                )
+                coverage = round(min(img_area / page_area, 1.0), 4)
+        finally:
+            doc.close()
+    except Exception:
+        coverage = None
+    # Strong tier: dense vector geometry + real dim text — authoritative no
+    # matter how much of the page an embedded render/background covers.
+    # Moderate tier: sparser vector sheet, trusted only when images do not
+    # dominate the page (a scan with a vector border/title block stays raster).
+    strong = primitives >= 100 and dim_labels >= 5
+    moderate = (
+        primitives >= 25
+        and dim_labels >= 5
+        and coverage is not None
+        and coverage < 0.5
+    )
+    return {
+        "vector_primitives": primitives,
+        "dim_labels": dim_labels,
+        "image_coverage_ratio": coverage,
+        "vector_authoritative": bool(strong or moderate),
+        "tier": "strong" if strong else ("moderate" if moderate else "raster"),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 12 round 2: wire bound dimension spans into multiview envelope
+# tagging. The bound-span tier in multiview_engine needs extracted_dims
+# carrying span_px/axis/view_type, but the multiview path historically
+# received only unbound text dims: CAD vector PDFs with >=2 detected
+# arrowheads take the vector_pdf_reconstructor path, and sheets whose
+# terminators are not detected (thin stroked triangles, ordinate dims)
+# fell through to multiview with no spans at all. The helpers below bind
+# dimension labels to their dimension lines generically from vector
+# geometry already in the pipeline (sheet_segmenter words/views/excluded
+# boxes, dim_line_parser linear_dims, prep vector lines), plus ordinate
+# (datum-coordinate) dimensions, and merge them into extracted_dims
+# deduped against the text dims. Gates are untouched: multiview still
+# cross-checks bound scales at +-0.5% and leaves ambiguous roles untagged.
+# ---------------------------------------------------------------------------
+
+_BOUND_WORD_RE = re.compile(
+    r"^\(?\[?(\d+(?:\.\d+)?|\.\d+|\d+/\d+)\s*(mm|in|\")?\]?\)?$", re.IGNORECASE)
+_BARE_NUM_RE = re.compile(r"^(\d+(?:\.\d+)?|\.\d+)$")
+
+
+def _point_in_boxes(x: float, y: float, boxes: List[Dict[str, Any]]) -> bool:
+    for b in boxes or []:
+        bb = b.get("bbox") or []
+        if len(bb) == 4 and bb[0] <= x <= bb[2] and bb[1] <= y <= bb[3]:
+            return True
+    return False
+
+
+def _merge_bound_dims(dims: List[Dict[str, Any]],
+                      bound: List[Dict[str, Any]]) -> int:
+    """Merge bound-span entries into dims, deduped vs existing text dims.
+
+    A bound entry matching an existing dim (same raw_text, value agreeing
+    in mm within 0.6%) attaches its span/axis/view_type to that dim
+    instead of duplicating it; unmatched entries are appended. Returns
+    the number of bound entries merged.
+    """
+    merged = 0
+    for entry in bound:
+        entry_mm = _to_mm(float(entry["value"]), entry.get("unit", "mm"))
+        target = None
+        for d in dims:
+            if d.get("span_px") or d.get("measured_span_pt"):
+                continue
+            if str(d.get("raw_text") or "").strip() != str(entry.get("raw_text") or "").strip():
+                continue
+            try:
+                d_mm = _to_mm(float(d["value"]), d.get("unit", "mm"))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if abs(d_mm - entry_mm) <= max(0.05, 0.006 * entry_mm):
+                target = d
+                break
+        if target is None:
+            # Same bound line already present (e.g. dual-unit partner or a
+            # second parse of the same label): do not duplicate.
+            dup = any(
+                d.get("span_px") and d.get("axis") == entry.get("axis")
+                and abs(float(d.get("span_px") or 0) - float(entry.get("span_px") or 0)) <= 1.0
+                and abs(_to_mm(float(d.get("value", 0)), d.get("unit", "mm")) - entry_mm)
+                <= max(0.05, 0.006 * entry_mm)
+                for d in dims)
+            if dup:
+                continue
+            target = {
+                "id": f"bound_{len(dims) + 1}",
+                "label": entry.get("raw_text") or "bound dimension",
+                "kind": entry.get("kind") or "unknown",
+                "value": float(entry["value"]),
+                "unit": entry.get("unit", "mm"),
+                "raw_text": entry.get("raw_text") or "",
+                "source": entry.get("source") or "bound_dim_line",
+                "confidence": float(entry.get("confidence") or 0.85),
+                "verified": False,
+                "notes": entry.get("notes") or "Bound to dimension line span.",
+            }
+            dims.append(target)
+        for key in ("span_px", "measured_span_pt", "axis", "view_type",
+                    "tip1", "tip2", "line_bbox"):
+            if entry.get(key) is not None:
+                target[key] = entry[key]
+        target["bound_source"] = entry.get("source") or "bound_dim_line"
+        merged += 1
+    return merged
+
+
+def _guard_title_seed_dims(dims: List[Dict[str, Any]],
+                           texts: List[Dict[str, Any]],
+                           excluded_boxes: List[Dict[str, Any]]) -> List[str]:
+    """Stop title/notes numbers seeding the envelope (the 303 mm seed).
+
+    A bare number (no unit suffix), parenthesized reference, year, or
+    hyphenated part-number range whose every text occurrence sits inside
+    a sheet excluded zone (title block / general notes / footer / table /
+    isometric) is not a drawing dimension: it stays in the dim list for
+    audit but at sub-candidate confidence so envelope tagging never seeds
+    length/width/height from it. Explicit-unit dims and bound-span dims
+    are never guarded (notes do carry real specs like a thickness callout,
+    and a bound span is geometric proof). A hyphenated pair with a large
+    ratio and no unit is a part number, not a tolerance range, wherever
+    it sits.
+    """
+    guarded: List[str] = []
+    positions: Dict[str, List[Tuple[float, float]]] = {}
+    for t in texts or []:
+        try:
+            positions.setdefault(str(t.get("text", "")).strip(), []).append(
+                (float(t["x"]), float(t["y"])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    for d in dims:
+        if d.get("span_px") or d.get("measured_span_pt"):
+            continue
+        raw = str(d.get("raw_text") or "").strip()
+        if not raw or d.get("kind") not in (None, "unknown", "linear"):
+            continue
+        reason = None
+        m_range = re.fullmatch(r"(\d+(?:\.\d+)?)\s*[-–]\s*(\d+(?:\.\d+)?)", raw)
+        if m_range and float(m_range.group(1)) > 0:
+            lo, hi = sorted((float(m_range.group(1)), float(m_range.group(2))))
+            if hi / lo > 3.0:
+                reason = "hyphenated part-number-like token, not a dimension range"
+        if reason is None and not re.search(r"(mm|in|\"|°)\s*[\]\)]?$", raw, re.IGNORECASE):
+            occ = positions.get(raw) or []
+            if occ and excluded_boxes and all(
+                    _point_in_boxes(x, y, excluded_boxes) for x, y in occ):
+                if re.fullmatch(r"\(.*\)", raw):
+                    reason = "parenthesized reference number in title/notes zone"
+                elif re.fullmatch(r"(19|20)\d\d", raw):
+                    reason = "title-block year/date number"
+                elif _BARE_NUM_RE.match(raw.strip("()[]")):
+                    reason = "bare number in title/notes zone, no dimension line"
+        if reason:
+            d["confidence"] = min(float(d.get("confidence", 0.88)), 0.40)
+            d["notes"] = (str(d.get("notes") or "") + f" Guarded: {reason}; "
+                          "not used for envelope seeding.").strip()
+            guarded.append(raw)
+    return guarded
+
+
+def _hv_segments_pt(prep: Dict[str, Any], sheet: Dict[str, Any],
+                    zoom: float) -> List[Tuple[str, float, float, float]]:
+    """H/V vector segments in PDF points: (axis, line_coord, lo, hi)."""
+    pw = float(sheet.get("page_width_pt") or 0) or 1e9
+    ph = float(sheet.get("page_height_pt") or 0) or 1e9
+    excluded = sheet.get("excluded_boxes") or []
+    segs: List[Tuple[str, float, float, float]] = []
+    raw: List[Tuple[float, float, float, float]] = []
+    for ln in prep.get("pdf_vector_lines") or []:
+        try:
+            raw.append((float(ln["x1"]) / zoom, float(ln["y1"]) / zoom,
+                        float(ln["x2"]) / zoom, float(ln["y2"]) / zoom))
+        except (TypeError, ValueError, KeyError):
+            continue
+    for r in prep.get("pdf_vector_rects") or []:
+        try:
+            x, y = float(r["x"]) / zoom, float(r["y"]) / zoom
+            w, h = float(r["w"]) / zoom, float(r["h"]) / zoom
+        except (TypeError, ValueError, KeyError):
+            continue
+        raw += [(x, y, x + w, y), (x + w, y, x + w, y + h),
+                (x + w, y + h, x, y + h), (x, y + h, x, y)]
+    for s in sheet.get("thin_segs") or []:
+        try:
+            raw.append((float(s[0]), float(s[1]), float(s[2]), float(s[3])))
+        except (TypeError, ValueError, IndexError):
+            continue
+    seen = set()
+    for x1, y1, x2, y2 in raw:
+        if abs(y1 - y2) <= 0.6 and abs(x2 - x1) >= 8.0:
+            axis, coord, lo, hi = "H", 0.5 * (y1 + y2), min(x1, x2), max(x1, x2)
+            if hi - lo > 0.45 * pw and (coord < 0.06 * ph or coord > 0.94 * ph):
+                continue  # sheet border frame
+        elif abs(x1 - x2) <= 0.6 and abs(y2 - y1) >= 8.0:
+            axis, coord, lo, hi = "V", 0.5 * (x1 + x2), min(y1, y2), max(y1, y2)
+            if hi - lo > 0.45 * ph and (coord < 0.04 * pw or coord > 0.96 * pw):
+                continue
+        else:
+            continue
+        mid = (0.5 * (lo + hi), coord) if axis == "H" else (coord, 0.5 * (lo + hi))
+        if _point_in_boxes(mid[0], mid[1], excluded):
+            continue
+        key = (axis, round(coord, 1), round(lo, 1), round(hi, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        segs.append((axis, coord, lo, hi))
+    return segs
+
+
+def _bind_label_to_dim_line(word: Tuple[float, float, float, float, str],
+                            segs: List[Tuple[str, float, float, float]],
+                            ) -> Optional[Dict[str, Any]]:
+    """Bind one dimension label to its dimension line, if geometry proves it.
+
+    Standard CAD dimension lines are split by a text gap into two collinear
+    segments flanking the label (inside arrows: tips are the outer
+    endpoints; outside arrows on short features: tips are the inner gap
+    endpoints, tails overshoot). Perpendicular extension lines at the tip
+    coordinates decide which pair is the true span; without them the gap
+    width vs label extent decides. A single unbroken segment through the
+    label binds only with extension lines at both ends.
+    """
+    x0, y0, x1, y1 = word[0], word[1], word[2], word[3]
+    cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    best: Optional[Tuple[float, Dict[str, Any]]] = None
+    for axis in ("H", "V"):
+        center = cx if axis == "H" else cy
+        perp_lo = (y0 - 6.0) if axis == "H" else (x0 - 6.0)
+        perp_hi = (y1 + 6.0) if axis == "H" else (x1 + 6.0)
+        label_along = (x1 - x0) if axis == "H" else (y1 - y0)
+        perp_center = cy if axis == "H" else cx
+        # Group collinear segments by line coordinate near the label.
+        lines: Dict[float, List[Tuple[float, float]]] = {}
+        for s_axis, coord, lo, hi in segs:
+            if s_axis != axis or not (perp_lo <= coord <= perp_hi):
+                continue
+            key = next((k for k in lines if abs(k - coord) <= 1.2), coord)
+            lines.setdefault(key, []).append((lo, hi))
+        for coord, intervals in lines.items():
+            intervals = sorted(set(intervals))
+            left = [iv for iv in intervals if iv[1] <= center + 2.0]
+            right = [iv for iv in intervals if iv[0] >= center - 2.0]
+            covering = [iv for iv in intervals if iv[0] < center - 2.0 and iv[1] > center + 2.0]
+
+            def _ext_at(c: float) -> bool:
+                for s_axis, s_coord, lo, hi in segs:
+                    if s_axis == axis or abs(s_coord - c) > 1.5:
+                        continue
+                    if lo - 3.0 <= coord <= hi + 3.0 and hi - lo >= 8.0:
+                        return True
+                return False
+
+            cand: Optional[Dict[str, Any]] = None
+            if left and right:
+                l_iv, r_iv = max(left, key=lambda iv: iv[1]), min(right, key=lambda iv: iv[0])
+                gap = r_iv[0] - l_iv[1]
+                gap_center = 0.5 * (l_iv[1] + r_iv[0])
+                if gap < -4.0 or gap > label_along + 40.0:
+                    continue
+                if abs(gap_center - center) > label_along * 0.5 + 20.0:
+                    continue
+                outer, inner = (l_iv[0], r_iv[1]), (l_iv[1], r_iv[0])
+                ext_outer = int(_ext_at(outer[0])) + int(_ext_at(outer[1]))
+                ext_inner = int(_ext_at(inner[0])) + int(_ext_at(inner[1]))
+                if ext_inner == 2 and ext_outer < 2:
+                    tips, conf = inner, 0.92
+                elif ext_outer == 2:
+                    tips, conf = outer, 0.92
+                elif gap > label_along + 16.0:
+                    tips, conf = inner, 0.80  # outside-arrow short feature
+                else:
+                    tips, conf = outer, 0.80
+                cand = {"axis": axis, "coord": coord, "tips": tips,
+                        "confidence": conf, "flanking": True}
+            elif covering:
+                iv = max(covering, key=lambda t: t[1] - t[0])
+                if _ext_at(iv[0]) and _ext_at(iv[1]):
+                    cand = {"axis": axis, "coord": coord, "tips": iv,
+                            "confidence": 0.85, "flanking": False}
+            if cand is None or cand["tips"][1] - cand["tips"][0] < 6.0:
+                continue
+            score = (2.0 if cand["flanking"] else 0.0) + cand["confidence"] \
+                - 0.03 * abs(coord - perp_center)
+            if best is None or score > best[0]:
+                best = (score, cand)
+    return best[1] if best else None
+
+
+def _ordinate_bound_dims(sheet: Dict[str, Any], zoom: float,
+                         default_unit: str) -> List[Dict[str, Any]]:
+    """Ordinate (datum-coordinate) dimensions as bound spans.
+
+    A column/row of bare numeric labels including a 0 datum, monotonic,
+    aligned to a view edge, with value/offset ratios agreeing, is an
+    ordinate dimension set: each label's span is its offset from datum.
+    Table columns fail the datum-at-view-edge and ratio gates.
+    """
+    words = sheet.get("words") or []
+    excluded = sheet.get("excluded_boxes") or []
+    views = [v for v in sheet.get("views") or []
+             if v.get("view_type") in ("top", "front", "side", "section")
+             and max(float(v.get("w") or 0), float(v.get("h") or 0)) >= 40.0]
+    if not views:
+        return []
+    unit = sheet.get("units") or default_unit
+    labels = []
+    for w in words:
+        text = str(w[4]).strip()
+        if not _BARE_NUM_RE.match(text):
+            continue
+        cx, cy = 0.5 * (w[0] + w[2]), 0.5 * (w[1] + w[3])
+        if _point_in_boxes(cx, cy, excluded):
+            continue
+        labels.append({"text": text, "value": float(text),
+                       "x0": w[0], "y0": w[1], "x1": w[2], "y1": w[3],
+                       "cx": cx, "cy": cy})
+    out: List[Dict[str, Any]] = []
+    # V ordinate: right-aligned column (constant x1), datum near view
+    # top/bottom edge, column beside the view. H ordinate: row (constant
+    # y0), datum near view left/right edge, row beside the view.
+    for axis in ("V", "H"):
+        groups: Dict[int, List[Dict[str, Any]]] = {}
+        for lab in labels:
+            key = round((lab["x1"] if axis == "V" else lab["y0"]) / 3.0)
+            groups.setdefault(key, []).append(lab)
+        for group in groups.values():
+            if len(group) < 5:
+                continue
+            datum = next((g for g in group if g["value"] == 0.0), None)
+            if datum is None:
+                continue
+            coord = "cy" if axis == "V" else "cx"
+            ordered = sorted(group, key=lambda g: g[coord])
+            values = [g["value"] for g in ordered]
+            if not (all(b >= a for a, b in zip(values, values[1:]))
+                    or all(b <= a for a, b in zip(values, values[1:]))):
+                continue
+            ratios = sorted(g["value"] / abs(g[coord] - datum[coord])
+                            for g in group
+                            if g["value"] > 0 and abs(g[coord] - datum[coord]) > 4.0)
+            if len(ratios) < 4:
+                continue
+            med = ratios[len(ratios) // 2]
+            kept = [g for g in group if g["value"] > 0
+                    and abs(g[coord] - datum[coord]) > 4.0
+                    and abs(g["value"] / abs(g[coord] - datum[coord]) - med) <= 0.03 * med]
+            if len(kept) < 4:
+                continue
+            # Datum must sit at a view edge, labels beside that view, and
+            # the farthest kept label near the opposite edge.
+            far = max(kept, key=lambda g: abs(g[coord] - datum[coord]))
+            view_type = None
+            for v in views:
+                bx0, by0, bx1, by1 = [float(c) for c in v["bbox"]]
+                if axis == "V":
+                    edge_ok = min(abs(datum["cy"] - by0), abs(datum["cy"] - by1)) <= 8.0
+                    beside = bx0 - 130.0 <= datum["cx"] <= bx1 + 130.0
+                    far_ok = min(abs(far["cy"] - by0), abs(far["cy"] - by1)) <= 14.0
+                else:
+                    edge_ok = min(abs(datum["cx"] - bx0), abs(datum["cx"] - bx1)) <= 8.0
+                    beside = by0 - 130.0 <= datum["cy"] <= by1 + 130.0
+                    far_ok = min(abs(far["cx"] - bx0), abs(far["cx"] - bx1)) <= 14.0
+                if edge_ok and beside and far_ok:
+                    view_type = v["view_type"]
+                    break
+            if view_type is None:
+                continue
+            for g in kept:
+                span_pt = abs(g[coord] - datum[coord])
+                out.append({
+                    "value": g["value"], "unit": unit, "raw_text": g["text"],
+                    "kind": "unknown", "axis": axis, "view_type": view_type,
+                    "span_px": round(span_pt * zoom, 2),
+                    "measured_span_pt": round(span_pt, 3),
+                    "source": "vector_ordinate_dim", "confidence": 0.90,
+                    "notes": "Ordinate dimension: span is offset from datum label.",
+                })
+    return out
+
+
+def _vector_bound_dims(prep: Dict[str, Any], sheet: Dict[str, Any],
+                       parsed: Optional[Dict[str, Any]], zoom: float,
+                       default_unit: str,
+                       fallback_views_px: List[Dict[str, Any]],
+                       ) -> Tuple[List[Dict[str, Any]], Optional[List[Dict[str, Any]]]]:
+    """All bound-span dims available for a vector PDF sheet + view hints.
+
+    Sources: dim_line_parser linear_dims (arrowhead-bound), dimension-line
+    label binding over vector segments, ordinate datum sets. View hints
+    come from sheet segmentation when it found substantive ortho
+    views (tight vector bounds beat annotation-inflated raster bounds).
+    """
+    excluded = sheet.get("excluded_boxes") or []
+    ortho_views = []
+    seen_types = set()
+    for v in sorted(sheet.get("views") or [],
+                    key=lambda v: -float(v.get("w") or 0) * float(v.get("h") or 0)):
+        vt = v.get("view_type")
+        if vt not in ("top", "front", "side", "section") or vt in seen_types:
+            continue
+        if float(v.get("w") or 0) < 20.0 or float(v.get("h") or 0) < 20.0:
+            continue
+        seen_types.add(vt)
+        ortho_views.append(v)
+    hints = None
+    if ortho_views:
+        hints = [{
+            "view_type": v["view_type"],
+            "detection_source": "sheet_segmenter",
+            "bounds": {"x": round(float(v["bbox"][0]) * zoom, 1),
+                       "y": round(float(v["bbox"][1]) * zoom, 1),
+                       "w": round(float(v["w"]) * zoom, 1),
+                       "h": round(float(v["h"]) * zoom, 1)},
+            "confidence": 0.90,
+        } for v in ortho_views]
+
+    def _nearest_view_type(px: float, py: float) -> Optional[str]:
+        # px/py in PDF points; sheet views first, raster hints as fallback.
+        best, best_d = None, None
+        for v in ortho_views:
+            bx0, by0, bx1, by1 = [float(c) for c in v["bbox"]]
+            d = math.hypot(max(bx0 - px, 0.0, px - bx1),
+                           max(by0 - py, 0.0, py - by1))
+            if best_d is None or d < best_d:
+                best, best_d = v["view_type"], d
+        if best is not None and best_d <= 160.0:
+            return best
+        for h in fallback_views_px or []:
+            b = h.get("bounds") or {}
+            if not b or not h.get("view_type"):
+                continue
+            bx0, by0 = float(b["x"]) / zoom, float(b["y"]) / zoom
+            bx1, by1 = bx0 + float(b["w"]) / zoom, by0 + float(b["h"]) / zoom
+            d = math.hypot(max(bx0 - px, 0.0, px - bx1),
+                           max(by0 - py, 0.0, py - by1))
+            if best_d is None or d < best_d:
+                best, best_d = h["view_type"], d
+        return best if best_d is not None and best_d <= 160.0 else None
+
+    bound: List[Dict[str, Any]] = []
+    # 1. Arrowhead-bound linear dims from dim_line_parser.
+    for ld in (parsed or {}).get("linear_dims") or []:
+        try:
+            span_pt = float(ld.get("measured_span_pt") or 0.0)
+            value_mm = float(ld["value_mm"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        if span_pt <= 0 or value_mm <= 0:
+            continue
+        bound.append({
+            "value": value_mm, "unit": "mm",
+            "raw_text": str(ld.get("raw_text") or ""),
+            "kind": "unknown", "axis": ld.get("axis"),
+            "view_type": ld.get("view_type"),
+            "span_px": round(span_pt * zoom, 2),
+            "measured_span_pt": round(span_pt, 3),
+            "tip1": [round(float(ld["tip1"][0]) * zoom, 1),
+                     round(float(ld["tip1"][1]) * zoom, 1)] if ld.get("tip1") else None,
+            "tip2": [round(float(ld["tip2"][0]) * zoom, 1),
+                     round(float(ld["tip2"][1]) * zoom, 1)] if ld.get("tip2") else None,
+            "source": "vector_dim_line", "confidence": 0.98,
+            "notes": "Bound to arrowhead dimension line (dim_line_parser).",
+        })
+    # 2. Label-to-dimension-line binding over vector segments.
+    segs = _hv_segments_pt(prep, sheet, zoom)
+    if segs:
+        for w in sheet.get("words") or []:
+            text = str(w[4]).strip()
+            m = _BOUND_WORD_RE.match(text)
+            if not m:
+                continue
+            cx, cy = 0.5 * (w[0] + w[2]), 0.5 * (w[1] + w[3])
+            if _point_in_boxes(cx, cy, excluded):
+                continue
+            num, unit_s = m.group(1), (m.group(2) or "").lower()
+            if "/" in num:
+                a, b = num.split("/")
+                value = float(a) / float(b) if float(b) else 0.0
+                unit = "in" if unit_s in ("in", '"') else default_unit
+            else:
+                value = float(num)
+                unit = "in" if unit_s in ("in", '"') else (
+                    "mm" if unit_s == "mm" else default_unit)
+            if value <= 0:
+                continue
+            # Bare numbers bind only via ordinate sets (below); a bare
+            # label next to a line is too often a note/table entry.
+            if not unit_s:
+                continue
+            hit = _bind_label_to_dim_line(
+                (float(w[0]), float(w[1]), float(w[2]), float(w[3]), text), segs)
+            if hit is None:
+                continue
+            tips, coord, axis = hit["tips"], hit["coord"], hit["axis"]
+            span_pt = tips[1] - tips[0]
+            mid = (0.5 * (tips[0] + tips[1]), coord) if axis == "H" \
+                else (coord, 0.5 * (tips[0] + tips[1]))
+            bound.append({
+                "value": value, "unit": unit, "raw_text": text,
+                "kind": "unknown", "axis": axis,
+                "view_type": _nearest_view_type(mid[0], mid[1]),
+                "span_px": round(span_pt * zoom, 2),
+                "measured_span_pt": round(span_pt, 3),
+                "tip1": [round(tips[0] * zoom, 1), round(coord * zoom, 1)]
+                        if axis == "H" else [round(coord * zoom, 1), round(tips[0] * zoom, 1)],
+                "tip2": [round(tips[1] * zoom, 1), round(coord * zoom, 1)]
+                        if axis == "H" else [round(coord * zoom, 1), round(tips[1] * zoom, 1)],
+                "source": "vector_dim_line", "confidence": hit["confidence"],
+                "notes": "Bound to dimension line segments flanking the label.",
+            })
+    # 3. Ordinate datum-coordinate dimensions.
+    bound.extend(_ordinate_bound_dims(sheet, zoom, default_unit))
+    return bound, hints
+
+
+# ---------------------------------------------------------------------------
+# Phase 13: multi-page ingestion. The CAD vector path selects ONE dimension
+# page (catalog PDFs: cover/overview first, dimension views later) and that
+# selection is preserved. But a genuine multi-sheet drawing (sheet 1 of 2 +
+# sheet 2 of 2, same drawing number, section views on the continuation
+# sheet) must not silently lose the continuation sheet's dims/callouts/
+# views. A page is merged only when ALL evidence agrees:
+#   * sheet identity "N of M" on both pages, same M, distinct N;
+#   * substantive segmented views + >=3 bound dims on the other page
+#     (catalog spec/terms pages numbered "1 of 5" fail here);
+#   * calibrated scale agreeing with the dimension page within 2%;
+#   * not a duplicate sheet (same view geometry + same dim values, e.g.
+#     a mm sheet followed by its inch twin);
+#   * shared drawing-number token or section labels on the other page.
+# Anything else keeps dimension-page selection exactly as before, with the
+# per-page decision recorded. Merged entries carry page provenance; merged
+# view bounds stay in PDF points per page and never enter the selected
+# page's preview-pixel view_bounds_map (CHECK_A/B/C crops).
+# ---------------------------------------------------------------------------
+
+_SHEET_OF_RE = re.compile(r"\b(\d{1,2})\s*of\s*(\d{1,2})\b", re.IGNORECASE)
+_DRAWING_TOKEN_RE = re.compile(
+    r"\b[A-Z][A-Z0-9]{1,}[-_][A-Z0-9][A-Z0-9\-_]*\b|\b\d{6,}\b")
+_SECTION_LABEL_RE = re.compile(r"\bSECTION\s+([A-Z])\s*-\s*([A-Z])\b", re.IGNORECASE)
+
+
+def _sheet_identity(text: str) -> Optional[Tuple[int, int]]:
+    """(sheet_n, sheet_total) from 'N of M' title-block numbering, if any."""
+    for m in _SHEET_OF_RE.finditer(text or ""):
+        n, total = int(m.group(1)), int(m.group(2))
+        if 2 <= total <= 20 and 1 <= n <= total:
+            return (n, total)
+    return None
+
+
+def _drawing_tokens(text: str) -> set:
+    return {t for t in _DRAWING_TOKEN_RE.findall(text or "")
+            if not t.upper().startswith("SECTION")}
+
+
+def _canonical_page_dims(parsed: Dict[str, Any], page_index: int,
+                         unit_used: str) -> List[Dict[str, Any]]:
+    """Linear + leader dims of one parsed page in canonical dim-dict form."""
+    out: List[Dict[str, Any]] = []
+    for i, ld in enumerate(parsed.get("linear_dims") or [], 1):
+        try:
+            value_mm = float(ld["value_mm"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        out.append({
+            "id": f"p{page_index + 1}_ld_{i}",
+            "label": f"{ld.get('raw_text')} ({ld.get('axis')} "
+                     f"{ld.get('view_type') or 'sheet'}, sheet page {page_index + 1})",
+            "kind": "length" if ld.get("axis") == "H" else "height",
+            "value": round(value_mm, 4), "unit": "mm",
+            "original_value": ld.get("value_raw"), "original_unit": unit_used,
+            "raw_text": str(ld.get("raw_text") or ""),
+            "source": "vector_dim_line", "axis": ld.get("axis"),
+            "view_type": ld.get("view_type"), "confidence": 0.98,
+            "bbox": ld.get("bbox"), "verified": False,
+            "page_index": page_index, "source_page": page_index + 1,
+            "provenance": f"continuation sheet page {page_index + 1}",
+        })
+    for i, lc in enumerate(parsed.get("leader_callouts") or [], 1):
+        try:
+            value_mm = float(lc["value_mm"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        out.append({
+            "id": f"p{page_index + 1}_lc_{i}",
+            "label": str(lc.get("raw_text") or lc.get("kind")),
+            "kind": lc.get("kind"), "value": round(value_mm, 4),
+            "unit": "deg" if lc.get("kind") == "angle" else "mm",
+            "original_value": lc.get("value_raw"), "original_unit": unit_used,
+            "quantity": int(lc.get("quantity", 1) or 1),
+            "thru": lc.get("thru"), "depth_mm": lc.get("depth_mm"),
+            "raw_text": str(lc.get("raw_text") or ""),
+            "source": "vector_leader", "view_type": lc.get("view_type"),
+            "confidence": 0.97, "bbox": lc.get("bbox"), "verified": False,
+            "page_index": page_index, "source_page": page_index + 1,
+            "provenance": f"continuation sheet page {page_index + 1}",
+        })
+    return out
+
+
+def _ingest_continuation_pages(
+    pdf_path: Path, selected_page: int, base_dims: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Merge continuation-sheet dims/callouts/views with provenance.
+
+    Returns decisions per page plus added_dims / bound_callouts /
+    unclassified_callouts / non_geometric_callouts / views (all carrying
+    page_index). Base dims corroborated on a merged page gain
+    also_on_pages. Never raises: failures become recorded decisions.
+    """
+    result: Dict[str, Any] = {
+        "page_count": 1, "dimension_page": selected_page, "pages": [],
+        "added_dims": [], "bound_callouts": [], "unclassified_callouts": [],
+        "non_geometric_callouts": [], "views": [], "merged_pages": [],
+    }
+    try:
+        import fitz
+        doc = fitz.open(str(pdf_path))
+        try:
+            texts = [doc[i].get_text() or "" for i in range(len(doc))]
+        finally:
+            doc.close()
+    except Exception as exc:
+        result["pages"].append({"page": selected_page, "decision": "error",
+                                "reason": f"page text read failed: {exc}"})
+        return result
+    result["page_count"] = len(texts)
+    if len(texts) <= 1 or not (0 <= selected_page < len(texts)):
+        return result
+    sel_identity = _sheet_identity(texts[selected_page])
+    sel_tokens = _drawing_tokens(texts[selected_page])
+    candidates = []
+    for pi, text in enumerate(texts):
+        if pi == selected_page:
+            result["pages"].append({
+                "page": pi, "decision": "dimension_page",
+                "sheet": list(sel_identity) if sel_identity else None,
+                "reason": "selected dimension page; selection preserved"})
+            continue
+        identity = _sheet_identity(text)
+        if (sel_identity is None or identity is None
+                or identity[1] != sel_identity[1]
+                or identity[0] == sel_identity[0]):
+            result["pages"].append({
+                "page": pi, "decision": "not_merged",
+                "sheet": list(identity) if identity else None,
+                "reason": "no matching sheet N-of-M identity with the "
+                          "dimension page (catalog/other-part page); "
+                          "dimension-page selection preserved"})
+            continue
+        candidates.append((pi, identity))
+    if not candidates:
+        return result
+
+    from app.services.callout_classifier import classify_remaining_callouts
+    from app.services.dim_line_parser import parse_vector_pdf_dimensions
+    from app.services.sheet_segmenter import segment_pdf_sheet
+
+    def _parse_page(pi: int):
+        sheet = segment_pdf_sheet(pdf_path, page_index=pi)
+        parsed = parse_vector_pdf_dimensions(sheet, pdf_path=pdf_path,
+                                             page_index=pi)
+        return sheet, parsed
+
+    try:
+        sel_sheet, sel_parsed = _parse_page(selected_page)
+    except Exception as exc:
+        for pi, identity in candidates:
+            result["pages"].append({"page": pi, "decision": "error",
+                                    "sheet": list(identity),
+                                    "reason": f"dimension page re-parse failed: {exc}"})
+        return result
+    sel_scale = sel_parsed.get("mm_per_pt")
+    sel_values = [float(d["value_mm"])
+                  for d in (sel_parsed.get("linear_dims") or [])
+                  + (sel_parsed.get("leader_callouts") or [])
+                  if isinstance(d.get("value_mm"), (int, float))]
+    sel_view_boxes = [tuple(float(c) for c in v["bbox"])
+                      for v in sel_sheet.get("views") or []]
+    base_keys = {}
+    for d in base_dims:
+        try:
+            key = (str(d.get("raw_text") or "").strip().upper(),
+                   round(_to_mm(float(d["value"]), d.get("unit", "mm")), 3))
+        except (TypeError, ValueError, KeyError):
+            continue
+        base_keys.setdefault(key, d)
+
+    for pi, identity in candidates:
+        entry: Dict[str, Any] = {"page": pi, "sheet": list(identity)}
+        try:
+            sheet, parsed = _parse_page(pi)
+        except Exception as exc:
+            entry.update(decision="error", reason=f"page parse failed: {exc}")
+            result["pages"].append(entry)
+            continue
+        views = [v for v in sheet.get("views") or []
+                 if max(float(v.get("w") or 0), float(v.get("h") or 0)) >= 40.0]
+        page_dims = _canonical_page_dims(
+            parsed, pi, str(parsed.get("unit_used") or "mm"))
+        entry.update(views=len(views), dims=len(page_dims),
+                     mm_per_pt=parsed.get("mm_per_pt"))
+        reason = None
+        if not views or len(page_dims) < 3:
+            reason = ("no substantive views/bound dims (spec, terms or "
+                      "catalog page, not a drawing continuation sheet)")
+        elif not parsed.get("scale_calibrated") or not parsed.get("mm_per_pt"):
+            reason = "page scale not calibrated; dims not merged"
+        elif sel_scale and abs(float(parsed["mm_per_pt"]) - float(sel_scale)) \
+                > 0.02 * float(sel_scale):
+            reason = (f"page scale {float(parsed['mm_per_pt']):.4f} mm/pt "
+                      f"disagrees with dimension page "
+                      f"{float(sel_scale):.4f} mm/pt by >2%")
+        else:
+            # Duplicate sheet (e.g. mm sheet + inch twin): same view
+            # geometry and (nearly) every dim value already dimensioned.
+            lin_values = [float(d["value_mm"])
+                          for d in (parsed.get("linear_dims") or [])
+                          + (parsed.get("leader_callouts") or [])
+                          if isinstance(d.get("value_mm"), (int, float))]
+            # Unit twins round converted values (8 mm -> 0.31 in), so
+            # duplicate matching tolerates rounding, unlike dim binding.
+            matched = sum(1 for v in lin_values
+                          if any(abs(v - sv) <= max(0.15, 0.025 * sv)
+                                 for sv in sel_values))
+            # Twin sheets may shift layout; view sizes are the invariant.
+            sizes = sorted((round(float(v["w"]), 1), round(float(v["h"]), 1))
+                           for v in sheet.get("views") or [])
+            sel_sizes = sorted(
+                (round(b[2] - b[0], 1), round(b[3] - b[1], 1))
+                for b in sel_view_boxes)
+            same_geometry = (
+                len(sizes) == len(sel_sizes) and bool(sizes) and all(
+                    abs(a[0] - b[0]) <= 6.0 and abs(a[1] - b[1]) <= 6.0
+                    for a, b in zip(sizes, sel_sizes)))
+            unit_twin = same_geometry and parsed.get("unit_used") \
+                and sel_parsed.get("unit_used") \
+                and parsed.get("unit_used") != sel_parsed.get("unit_used")
+            if same_geometry and (unit_twin or (
+                    lin_values and matched >= 0.8 * len(lin_values))):
+                reason = ("duplicate sheet: same view geometry and dim "
+                          "values as the dimension page (unit twin); "
+                          "not merged")
+            elif not (_drawing_tokens(texts[pi]) & sel_tokens) \
+                    and not _SECTION_LABEL_RE.search(texts[pi]):
+                reason = ("no shared drawing-number token and no section "
+                          "labels; cannot prove same part")
+        if reason:
+            entry.update(decision="not_merged", reason=reason)
+            result["pages"].append(entry)
+            continue
+
+        # Merge: dims deduped against the dimension page (corroboration
+        # recorded), callouts classified exactly as on the selected page.
+        added = corroborated = 0
+        for d in page_dims:
+            key = (d["raw_text"].strip().upper(), round(float(d["value"]), 3))
+            base = base_keys.get(key)
+            if base is not None:
+                pages = base.setdefault("also_on_pages", [])
+                if pi + 1 not in pages:
+                    pages.append(pi + 1)
+                corroborated += 1
+            else:
+                base_keys[key] = d
+                result["added_dims"].append(d)
+                added += 1
+        classified = classify_remaining_callouts(
+            parsed.get("remaining_callouts") or [],
+            sheet.get("excluded_boxes") or [])
+        for kind_key in ("bound_callouts", "unclassified_callouts",
+                         "non_geometric_callouts"):
+            seen_texts: Dict[str, Dict[str, Any]] = {}
+            for c in classified.get(kind_key) or []:
+                item = dict(c)
+                item["page_index"] = pi
+                item["source_page"] = pi + 1
+                item["provenance"] = f"continuation sheet page {pi + 1}"
+                text_key = str(item.get("text") or item.get("texts") or "")
+                if kind_key == "unclassified_callouts" \
+                        and text_key in seen_texts:
+                    seen_texts[text_key]["occurrences"] = \
+                        int(seen_texts[text_key].get("occurrences", 1)) + 1
+                    continue
+                seen_texts[text_key] = item
+                result[kind_key].append(item)
+        # Views with section labels assigned by label proximity; a labelled
+        # section view is a section whatever positional type segmentation
+        # guessed. Bounds stay in page PDF points with provenance.
+        labels = []
+        for c in classified.get("non_geometric_callouts") or []:
+            if _SECTION_LABEL_RE.search(str(c.get("text") or "")) and c.get("bbox"):
+                bb = c["bbox"]
+                labels.append((str(c["text"]).strip(),
+                               0.5 * (float(bb[0]) + float(bb[2])),
+                               0.5 * (float(bb[1]) + float(bb[3]))))
+        for v in views:
+            bx0, by0, bx1, by1 = [float(c) for c in v["bbox"]]
+            label = None
+            best_d = None
+            for text, lx, ly in labels:
+                dist = math.hypot(max(bx0 - lx, 0.0, lx - bx1),
+                                  max(by0 - ly, 0.0, ly - by1))
+                if best_d is None or dist < best_d:
+                    label, best_d = text, dist
+            if best_d is not None and best_d > 160.0:
+                label = None
+            result["views"].append({
+                "view_type": "section" if label else v.get("view_type"),
+                "segmented_view_type": v.get("view_type"),
+                "label": label, "page_index": pi, "source_page": pi + 1,
+                "bounds_pt": {"x": round(bx0, 1), "y": round(by0, 1),
+                              "w": round(bx1 - bx0, 1), "h": round(by1 - by0, 1)},
+                "detection_source": "continuation_sheet_segmenter",
+                "confidence": 0.90,
+                "provenance": f"continuation sheet page {pi + 1}",
+            })
+        entry.update(
+            decision="merged", dims_added=added,
+            dims_corroborated=corroborated,
+            unit_used=parsed.get("unit_used"),
+            unit_assumed=bool(parsed.get("unit_assumed")),
+            reason="sheet identity, shared drawing token/section labels, "
+                   "substantive views and agreeing calibrated scale")
+        result["pages"].append(entry)
+        result["merged_pages"].append(pi)
+    result["pages"].sort(key=lambda e: e["page"])
+    return result
+
+
+def _drop_bogus_top_strip(
+    vb_map: Dict[str, Any],
+) -> Tuple[Dict[str, Any], Optional[Dict[str, Any]]]:
+    """Drop a 'top' view whose extents cannot be the part's plan view.
+
+    On one sheet at one scale a true top view shares one extent with the
+    front width and the other with the side width. An ordinate-dimension
+    label strip above the front view segments as a wide shallow 'top'
+    whose minor extent matches neither; feeding it to CHECK_C compares
+    the model plan against a dimension strip. Only a gross mismatch
+    (>40% on the better orientation) drops the view, with disclosure.
+    """
+    if not all(k in vb_map for k in ("front", "side", "top")):
+        return vb_map, None
+    try:
+        fw = float(vb_map["front"]["w"])
+        sw = float(vb_map["side"]["w"])
+        tw, th = float(vb_map["top"]["w"]), float(vb_map["top"]["h"])
+    except (TypeError, ValueError, KeyError):
+        return vb_map, None
+    if min(fw, sw, tw, th) <= 0:
+        return vb_map, None
+    err = min(
+        max(abs(tw - fw) / fw, abs(th - sw) / sw),
+        max(abs(tw - sw) / sw, abs(th - fw) / fw),
+    )
+    if err <= 0.40:
+        return vb_map, None
+    dropped = {"view_type": "top", "bounds": dict(vb_map["top"]),
+               "extent_mismatch_rel": round(err, 3),
+               "reason": "top extents match neither front width nor side "
+                         "width at sheet scale (dimension-label strip, "
+                         "not a plan view); excluded from CHECK_C"}
+    return {k: v for k, v in vb_map.items() if k != "top"}, dropped
+
+
+# ---------------------------------------------------------------------------
+# Phase 13: sheet-metal housing continuation-section reconciliation.
+# Section views on a merged continuation sheet are assigned to housing
+# faces by extent (panel W x H, end wall W x D) and, for end walls, by
+# the cutting-plane label position on the dimension page (label above
+# the front view = top wall, below = bottom wall). Features are modeled
+# ONLY when loop geometry in the section view identifies them and every
+# position/size snaps to an ingested dimension (identification tolerance
+# for the profile-coordinate datum offset; modeled values are the
+# dimension values). Anything not fully determined (insert install-hole
+# diameter, grille/recess ambiguity, undimensioned bend radius) stays a
+# precise named blocker. No gate is loosened.
+# ---------------------------------------------------------------------------
+
+_INSERT_RE = re.compile(
+    r"(?:(\d+)\s*[xX]\s*)?([A-Za-z0-9][A-Za-z0-9\-]*?-M(\d+(?:\.\d+)?)"
+    r"[A-Za-z0-9\-]*)\s+Inserts?\b", re.IGNORECASE)
+_BARE_NUM_RE = re.compile(r"^\d+(?:\.\d+)?$")
+
+
+def _snap_to_dims(measured, candidates, max_offset=3.5, tol=0.30):
+    """Snap measured coords to dimension values with one datum offset.
+
+    Returns (offset, [dim values]) when every measured coordinate snaps
+    within tol under a single offset (|offset| <= max_offset), else None.
+    """
+    if not measured or not candidates:
+        return None
+    best = None
+    for m in measured:
+        for c in candidates:
+            off = c - m
+            if abs(off) > max_offset:
+                continue
+            snapped, err = [], 0.0
+            for mm in measured:
+                near = min(candidates, key=lambda c2: abs(c2 - (mm + off)))
+                if abs(near - (mm + off)) > tol:
+                    snapped = None
+                    break
+                snapped.append(near)
+                err += abs(near - (mm + off))
+            if snapped is not None and (best is None or err < best[0]):
+                best = (err, off, snapped)
+    return (best[1], best[2]) if best else None
+
+
+def _loop_box(loop):
+    pts = loop.get("polygon") or []
+    if len(pts) < 3:
+        return None
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys), len(pts))
+
+
+def _face_plane_dict(origin, normal):
+    return {"kind": "face", "plane": "XY", "offset": 0.0,
+            "origin": [round(float(v), 3) for v in origin],
+            "normal": [float(v) for v in normal],
+            "x_dir": [1.0, 0.0, 0.0]}
+
+
+def _reconcile_housing_sections(pdf_path, sel_page, ingest, spec, fdg,
+                                missing_info, extra_meta):
+    """Reconcile continuation section dims against the housing solid.
+
+    Mutates spec operations / fdg features / missing_info / extra_meta
+    in place; returns a report dict, or None when the evidence does not
+    support reconciliation (original blockers then stand untouched).
+    """
+    fg = spec.get("feature_graph") or {}
+    if fg.get("source") != "vector_pdf_sheet_metal_housing":
+        return None
+    W = float(spec.get("length") or 0.0)
+    D = float(spec.get("width") or 0.0)
+    H = float(fg.get("total_height_mm") or 0.0)
+    wall_depth = float(fg.get("wall_depth_mm") or 0.0)
+    t = float(fg.get("stock_thickness_mm") or spec.get("height") or 0.0)
+    if min(W, D, H, wall_depth, t) <= 0:
+        return None
+    ops = spec.setdefault("operations", [])
+    feats = (fdg or {}).setdefault("features", []) if isinstance(fdg, dict) else []
+
+    from app.services.dim_line_parser import parse_vector_pdf_dimensions
+    from app.services.sheet_segmenter import segment_pdf_sheet
+    from app.services.vector_pdf_reconstructor import _extract_view_profile
+
+    # Cutting-plane label side on the dimension page (above front view
+    # = top end wall, below = bottom end wall).
+    label_side = {}
+    try:
+        import fitz
+        doc = fitz.open(str(pdf_path))
+        try:
+            all_text = "\n".join(doc[i].get_text() or "" for i in range(len(doc)))
+            sel_words = doc[sel_page].get_text("words")
+        finally:
+            doc.close()
+        sel_sheet = segment_pdf_sheet(pdf_path, page_index=sel_page)
+        front = next((v for v in sel_sheet.get("views") or []
+                      if v.get("view_type") == "front"), None)
+        if front is not None:
+            fx0, fy0, fx1, fy1 = [float(c) for c in front["bbox"]]
+            for w in sel_words:
+                if len(w[4]) == 1 and w[4].isalpha() and fx0 - 40 <= w[0] <= fx1 + 40:
+                    if w[3] < fy0:
+                        label_side.setdefault(w[4].upper(), "top")
+                    elif w[1] > fy1:
+                        label_side.setdefault(w[4].upper(), "bottom")
+    except Exception:
+        all_text = ""
+
+    modeled, blockers, classified = [], [], []
+    views_info = []
+    for pi in ingest.get("merged_pages") or []:
+        sheet = segment_pdf_sheet(pdf_path, page_index=pi)
+        parsed = parse_vector_pdf_dimensions(sheet, pdf_path=pdf_path,
+                                             page_index=pi)
+        mm = float(parsed.get("mm_per_pt") or 0.0)
+        if mm <= 0:
+            continue
+        labels = {}
+        for v in ingest.get("views") or []:
+            if v.get("page_index") == pi and v.get("label"):
+                b = v["bounds_pt"]
+                labels[(round(b["x"], 1), round(b["y"], 1))] = v["label"]
+        for vi, view in enumerate(sheet.get("views") or []):
+            vw, vh = view["w"] * mm, view["h"] * mm
+            if abs(vw - W) <= 1.0 and abs(vh - H) <= 1.0:
+                face = "panel"
+            elif abs(vw - W) <= 1.0 and abs(vh - D) <= 1.0:
+                face = "endwall"
+            else:
+                continue
+            bx = view["bbox"]
+            label = labels.get((round(float(bx[0]), 1), round(float(bx[1]), 1)))
+            letter = None
+            m = _SECTION_LABEL_RE.search(label or "")
+            if m:
+                letter = m.group(1).upper()
+            if face == "endwall":
+                face = label_side.get(letter or "")
+                if face not in ("top", "bottom"):
+                    blockers.append(
+                        f"Continuation section {label or 'view'} is an end-wall "
+                        f"face ({W:g}×{D:g} mm) but its cutting-plane label "
+                        "position does not unambiguously assign it to the top "
+                        "or bottom wall — its features are not modeled.")
+                    continue
+            dims = [d for d in parsed.get("linear_dims") or []
+                    if d.get("view_index") == vi]
+            # Leaders / remaining callouts assigned to nearest view bbox.
+            def _near(item_bbox):
+                if not item_bbox:
+                    return False
+                cx = 0.5 * (item_bbox[0] + item_bbox[2])
+                cy = 0.5 * (item_bbox[1] + item_bbox[3])
+                dists = []
+                for v2 in sheet.get("views") or []:
+                    b2 = v2["bbox"]
+                    dists.append(math.hypot(max(b2[0] - cx, 0.0, cx - b2[2]),
+                                            max(b2[1] - cy, 0.0, cy - b2[3])))
+                mine = math.hypot(max(bx[0] - cx, 0.0, cx - bx[2]),
+                                  max(bx[1] - cy, 0.0, cy - bx[3]))
+                return mine <= min(dists) + 1e-6
+            leaders = [lc for lc in parsed.get("leader_callouts") or []
+                       if _near(lc.get("bbox"))]
+            remaining = [r for r in parsed.get("remaining_callouts") or []
+                         if _near(r.get("bbox"))]
+            profile = _extract_view_profile(view, mm) or {}
+            loops = [b for b in (_loop_box(l) for l in profile.get("loops") or [])
+                     if b]
+            views_info.append({
+                "face": face, "label": label, "page": pi + 1, "dims": dims,
+                "leaders": leaders, "remaining": remaining, "loops": loops,
+                "page_remaining": parsed.get("remaining_callouts") or [],
+                "outer": profile.get("polygon") or [],
+            })
+    if not views_info:
+        return None
+
+    def h_candidates(info, span):
+        vals = [float(d["value_mm"]) for d in info["dims"]
+                if d.get("axis") == "H" and isinstance(d.get("value_mm"), (int, float))]
+        return sorted(set(vals + [span - v for v in vals]))
+
+    def v_candidates(info, span):
+        vals = [float(d["value_mm"]) for d in info["dims"]
+                if d.get("axis") == "V" and isinstance(d.get("value_mm"), (int, float))]
+        return sorted(set(vals + [span - v for v in vals]))
+
+    def csk_spec(info):
+        """(thru_dia, qty, csk_dia) from leader + bare countersink value."""
+        thru = [(float(lc["value_mm"]), int(lc.get("quantity") or 1))
+                for lc in info["leaders"] if lc.get("kind") == "diameter"
+                and isinstance(lc.get("value_mm"), (int, float))]
+        # Bare countersink value may sit between views and assign to a
+        # neighbour; page-level values are admitted only when the loop
+        # pairs in this view prove the diameter (checked by caller).
+        bare = [float(r["text"]) for r in info.get("page_remaining") or []
+                if _BARE_NUM_RE.match(str(r.get("text") or "").strip())]
+        for dia, qty in thru:
+            csk = [b for b in bare if dia + 0.5 < b < dia + 6.0]
+            if qty >= 2 and csk:
+                return dia, qty, csk[0]
+        return None
+
+    def circle_pairs(info, dia_a, dia_b):
+        """Concentric loop pairs with diameters near dia_a / dia_b."""
+        circ = []
+        for (x0, y0, x1, y1, n) in info["loops"]:
+            w, h = x1 - x0, y1 - y0
+            if abs(w - h) <= 0.35 and 1.5 <= w <= 12.0:
+                circ.append((0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.5 * (w + h)))
+        pairs = []
+        for cx, cy, d in circ:
+            if abs(d - dia_b) <= 0.45 and any(
+                    abs(d2 - dia_a) <= 0.45 and math.hypot(cx - cx2, cy - cy2) <= 0.4
+                    for cx2, cy2, d2 in circ):
+                if not any(math.hypot(cx - px, cy - py) <= 0.4 for px, py in pairs):
+                    pairs.append((cx, cy))
+        return pairs
+
+    def add_hole_csk(op_id, name, origin, normal, thru_d, csk_d):
+        ops.append({
+            "id": op_id, "name": name, "op_type": "hole",
+            "sketch_plane": _face_plane_dict(origin, normal),
+            "entities": [], "constraints": [],
+            "params": {"diameter": thru_d, "hole_type": "countersink",
+                       "cs_diameter": csk_d, "depth": round(t + 0.5, 3),
+                       "x": 0.0, "y": 0.0}})
+
+    def add_wall_cut(op_id, name, face, entity):
+        z = H / 2.0 + 1.0 if face == "top" else -H / 2.0 - 1.0
+        ops.append({
+            "id": op_id, "name": name, "op_type": "extrude_cut",
+            "sketch_plane": _face_plane_dict([0, 0, z], [0, 0, 1]),
+            "entities": [entity], "constraints": [],
+            "params": {"depth": round(t + 2.0, 3),
+                       "direction": "-" if face == "top" else "+",
+                       "both": False}})
+
+    insert_notes = []
+    for info in views_info:
+        face, label = info["face"], info["label"] or info["face"]
+        # Threaded-insert callouts: classify generically; positions may
+        # be determined but install-hole diameter is not dimensioned.
+        for r in info["remaining"]:
+            m = _INSERT_RE.search(str(r.get("text") or ""))
+            if m:
+                qty = int(m.group(1) or 1)
+                classified.append({
+                    "text": r["text"], "kind": "threaded_insert",
+                    "quantity": qty, "thread": f"M{m.group(3)}",
+                    "code": m.group(2), "face": face, "section": label,
+                    "page_index": info["page"] - 1,
+                    "source_page": info["page"],
+                    "provenance": f"continuation sheet page {info['page']}",
+                    "reason": "Threaded insert callout (quantity + insert "
+                              "code with metric thread); install-hole "
+                              "diameter not dimensioned."})
+                insert_notes.append((face, label, qty, m.group(2),
+                                     f"M{m.group(3)}"))
+        cs = csk_spec(info)
+        if cs:
+            thru_d, qty, csk_d = cs
+            pairs = circle_pairs(info, thru_d, csk_d)
+            if len(pairs) == qty:
+                classified.append({
+                    "text": f"{csk_d:g}", "kind": "countersink_diameter",
+                    "value_mm": csk_d, "quantity": qty, "face": face,
+                    "section": label, "page_index": info["page"] - 1,
+                    "source_page": info["page"],
+                    "provenance": f"continuation sheet page {info['page']}",
+                    "reason": f"Countersink diameter paired with "
+                              f"{qty}X Ø{thru_d:g} THRU leader and "
+                              f"{qty} concentric Ø{csk_d:g}/Ø{thru_d:g} "
+                              "loop pairs in the section view."})
+                if face == "panel":
+                    # Match section hole centres (mirrored view) to the
+                    # modeled panel holes; csk on the viewed (inner) face.
+                    panel_ops = [o for o in ops
+                                 if str(o.get("id", "")).startswith("panel_hole_")]
+                    matched = []
+                    for o in panel_ops:
+                        org = o["sketch_plane"]["origin"]
+                        dx, dy = W / 2.0 - org[0], org[2] + H / 2.0
+                        near = [(math.hypot(cx - dx, cy - dy), cx, cy)
+                                for cx, cy in pairs]
+                        dist, cx, cy = min(near)
+                        if dist <= 3.5:
+                            matched.append((o, dist, cx - dx, cy - dy))
+                    offs = [(a, b) for _o, _d, a, b in matched]
+                    consistent = matched and all(
+                        abs(a - offs[0][0]) <= 0.5 and abs(b - offs[0][1]) <= 0.5
+                        for a, b in offs)
+                    if len(matched) == qty and consistent:
+                        for o, _d, _a, _b in matched:
+                            org = o["sketch_plane"]["origin"]
+                            for e in o.get("entities") or []:
+                                if e.get("kind") == "circle":
+                                    e["r"] = round(thru_d / 2.0, 3)
+                            add_hole_csk(
+                                f"{o['id']}_csk",
+                                f"Panel countersink Ø{csk_d:g} (Ø{thru_d:g} thru)",
+                                [org[0], 0.0, org[2]], [0, 1, 0], thru_d, csk_d)
+                            feats.append({
+                                "id": f"{o['id']}_csk", "feature_type": "countersink",
+                                "source_view": "section",
+                                "explicit_or_inferred": "explicit",
+                                "position_mm": [org[0], 0.0, org[2]],
+                                "orientation": [0.0, 1.0, 0.0],
+                                "params": {"diameter_mm": thru_d,
+                                           "countersink_diameter_mm": csk_d,
+                                           "depth_mm": t}})
+                        modeled.append(
+                            f"{label}: {qty} panel holes corrected to "
+                            f"Ø{thru_d:g} thru with Ø{csk_d:g} countersink "
+                            "on the inner panel face")
+                        info["csk_done"] = True
+                else:
+                    xs = _snap_to_dims([p[0] for p in pairs],
+                                       h_candidates(info, W))
+                    depth_meas = [(D - p[1]) if face == "top" else p[1]
+                                  for p in pairs]
+                    ds = _snap_to_dims(depth_meas, v_candidates(info, D))
+                    if xs and ds and len(set(ds[1])) == 1:
+                        depth = ds[1][0]
+                        z = H / 2.0 if face == "top" else -H / 2.0
+                        normal = [0, 0, 1] if face == "top" else [0, 0, -1]
+                        for i, x_left in enumerate(sorted(xs[1]), 1):
+                            add_hole_csk(
+                                f"{face}_tab_hole_{i}",
+                                f"{face} flange-tab hole Ø{thru_d:g} "
+                                f"countersink Ø{csk_d:g}",
+                                [x_left - W / 2.0, depth - t, z], normal,
+                                thru_d, csk_d)
+                            feats.append({
+                                "id": f"{face}_tab_hole_{i}",
+                                "feature_type": "countersink",
+                                "source_view": "section",
+                                "explicit_or_inferred": "explicit",
+                                "position_mm": [round(x_left - W / 2.0, 3),
+                                                round(depth - t, 3), z],
+                                "orientation": [float(normal[0]),
+                                                float(normal[1]),
+                                                float(normal[2])],
+                                "params": {"diameter_mm": thru_d,
+                                           "countersink_diameter_mm": csk_d,
+                                           "depth_mm": t,
+                                           "x_from_left_mm": x_left,
+                                           "depth_from_back_mm": depth}})
+                        modeled.append(
+                            f"{label}: {qty} {face} flange-tab holes "
+                            f"Ø{thru_d:g} thru / Ø{csk_d:g} countersink at "
+                            f"x={sorted(xs[1])} mm, depth {depth:g} mm")
+                        info["csk_done"] = True
+                        info["x_offset"], info["d_offset"] = xs[0], ds[0]
+            if not info.get("csk_done"):
+                blockers.append(
+                    f"{label}: {qty}X Ø{thru_d:g} THRU / Ø{csk_d:g} "
+                    f"countersink holes on the {face} face could not be "
+                    "position-matched to dimensioned centres — not modeled.")
+        if face == "panel":
+            continue
+        # End-wall vent slots: quantity callouts (ends + width) + loops.
+        # Slot loops may fragment where a centre line crosses them;
+        # cluster fragments sharing a centre-x into one slot.
+        _raw_slots = sorted(
+            [(x0, y0, x1, y1) for (x0, y0, x1, y1, n) in info["loops"]
+             if 2.5 <= (x1 - x0) <= 6.0 and (y1 - y0) >= 10.0],
+            key=lambda b: 0.5 * (b[0] + b[2]))
+        slot_loops = []
+        for b in _raw_slots:
+            if slot_loops and abs(0.5 * (b[0] + b[2])
+                                  - 0.5 * (slot_loops[-1][0]
+                                           + slot_loops[-1][2])) <= 1.0:
+                a = slot_loops[-1]
+                slot_loops[-1] = (min(a[0], b[0]), min(a[1], b[1]),
+                                  max(a[2], b[2]), max(a[3], b[3]))
+            else:
+                slot_loops.append(b)
+        qty_dims = []
+        for r in info.get("page_remaining") or []:
+            m = re.match(r"(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)$",
+                         str(r.get("text") or "").strip())
+            if m:
+                qty_dims.append((int(m.group(1)), float(m.group(2))))
+        slot_qty = [q for q, _v in qty_dims if q == len(slot_loops) and q >= 4]
+        if slot_loops and slot_qty:
+            vals = sorted(v for q, v in qty_dims if q == slot_qty[0])
+            xs = _snap_to_dims([0.5 * (a + c) for a, _b, c, _d in slot_loops],
+                               h_candidates(info, W))
+            if len(vals) >= 3 and xs:
+                width, end_a, end_b = vals[0], vals[1], vals[-1]
+                length = (end_b - end_a) + width
+                depth_c = 0.5 * (end_a + end_b)
+                meas_w = sorted(c - a for a, _b, c, _d in slot_loops)
+                if abs(meas_w[len(meas_w) // 2] - width) <= 0.6:
+                    for i, x_left in enumerate(sorted(xs[1]), 1):
+                        add_wall_cut(
+                            f"{face}_vent_slot_{i}",
+                            f"{face} wall vent slot {width:g}×{length:g} mm",
+                            face,
+                            {"id": f"{face}_vent_slot_{i}_e", "kind": "slot",
+                             "cx": round(x_left - W / 2.0, 3),
+                             "cy": round(depth_c - t, 3),
+                             "length": round(length, 3), "width": width,
+                             "angle_deg": 90.0})
+                        feats.append({
+                            "id": f"{face}_vent_slot_{i}",
+                            "feature_type": "slot", "source_view": "section",
+                            "explicit_or_inferred": "explicit",
+                            "position_mm": [round(x_left - W / 2.0, 3),
+                                            round(depth_c - t, 3),
+                                            H / 2.0 if face == "top" else -H / 2.0],
+                            "orientation": [0.0, 0.0, 1.0],
+                            "params": {"width_mm": width,
+                                       "length_mm": round(length, 3),
+                                       "depth_mm": t,
+                                       "x_from_left_mm": x_left,
+                                       "depth_from_back_mm": depth_c}})
+                    modeled.append(
+                        f"{label}: {len(xs[1])} {face}-wall vent slots "
+                        f"{width:g}×{length:g} mm at x={sorted(xs[1])} mm, "
+                        f"depth {end_a:g}–{end_b:g} mm")
+                    info.setdefault("x_offset", xs[0])
+        # Rectangular loops: empty = through cutout; containing slot
+        # loops = grille/recess ambiguity (blocker, never guessed).
+        rect_loops = [(x0, y0, x1, y1) for (x0, y0, x1, y1, n) in info["loops"]
+                      if (x1 - x0) >= 10.0 and (y1 - y0) >= 10.0
+                      and (x1 - x0) < W - 20.0 and (y1 - y0) < D - 5.0]
+        for ri, (x0, y0, x1, y1) in enumerate(rect_loops, 1):
+            xoff = info.get("x_offset", 0.0)
+            doff = info.get("d_offset", 0.0)
+            def snap1(meas, cands, off):
+                near = min(cands, key=lambda c: abs(c - (meas + off))) if cands else None
+                return near if near is not None and abs(near - (meas + off)) <= 0.35 else None
+            xa = snap1(x0, h_candidates(info, W), xoff)
+            xb = snap1(x1, h_candidates(info, W), xoff)
+            da_meas = (D - y1) if face == "top" else y0
+            db_meas = (D - y0) if face == "top" else y1
+            da = snap1(da_meas, v_candidates(info, D), doff if face != "top" else 0.0)
+            db = snap1(db_meas, v_candidates(info, D), doff if face != "top" else 0.0)
+            if None in (xa, xb, da, db):
+                blockers.append(
+                    f"{label}: rectangular feature on the {face} wall "
+                    f"(measured {x1 - x0:.1f}×{y1 - y0:.1f} mm) has edges "
+                    "that do not all snap to ingested dimensions — not modeled.")
+                continue
+            inner_slots = [s for s in slot_loops
+                           if s[0] >= x0 - 0.5 and s[2] <= x1 + 0.5
+                           and s[1] >= y0 - 0.5 and s[3] <= y1 + 0.5]
+            if inner_slots:
+                blockers.append(
+                    f"{label}: {face}-wall rectangular feature "
+                    f"x={xa:g}–{xb:g} mm, depth {da:g}–{db:g} mm contains "
+                    f"{len(inner_slots)} slot loop(s) with no callout "
+                    "determining whether the rectangle is a through "
+                    "cutout, recess or grille frame — not modeled; "
+                    "confirm its construction.")
+                continue
+            add_wall_cut(
+                f"{face}_rect_cutout_{ri}",
+                f"{face} wall rectangular cutout {xb - xa:g}×{db - da:g} mm",
+                face,
+                {"id": f"{face}_rect_cutout_{ri}_e", "kind": "rect",
+                 "cx": round(0.5 * (xa + xb) - W / 2.0, 3),
+                 "cy": round(0.5 * (da + db) - t, 3),
+                 "w": round(xb - xa, 3), "h": round(db - da, 3),
+                 "angle_deg": 0.0})
+            feats.append({
+                "id": f"{face}_rect_cutout_{ri}", "feature_type": "cutout",
+                "source_view": "section", "explicit_or_inferred": "explicit",
+                "position_mm": [round(0.5 * (xa + xb) - W / 2.0, 3),
+                                round(0.5 * (da + db) - t, 3),
+                                H / 2.0 if face == "top" else -H / 2.0],
+                "orientation": [0.0, 0.0, 1.0],
+                "params": {"length_mm": round(xb - xa, 3),
+                           "width_mm": round(db - da, 3), "depth_mm": t,
+                           "x_from_left_mm": xa, "depth_from_back_mm": da}})
+            modeled.append(
+                f"{label}: {face}-wall rectangular cutout "
+                f"x={xa:g}–{xb:g} mm, depth {da:g}–{db:g} mm")
+        # Single through hole (leader diameter, qty 1, loop-identified).
+        for lc in info["leaders"]:
+            if lc.get("kind") != "diameter" or int(lc.get("quantity") or 1) != 1:
+                continue
+            dia = float(lc["value_mm"])
+            loops_d = []
+            for (x0, y0, x1, y1, n) in info["loops"]:
+                if abs((x1 - x0) - dia) > 0.5 or abs((y1 - y0) - dia) > 0.5:
+                    continue
+                cx, cy = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+                # Exclude countersink outer circles (concentric partner).
+                if any(abs((a2 - a) - dia) > 1.0
+                       and math.hypot(0.5 * (a + a2) - cx,
+                                      0.5 * (b + b2) - cy) <= 0.4
+                       for (a, b, a2, b2, _n) in info["loops"]
+                       if abs((a2 - a) - (b2 - b)) <= 0.35):
+                    continue
+                loops_d.append((cx, cy))
+            if len(loops_d) != 1:
+                continue
+            # Single centre: snap with the view datum offsets proven by
+            # the countersink pattern (free offset would be ambiguous).
+            def _snap_prior(meas, cands, off):
+                if off is None or not cands:
+                    return None
+                near = min(cands, key=lambda c: abs(c - (meas + off)))
+                return near if abs(near - (meas + off)) <= 0.35 else None
+            x_left = _snap_prior(loops_d[0][0], h_candidates(info, W),
+                                 info.get("x_offset"))
+            d_meas = (D - loops_d[0][1]) if face == "top" else loops_d[0][1]
+            depth = _snap_prior(d_meas, v_candidates(info, D),
+                                info.get("d_offset", 0.0) if face != "top"
+                                else 0.0)
+            if x_left is not None and depth is not None:
+                add_wall_cut(
+                    f"{face}_hole_d{dia:g}",
+                    f"{face} wall hole Ø{dia:g} thru", face,
+                    {"id": f"{face}_hole_e", "kind": "circle",
+                     "cx": round(x_left - W / 2.0, 3),
+                     "cy": round(depth - t, 3), "r": round(dia / 2.0, 3)})
+                feats.append({
+                    "id": f"{face}_hole_d{dia:g}",
+                    "feature_type": "through_hole", "source_view": "section",
+                    "explicit_or_inferred": "explicit",
+                    "position_mm": [round(x_left - W / 2.0, 3),
+                                    round(depth - t, 3),
+                                    H / 2.0 if face == "top" else -H / 2.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "params": {"diameter_mm": dia, "depth_mm": t,
+                               "x_from_left_mm": x_left,
+                               "depth_from_back_mm": depth}})
+                modeled.append(
+                    f"{label}: {face}-wall Ø{dia:g} thru hole at "
+                    f"x={x_left:g} mm, depth {depth:g} mm")
+
+    # Flange-tab extent + corner radius: builder measured the straight
+    # edge between corner arcs; section dims give inset/step + R leader.
+    tab_ops = [o for o in ops if str(o.get("id", "")).startswith("tab_")]
+    r_leaders = [(float(lc["value_mm"]), int(lc.get("quantity") or 1))
+                 for info in views_info for lc in info["leaders"]
+                 if lc.get("kind") == "fillet_radius"]
+    bare_vals = [float(r["text"]) for info in views_info
+                 for r in info["remaining"]
+                 if _BARE_NUM_RE.match(str(r.get("text") or "").strip())]
+    if len(tab_ops) == 2 and r_leaders:
+        radius, r_qty = r_leaders[0]
+        ent = (tab_ops[0].get("entities") or [{}])[0]
+        straight_l = float(ent.get("cx") or 0.0) - float(ent.get("w") or 0.0) / 2.0 + W / 2.0
+        straight_r = float(ent.get("cx") or 0.0) + float(ent.get("w") or 0.0) / 2.0 + W / 2.0
+        inset = next((v for v in bare_vals
+                      if abs((v + radius) - straight_l) <= 0.35), None)
+        step_vals = [float(d["value_mm"]) for info in views_info
+                     for d in info["dims"] if d.get("axis") == "H"
+                     and isinstance(d.get("value_mm"), (int, float))]
+        step = next((v for v in step_vals
+                     if abs((v - radius) - straight_r) <= 0.35), None)
+        if inset is not None and step is not None and r_qty == 2 * len(tab_ops):
+            tab_w = step - inset
+            for o in tab_ops:
+                e = (o.get("entities") or [{}])[0]
+                e["cx"] = round(0.5 * (inset + step) - W / 2.0, 3)
+                e["w"] = round(tab_w, 3)
+                face = "top" if o["id"].endswith("top") else "bottom"
+                y_front = D - t
+                for side, x_edge in (("left", inset), ("right", step)):
+                    sgn = 1.0 if side == "left" else -1.0
+                    x_in = x_edge + sgn * radius
+                    arc_mid_x = x_in - sgn * radius / math.sqrt(2.0)
+                    arc_mid_y = (y_front - radius) + radius / math.sqrt(2.0)
+                    pts = [(x_edge - W / 2.0, y_front - radius),
+                           (x_edge - W / 2.0, y_front),
+                           (x_in - W / 2.0, y_front)]
+                    ents = [
+                        {"id": f"{o['id']}_corner_{side}_l1", "kind": "line",
+                         "x1": round(pts[0][0], 3), "y1": round(pts[0][1], 3),
+                         "x2": round(pts[1][0], 3), "y2": round(pts[1][1], 3)},
+                        {"id": f"{o['id']}_corner_{side}_l2", "kind": "line",
+                         "x1": round(pts[1][0], 3), "y1": round(pts[1][1], 3),
+                         "x2": round(pts[2][0], 3), "y2": round(pts[2][1], 3)},
+                        {"id": f"{o['id']}_corner_{side}_arc", "kind": "arc",
+                         "x1": round(pts[2][0], 3), "y1": round(pts[2][1], 3),
+                         "xm": round(arc_mid_x - W / 2.0, 3),
+                         "ym": round(arc_mid_y, 3),
+                         "x2": round(x_in - W / 2.0, 3),
+                         "y2": round(y_front - radius, 3)},
+                        {"id": f"{o['id']}_corner_{side}_l3", "kind": "line",
+                         "x1": round(x_in - W / 2.0, 3),
+                         "y1": round(y_front - radius, 3),
+                         "x2": round(pts[0][0], 3), "y2": round(pts[0][1], 3)},
+                    ]
+                    z = H / 2.0 + 1.0 if face == "top" else -H / 2.0 - 1.0
+                    ops.append({
+                        "id": f"{o['id']}_corner_{side}_r{radius:g}",
+                        "name": f"{face} flange-tab corner R{radius:g}",
+                        "op_type": "extrude_cut",
+                        "sketch_plane": _face_plane_dict([0, 0, z], [0, 0, 1]),
+                        "entities": ents, "constraints": [],
+                        "params": {"depth": round(t + 2.0, 3),
+                                   "direction": "-" if face == "top" else "+",
+                                   "both": False}})
+            for f in feats:
+                if f.get("id") in ("tab_top", "tab_bottom"):
+                    f.setdefault("params", {})["length_mm"] = round(tab_w, 3)
+                if f.get("id") == "outer_envelope":
+                    f.setdefault("params", {})["tab_width_mm"] = round(tab_w, 3)
+            classified.append({
+                "text": f"{inset:g}", "kind": "ordinate_dimension",
+                "value_mm": inset, "face": "top/bottom flange tabs",
+                "provenance": "continuation sheet",
+                "reason": f"Flange-tab inset ordinate: straight tab edge "
+                          f"starts at inset+R{radius:g} as modeled; tab "
+                          f"extent {inset:g}–{step:g} mm."})
+            modeled.append(
+                f"flange tabs corrected to x={inset:g}–{step:g} mm "
+                f"(width {tab_w:g} mm) with R{radius:g} front corners "
+                f"({r_qty}X)")
+
+    if insert_notes:
+        desc = "; ".join(f"{q}X {code} ({thread}) on the {face} face "
+                         f"({label})" for face, label, q, code, thread
+                         in insert_notes)
+        blockers.append(
+            f"Threaded inserts not modeled: {desc} — insert positions are "
+            "dimensioned in the section views but the install-hole "
+            "diameter / insert geometry is not dimensioned anywhere on "
+            "the drawing; confirm install-hole diameter before VERIFIED.")
+
+    # Bend radius: exhaustive text search across all sheets.
+    bend_dim = re.search(r"bend[^\n]{0,40}?(?:R\s?\d|radius\s*\d)",
+                         all_text, re.IGNORECASE)
+    if not bend_dim:
+        blockers.append(
+            f"Sheet-metal bend inside radius is not dimensioned anywhere "
+            f"on the drawing (notes and section views searched; stock "
+            f"{t:g} mm) — bends modeled sharp; what is the bend inside "
+            "radius (and seam-weld corner construction) before VERIFIED?")
+
+    if not modeled:
+        return None
+    # Replace the generic housing/continuation blockers with the precise
+    # remaining ones; modeled features are disclosed in the report.
+    keep = [m for m in missing_info
+            if "Sheet-metal housing wall features" not in m
+            and "Sheet-metal housing bend inside radius" not in m
+            and not m.startswith("Continuation sheet page")]
+    missing_info[:] = keep + blockers
+    # Move reconciled unclassified callouts to bound with classification.
+    if extra_meta is not None:
+        done_texts = {c["text"] for c in classified}
+        done_nums = {float(c["text"]) for c in classified
+                     if _BARE_NUM_RE.match(str(c["text"]))}
+        def _done(c):
+            txt = str(c.get("text"))
+            return txt in done_texts or (
+                _BARE_NUM_RE.match(txt) and float(txt) in done_nums)
+        extra_meta["unclassified_callouts"] = [
+            c for c in extra_meta.get("unclassified_callouts") or []
+            if not _done(c)]
+        bound = list(extra_meta.get("bound_callouts") or [])
+        for c in classified:
+            if not any(str(b.get("text")) == c["text"]
+                       and b.get("kind") == c["kind"] for b in bound):
+                bound.append(c)
+        extra_meta["bound_callouts"] = bound
+        extra_meta.setdefault("multi_page", {})["housing_reconciliation"] = {
+            "modeled": modeled, "remaining_blockers": blockers,
+            "classified_callouts": classified,
+        }
+    return {"modeled": modeled, "blockers": blockers,
+            "classified": classified}
+
+
 def _poly_bbox(pts: List[Tuple[float, float]]) -> Tuple[float, float, float, float]:
     xs = [p[0] for p in pts]
     ys = [p[1] for p in pts]
@@ -874,7 +2467,10 @@ def analyze_drawing_blind(
     )
     from app.services.drawing_ir import build_drawing_ir, decide_reconstruction_strategy, evaluate_revolve_evidence
     from app.services.file_processor import prepare_drawing
-    from app.services.multiview_engine import analyze_multiview
+    from app.services.multiview_engine import (
+        analyze_multiview,
+        consolidate_depth_clarifications,
+    )
     from app.services.ocr_engine import (
         detect_unrecognised_annotations,
         extract_dimensions_from_texts,
@@ -1052,8 +2648,96 @@ def analyze_drawing_blind(
                 "scale_residual_rel": cad_pdf_res["scale_residual_rel"],
                 "parametric": cad_pdf_res.get("parametric"),
                 "multipart": cad_pdf_res.get("multipart"),
+                "bound_callouts": cad_pdf_res.get("bound_callouts"),
                 "selected_variant": selected_variant,
             }
+            # Phase 13: bogus plan strip (ordinate labels segmenting as a
+            # 'top' view) must not feed CHECK_C; continuation sheets of a
+            # multi-sheet drawing merge with provenance while catalog
+            # dimension-page selection is preserved (see helpers above).
+            vb_map, _dropped_top = _drop_bogus_top_strip(vb_map)
+            if _dropped_top:
+                views_present = [vt for vt in views_present if vt != "top"]
+                detected_views = [v for v in detected_views
+                                  if v.get("view_type") != "top"]
+                extra_pdf_meta["sheet_summary"] = {
+                    **(extra_pdf_meta.get("sheet_summary") or {}),
+                    "dropped_views": [_dropped_top]}
+            _sel_page = int((cad_pdf_res.get("sheet_summary") or {})
+                            .get("page_selected", page_index))
+            for _d in dims:
+                _d.setdefault("page_index", _sel_page)
+                _d.setdefault("source_page", _sel_page + 1)
+            if int(prep.get("page_count") or 1) > 1:
+                try:
+                    _mp_ingest = _ingest_continuation_pages(
+                        drawing_path, _sel_page, dims)
+                except Exception as exc:
+                    logger.warning("Continuation-sheet ingestion failed: %s", exc)
+                    fallback_flags.append(f"MULTIPAGE_INGESTION_FAILED: {exc}")
+                    _mp_ingest = None
+                if _mp_ingest is not None:
+                    extra_pdf_meta["multi_page"] = {
+                        k: _mp_ingest[k] for k in
+                        ("page_count", "dimension_page", "pages",
+                         "merged_pages", "views")}
+                    extra_pdf_meta["sheet_summary"] = {
+                        **(extra_pdf_meta.get("sheet_summary") or {}),
+                        "multi_page_merged_pages": _mp_ingest["merged_pages"]}
+                    if _mp_ingest["merged_pages"]:
+                        dims.extend(_mp_ingest["added_dims"])
+                        for _key in ("bound_callouts", "unclassified_callouts",
+                                     "non_geometric_callouts"):
+                            _existing = list(extra_pdf_meta.get(_key) or [])
+                            _seen = {str(c.get("text") or c.get("texts") or "")
+                                     for c in _existing}
+                            for _c in _mp_ingest[_key]:
+                                if str(_c.get("text")
+                                       or _c.get("texts") or "") not in _seen:
+                                    _existing.append(_c)
+                            extra_pdf_meta[_key] = _existing
+                        detected_views.extend(_mp_ingest["views"])
+                        for _v in _mp_ingest["views"]:
+                            if _v["view_type"] not in views_present:
+                                views_present.append(_v["view_type"])
+                        geometry["counts"] = {
+                            "views": len(views_present), "dims": len(dims)}
+                        _new_unclass = [str(c.get("text"))
+                                        for c in _mp_ingest["unclassified_callouts"]]
+                        _sheet_nos = ", ".join(
+                            str(p + 1) for p in _mp_ingest["merged_pages"])
+                        _labels = ", ".join(sorted({
+                            str(v["label"]) for v in _mp_ingest["views"]
+                            if v.get("label")}))
+                        missing_info.append(
+                            f"Continuation sheet page(s) {_sheet_nos} ingested "
+                            f"with provenance ({len(_mp_ingest['added_dims'])} "
+                            f"new dimension(s), {len(_mp_ingest['views'])} "
+                            f"view(s)"
+                            + (f" incl. {_labels}" if _labels else "")
+                            + "); features dimensioned only there"
+                            + (f" (unclassified: {', '.join(_new_unclass[:6])})"
+                               if _new_unclass else "")
+                            + " have not been reconciled against the modeled "
+                              "solid — confirm/model them before VERIFIED.")
+                    # Phase 13: reconcile continuation section features
+                    # against the sheet-metal housing solid (fully
+                    # dimensioned features modeled; the rest stay as
+                    # precise named blockers). Fail-safe: on any error
+                    # the original blockers stand.
+                    if _mp_ingest is not None and _mp_ingest["merged_pages"]:
+                        try:
+                            _recon = _reconcile_housing_sections(
+                                drawing_path, _sel_page, _mp_ingest,
+                                suggested_params, fdg, missing_info,
+                                extra_pdf_meta)
+                            if _recon:
+                                conf_score = 0.55 if missing_info else 0.88
+                        except Exception as exc:
+                            logger.warning(
+                                "Housing section reconciliation failed: %s", exc)
+                            fallback_flags.append(
+                                f"HOUSING_RECONCILIATION_FAILED: {exc}")
         else:
             extra_pdf_meta = None
             if source_type == "pdf":
@@ -1085,6 +2769,17 @@ def analyze_drawing_blind(
                         extra_pdf_meta = None
                 except Exception as exc:
                     logger.warning("Fallback sheet-type detection failed: %s", exc)
+            # Phase 12 routing: extractable vector views/dims are authoritative
+            # even when an isometric render image sits on the sheet — such
+            # sheets skip OCR and raster multi-part isolation entirely.
+            routing = (
+                _sheet_routing_evidence(prep, drawing_path, page_index)
+                if source_type == "pdf"
+                else None
+            )
+            vector_authoritative = bool(routing and routing["vector_authoritative"])
+            if routing is not None:
+                extra_pdf_meta = {**(extra_pdf_meta or {}), "sheet_routing": routing}
             try:
                 geometry = analyze_raster_drawing(preview_path)
                 warnings_out.extend(geometry.get("parser_warnings", []))
@@ -1102,7 +2797,9 @@ def analyze_drawing_blind(
             geometry["source_type"] = source_type
             texts = list(prep.get("texts", []))
             try:
-                ocr_texts = run_ocr_on_image(preview_path, fast_mode=fast_ocr)
+                # Vector-authoritative: extractable text only; OCR would just
+                # re-read the iso render/title block as duplicate tokens.
+                ocr_texts = [] if vector_authoritative else run_ocr_on_image(preview_path, fast_mode=fast_ocr)
             except Exception as exc:
                 logger.warning("OCR fallback on %s: %s", conversion_id, exc)
                 fallback_flags.append(f"OCR_FAILED: {exc}")
@@ -1112,6 +2809,101 @@ def analyze_drawing_blind(
             geometry["texts"] = all_texts
             src = "explicit_vector" if texts else "explicit_ocr"
             dims = extract_dimensions_from_texts(all_texts, default_unit=units, source=src)
+            # Phase 12 round 2: bound dimension spans must reach multiview
+            # envelope tagging, so bind them BEFORE analyze_multiview (the
+            # raster parser previously appended its bound dims afterwards,
+            # and vector sheets whose terminators went undetected never
+            # produced spans at all). Deduped against the text dims above.
+            _raster_pre = None
+            if source_type == "pdf" and vector_authoritative \
+                    and not prep.get("auto_rotated") and rotate_deg % 360 == 0:
+                try:
+                    from app.services.dim_line_parser import parse_vector_pdf_dimensions
+                    from app.services.sheet_segmenter import segment_pdf_sheet
+                    _sheet = segment_pdf_sheet(drawing_path, page_index=page_index)
+                    _zoom = (float(prep.get("preview_width_px") or 0)
+                             / float(_sheet.get("page_width_pt") or 1)) or 2.0
+                    _parsed = parse_vector_pdf_dimensions(
+                        _sheet, symbol_values=symbol_values,
+                        pdf_path=drawing_path, page_index=page_index)
+                    _bound, _hints = _vector_bound_dims(
+                        prep, _sheet, _parsed, _zoom, units,
+                        geometry.get("detected_views_hint") or [])
+                    _n_bound = _merge_bound_dims(dims, _bound)
+                    _guarded = _guard_title_seed_dims(
+                        dims, texts, _sheet.get("excluded_boxes") or [])
+                    if _hints:
+                        # Tight sheet bounds win per view type; raster
+                        # hints for view types the sheet missed stay.
+                        _sheet_types = {h["view_type"] for h in _hints}
+                        geometry["detected_views_hint"] = _hints + [
+                            h for h in geometry.get("detected_views_hint") or []
+                            if h.get("view_type") not in _sheet_types]
+                    extra_pdf_meta = {**(extra_pdf_meta or {}),
+                                      "bound_span_wiring": {
+                                          "bound_dims_merged": _n_bound,
+                                          "sheet_view_hints": bool(_hints),
+                                          "guarded_title_numbers": _guarded,
+                                      }}
+                except Exception as exc:
+                    logger.warning("Bound-span wiring failed: %s", exc)
+                    fallback_flags.append(f"BOUND_SPAN_WIRING_FAILED: {exc}")
+            elif not vector_authoritative:
+                try:
+                    from app.services.raster_dim_parser import parse_raster_dimensions
+                    _raster_pre = parse_raster_dimensions(str(preview_path), all_texts)
+                    _hints_px = geometry.get("detected_views_hint") or []
+                    _bound = []
+                    for _d in _raster_pre.get("dimensions") or []:
+                        if _d.get("low_confidence") or _d.get("confidence", 0) < 0.6:
+                            continue
+                        _lb = _d.get("line_bbox") or [0, 0, 0, 0]
+                        _mx, _my = 0.5 * (_lb[0] + _lb[2]), 0.5 * (_lb[1] + _lb[3])
+                        _vt = None
+                        for _h in _hints_px:
+                            _b = _h.get("bounds") or {}
+                            if _b and _b["x"] - 60 <= _mx <= _b["x"] + _b["w"] + 60 \
+                                    and _b["y"] - 60 <= _my <= _b["y"] + _b["h"] + 60:
+                                _vt = _h.get("view_type")
+                                break
+                        _bound.append({
+                            "value": float(_d["value_mm_or_raw"]), "unit": "mm",
+                            "raw_text": _d.get("text") or "",
+                            "kind": _d.get("kind") or "linear",
+                            "axis": "H" if _d.get("orientation") == "horizontal" else "V",
+                            "view_type": _vt,
+                            "span_px": _d.get("span_px"),
+                            "line_bbox": _lb,
+                            "source": "raster_dim_line",
+                            "confidence": float(_d.get("confidence") or 0.6),
+                            "notes": "Bound to detected raster dimension line/arrowheads.",
+                        })
+                    _merge_bound_dims(dims, _bound)
+                except Exception as exc:
+                    logger.warning("Raster bound-span wiring failed: %s", exc)
+                    _raster_pre = None
+            # Phase 13: continuation-sheet dims merge (same evidence gates
+            # as the CAD path) before multiview tagging; catalog pages
+            # keep dimension-page selection.
+            _mp_ingest = None
+            if source_type == "pdf" and int(prep.get("page_count") or 1) > 1:
+                try:
+                    _mp_ingest = _ingest_continuation_pages(
+                        drawing_path, page_index, dims)
+                    extra_pdf_meta = {**(extra_pdf_meta or {}), "multi_page": {
+                        k: _mp_ingest[k] for k in
+                        ("page_count", "dimension_page", "pages",
+                         "merged_pages", "views")}}
+                    if _mp_ingest["merged_pages"]:
+                        dims.extend(_mp_ingest["added_dims"])
+                        for _key in ("bound_callouts", "unclassified_callouts",
+                                     "non_geometric_callouts"):
+                            extra_pdf_meta[_key] = list(
+                                extra_pdf_meta.get(_key) or []) + _mp_ingest[_key]
+                except Exception as exc:
+                    logger.warning("Continuation-sheet ingestion failed: %s", exc)
+                    fallback_flags.append(f"MULTIPAGE_INGESTION_FAILED: {exc}")
+                    _mp_ingest = None
             mv = analyze_multiview(
                 geometry=geometry,
                 extracted_dims=dims,
@@ -1125,6 +2917,20 @@ def analyze_drawing_blind(
             views_present = [v["view_type"] for v in detected_views if v.get("view_type")]
             vb_map = {v["view_type"]: v["bounds"] for v in detected_views if v.get("view_type") and v.get("bounds")}
             missing_info = list(mv.get("missing_info", []))
+            if _mp_ingest is not None and _mp_ingest["merged_pages"]:
+                detected_views.extend(_mp_ingest["views"])
+                for _v in _mp_ingest["views"]:
+                    if _v["view_type"] not in views_present:
+                        views_present.append(_v["view_type"])
+                _sheet_nos = ", ".join(
+                    str(p + 1) for p in _mp_ingest["merged_pages"])
+                missing_info.append(
+                    f"Continuation sheet page(s) {_sheet_nos} ingested with "
+                    f"provenance ({len(_mp_ingest['added_dims'])} new "
+                    f"dimension(s), {len(_mp_ingest['views'])} view(s)); "
+                    "features dimensioned only there have not been "
+                    "reconciled against the modeled solid — confirm/model "
+                    "them before VERIFIED.")
             warnings_out.extend(mv.get("warnings", []))
             inconsistencies_out.extend(mv.get("inconsistencies", []))
             drawing_ir = mv.get("drawing_ir")
@@ -1138,7 +2944,7 @@ def analyze_drawing_blind(
                 if _mp and (_mp.get("confidence", 0) >= 0.8 or any(
                     pt.get("source") in ("numbered_label", "parts_list") for pt in _mp.get("parts", [])
                 )):
-                    extra_pdf_meta = {"multipart": _mp}
+                    extra_pdf_meta = {**(extra_pdf_meta or {}), "multipart": _mp}
                     _labels = [pt["label"] for pt in _mp.get("parts", [])][:12]
                     missing_info.append(
                         "Multi-part detail sheet detected"
@@ -1147,49 +2953,57 @@ def analyze_drawing_blind(
                     )
             except Exception as exc:
                 logger.warning("Multipart detection failed: %s", exc)
-            try:
-                from app.services.raster_dim_parser import (
-                    calibrate_scale, parse_raster_dimensions, raster_verdict_input,
-                )
-                _rd = parse_raster_dimensions(str(preview_path), all_texts)
-                _cal = calibrate_scale(_rd.get("dimensions") or [])
-                # Phase 11: raster view pairing / per-view scale / part
-                # isolation wired into the verdict path. Multi-part sheets
-                # block reconstruction until one part is isolated; single-
-                # part sheets keep the existing dim-append behaviour.
-                _verdict = raster_verdict_input(_rd)
-                if extra_pdf_meta is None:
-                    extra_pdf_meta = {}
-                extra_pdf_meta["raster_dimensions"] = {
-                    "dimensions": _rd.get("dimensions") or [],
-                    "lines_detected": _rd.get("lines_detected"),
-                    "arrowheads_detected": _rd.get("arrowheads_detected"),
-                    "unbound_tokens": _rd.get("unbound_tokens") or [],
-                    "scale_calibration": _cal,
-                    "evidence": _rd.get("evidence"),
-                    "verdict_input": _verdict,
-                }
-                if (_verdict.get("sheet") or {}).get("multi_part_suspected"):
-                    for _reason in _verdict.get("clarification_reasons") or []:
-                        _msg = f"Raster multi-part sheet: {_reason}."
-                        if _msg not in missing_info:
-                            missing_info.append(_msg)
-                for _d in _rd.get("dimensions") or []:
-                    if not _d.get("low_confidence") and _d.get("confidence", 0) >= 0.6:
-                        dims.append({
-                            "id": f"raster_dim_{len(dims) + 1}",
-                            "label": _d.get("text") or "raster dimension",
-                            "kind": _d.get("kind") or "linear",
-                            "value": float(_d["value_mm_or_raw"]),
-                            "unit": "mm",
-                            "raw_text": _d.get("text") or "",
-                            "source": "raster_dim_line",
-                            "confidence": float(_d.get("confidence") or 0.6),
-                            "verified": False,
-                            "notes": "Bound to detected raster dimension line/arrowheads.",
-                        })
-            except Exception as exc:
-                logger.warning("Raster dimension parsing failed: %s", exc)
+            # Raster isolation/dim-binding is for genuine raster sheets only;
+            # a vector-authoritative sheet (iso render included) never enters it.
+            if not vector_authoritative:
+                try:
+                    from app.services.raster_dim_parser import (
+                        calibrate_scale, parse_raster_dimensions, raster_verdict_input,
+                    )
+                    # Reuse the pre-multiview parse (its bound dims already
+                    # merged into dims); parse here only as a fallback.
+                    _rd = _raster_pre or parse_raster_dimensions(str(preview_path), all_texts)
+                    _cal = calibrate_scale(_rd.get("dimensions") or [])
+                    # Phase 11: raster view pairing / per-view scale / part
+                    # isolation wired into the verdict path. Multi-part sheets
+                    # block reconstruction until one part is isolated; single-
+                    # part sheets keep the existing dim-append behaviour.
+                    _verdict = raster_verdict_input(_rd)
+                    if extra_pdf_meta is None:
+                        extra_pdf_meta = {}
+                    extra_pdf_meta["raster_dimensions"] = {
+                        "dimensions": _rd.get("dimensions") or [],
+                        "lines_detected": _rd.get("lines_detected"),
+                        "arrowheads_detected": _rd.get("arrowheads_detected"),
+                        "unbound_tokens": _rd.get("unbound_tokens") or [],
+                        "scale_calibration": _cal,
+                        "evidence": _rd.get("evidence"),
+                        "verdict_input": _verdict,
+                    }
+                    if (_verdict.get("sheet") or {}).get("multi_part_suspected"):
+                        for _reason in _verdict.get("clarification_reasons") or []:
+                            _msg = f"Raster multi-part sheet: {_reason}."
+                            if _msg not in missing_info:
+                                missing_info.append(_msg)
+                    if _raster_pre is None:
+                        # Fallback path only: pre-multiview wiring already
+                        # merged these bound dims (with spans) into dims.
+                        for _d in _rd.get("dimensions") or []:
+                            if not _d.get("low_confidence") and _d.get("confidence", 0) >= 0.6:
+                                dims.append({
+                                    "id": f"raster_dim_{len(dims) + 1}",
+                                    "label": _d.get("text") or "raster dimension",
+                                    "kind": _d.get("kind") or "linear",
+                                    "value": float(_d["value_mm_or_raw"]),
+                                    "unit": "mm",
+                                    "raw_text": _d.get("text") or "",
+                                    "source": "raster_dim_line",
+                                    "confidence": float(_d.get("confidence") or 0.6),
+                                    "verified": False,
+                                    "notes": "Bound to detected raster dimension line/arrowheads.",
+                                })
+                except Exception as exc:
+                    logger.warning("Raster dimension parsing failed: %s", exc)
 
             # Phase 3: Measure exact hole center coordinates & tight Top/Front view bounds from vector PDF
             # or sub-pixel raster contour calibration (ZERO `hole_margin` proportion placement!).
@@ -1354,6 +3168,12 @@ def analyze_drawing_blind(
     # Guarantee fallback flags never pass silently
     if fallback_flags:
         suggested_params["_fallback_flags"] = list(fallback_flags)
+
+    # Phase 13: if undimensioned feature depth is the sole blocker class,
+    # ask ONE precise question naming feature + missing depth (bound-callout
+    # echoes of the same feature fold into it; units stays separate; any
+    # distinct blocker leaves the list untouched).
+    missing_info = consolidate_depth_clarifications(missing_info)
 
     analysis_payload: Dict[str, Any] = {
         "source_type": source_type,

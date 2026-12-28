@@ -215,6 +215,7 @@ def generate_validation_report(
     verification_status = "PARTIALLY VERIFIED"
     verif_image_path = None
     feature_verification = None
+    verified_blockers: List[str] = []
     fdg = parameters.get("feature_dim_graph") or analysis.get("feature_dim_graph")
 
     if part is not None and out_verification_path is not None:
@@ -242,6 +243,7 @@ def generate_validation_report(
         accuracy_status = verif["accuracy_status"]
         verification_status = verif.get("verification_status", "PARTIALLY VERIFIED")
         feature_verification = verif.get("feature_verification")
+        verified_blockers = list(verif.get("verified_blockers") or [])
         failed_features = list(verif.get("failed_features") or [])
         fallback_flags = list(analysis.get("fallback_flags") or []) + list(parameters.get("_fallback_flags") or []) + list(verif.get("fallback_flags") or [])
         unconsumed_callouts = list(verif.get("unconsumed_callouts") or [])
@@ -275,11 +277,36 @@ def generate_validation_report(
             if mm.get("message") and mm["message"] not in discrepancies:
                 discrepancies.append(mm["message"])
 
-        # Tighten status honestly when critical info is missing, cuts failed, or fallback was used
-        if checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS" or failed_features:
-            accuracy_status = "NEEDS_CORRECTION"
-            verification_status = "FAILED"
-        elif checks.get("CHECK_E_DIMENSIONS", {}).get("failed_count", 0) > 0:
+        # Tighten status honestly when critical info is missing, cuts failed, or fallback was used.
+        # Phase 12: hard check FAIL + missing info -> NEEDS CLARIFICATION
+        # (export still blocked); FAILED is reserved for geometry
+        # impossibility (invalid B-Rep / no solid / failed feature) or a
+        # hard FAIL with complete information. CHECK_A FAIL alone never
+        # maps to FAILED here either; it only blocks VERIFIED upstream.
+        from app.services.cad_verifier import geometry_is_impossible
+
+        geometry_impossible = (not is_valid) or geometry_is_impossible(
+            checks.get("CHECK_F_SOLID_INTEGRITY", {}), failed_features
+        )
+        hard_fail = (
+            checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS"
+            or failed_features
+            or checks.get("CHECK_E_DIMENSIONS", {}).get("failed_count", 0) > 0
+        )
+        # Internal legacy-binding note blocks VERIFIED but does not excuse
+        # a hard FAIL; only genuine drawing-information gaps downgrade it.
+        info_missing = [
+            m for m in missing_info
+            if not str(m).startswith("Feature-to-dimension graph missing")
+        ]
+        if hard_fail and info_missing and not geometry_impossible:
+            accuracy_status = "INSUFFICIENT_INFO"
+            verification_status = "NEEDS CLARIFICATION"
+            discrepancies.append(
+                "Verdict NEEDS CLARIFICATION (not FAILED): hard check failure with "
+                f"missing information outstanding: {'; '.join(str(m) for m in info_missing)}"
+            )
+        elif hard_fail:
             accuracy_status = "NEEDS_CORRECTION"
             verification_status = "FAILED"
         elif missing_info and accuracy_status != "VERIFIED":
@@ -300,17 +327,26 @@ def generate_validation_report(
         unconsumed_callouts = []
         orphan_features = []
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
-        verification_status = "FAILED" if (not is_valid or failed_features) else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
+        # No verifier ran: FAILED only for impossibility (invalid solid /
+        # failed feature); missing info alone is NEEDS CLARIFICATION.
+        geometry_impossible = (not is_valid) or bool(failed_features)
+        verification_status = "FAILED" if geometry_impossible else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
 
-    # Phase 9: suspect dims / unselected variant / unselected part mean
-    # information is missing, not that geometry is proven wrong:
-    # FAILED -> NEEDS CLARIFICATION (export still blocked).
+    # Phase 9/12: suspect dims / unselected variant / unselected part / any
+    # missing_info (e.g. unconfirmed unit conflict) mean information is
+    # missing, not that geometry is proven wrong:
+    # FAILED -> NEEDS CLARIFICATION (export still blocked), unless the
+    # geometry itself is impossible (invalid B-Rep / failed feature).
     _needs_info = bool(
-        analysis.get("suspect_dimensions")
+        any(
+            not str(m).startswith("Feature-to-dimension graph missing")
+            for m in missing_info
+        )
+        or analysis.get("suspect_dimensions")
         or (analysis.get("parametric") and not analysis.get("selected_variant"))
         or (analysis.get("multipart") and not analysis.get("selected_part"))
     )
-    if _needs_info and verification_status == "FAILED":
+    if _needs_info and verification_status == "FAILED" and not geometry_impossible:
         verification_status = "NEEDS CLARIFICATION"
         accuracy_status = "INSUFFICIENT_INFO"
 
@@ -342,7 +378,10 @@ def generate_validation_report(
         rec_part_type=parameters.get("part_type"),
     )
     has_crit_tax = any(e.get("severity") == "critical" for e in error_taxonomy)
-    if has_crit_tax and not _needs_info:
+    # Critical taxonomy (e.g. disconnected bodies) must not re-force FAILED
+    # over a NEEDS CLARIFICATION verdict when information is outstanding
+    # and the geometry is possible (Phase 12, FAIR_12).
+    if has_crit_tax and (geometry_impossible or not _needs_info):
         accuracy_status = "NEEDS_CORRECTION"
         verification_status = "FAILED"
 
@@ -374,6 +413,7 @@ def generate_validation_report(
         "is_assembly": bool(analysis.get("is_assembly")),
         "dimensional_checks": comparisons,
         "feature_verification": feature_verification,
+        "verified_blockers": verified_blockers,
         "geometric_edge_metrics": geo_edge_metrics,
         "checks": checks,
         "verification_image_path": verif_image_path,

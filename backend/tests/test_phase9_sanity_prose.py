@@ -182,11 +182,15 @@ def test_datasheet_prose_classifies_non_geometric():
 
 
 def test_dimensional_tokens_stay_unclassified_and_blocking():
+    # Phase 12: explicit-unit / fit / hole / quantity / angle tokens now
+    # classify as BOUND dimensions (recorded with value, reconciled against
+    # the modeled spec downstream; unmatched bound dims block there).
+    bound = ["±0.1", "100 mm", "25.4 mm", "Ø 25.4 THRU", "4xØ10", "36h7", "50H7", "H7"]
     dimensional = [
-        "36", "36.5", "(25)", "10-20", "100 mm", "25.4 mm", "1/2\"",
-        "Ø10", "Ø 25.4 THRU", "R5", "4xØ10", "4x holes Ø8 THRU",
-        "36h7", "50H7", "dH7", "H7", "D1", "L1", "L=120", "D = 36",
-        "100 x 60", "±0.1", "M8x1.25 pilot hole depth",  # see note below
+        "36", "36.5", "(25)", "10-20", "1/2\"",
+        "Ø10", "R5", "4x holes Ø8 THRU",
+        "dH7", "D1", "L1", "L=120", "D = 36",
+        "100 x 60", "M8x1.25 pilot hole depth",  # see note below
         "The shaft diameter is 36 mm",   # dimension inside a sentence blocks
         "Bore 25 mm through",
         "Weight 2.5 kg",                 # spec-table value stays blocking
@@ -196,8 +200,9 @@ def test_dimensional_tokens_stay_unclassified_and_blocking():
     # leader_qualifier rule only in its exact standalone form; with extra
     # words it must block. Drop it from the blocking list if a future rule
     # legitimately claims it -- but never silently.
-    non_geo, unclassified = _classify(dimensional)
+    non_geo, unclassified = _classify(dimensional + bound)
     assert set(unclassified) == set(dimensional), non_geo
+    assert all(t in non_geo for t in bound), non_geo
 
 
 def test_existing_categories_preserved():

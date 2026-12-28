@@ -172,7 +172,7 @@ _ALPHA_WORD = re.compile(r"[A-Za-z]{2,}")
 # ---------------------------------------------------------------------------
 # Phase 11 — catalog table completeness / prose drowning / glyph fragments.
 #
-# Held-out catalog sheets (Misumi/SMC style) flood `unclassified` with
+# Held-out catalog sheets flood `unclassified` with
 # orderable-variant codes ("KJS02-M3" — the thread guard saw "-M3"),
 # model codes ("CLM2"), private-use glyph placeholders in model patterns
 # ("D-<PUA>"), cross-references, year lists, electrical/quantity spec
@@ -337,7 +337,7 @@ def _classify_catalog_fragment(txt: str) -> tuple[str, str] | None:
             and not _PROTECTED_DIM.search(txt) \
             and not re.search(r"\bM\d+(?:\.\d+)?\s*[xX×]\s*\d", txt):
         return ("spec_table_text", "Electrical/quantity specification cell.")
-    # Ordering-instruction / selection-range fragments (Misumi style):
+    # Ordering-instruction / selection-range fragments:
     # "CC=Specify 1mm Increment", "E1≤CC≤50", "(Ex.)~-CC10", "- M6",
     # code-sequence example rows "HRCZA - SSB - A80 - B60 - T6 - L60",
     # page folio fragments "2 -1725", "VFMQA (P.1735)".
@@ -467,7 +467,7 @@ def _classify_datasheet_prose(txt: str) -> tuple[str, str] | None:
 # ---------------------------------------------------------------------------
 # Phase 11 — dense catalog table cells (spatial evidence).
 #
-# Phase 10 view segmentation stopped excluding Misumi-style catalog charts
+# Phase 10 view segmentation stopped excluding catalog charts
 # as a side effect, and the sheet segmenter's dense-table exclusion does
 # not trigger on charts whose rows merge across columns — so hundreds of
 # variant/spec table cells (bare numbers, ranges "15~32", lists "9, 10",
@@ -593,6 +593,745 @@ def _dense_table_cell_indexes(entries: List[Dict[str, Any]]) -> set[int]:
     return out
 
 
+# ---------------------------------------------------------------------------
+# Phase 12 — dual-unit / bound dimension classification.
+#
+# Remaining callouts that ARE dimensions but carry their own binding
+# evidence no longer block as `unclassified`; they are recorded in
+# `bound_callouts` (structured: kind, value_mm, primary/secondary for
+# dual pairs) and mirrored into `non_geometric_callouts` under their
+# bound category so existing reports show them (never silently dropped).
+# Binding evidence required — a bare number alone NEVER binds:
+#   * dual-unit pair: bracketed/stacked/adjacent tokens whose 25.4
+#     ratio validates within printed rounding (unit_context), primary
+#     per sheet unit context, secondary recorded;
+#   * explicit unit suffix (8.0mm / 0.31in), incl. merged same-unit rows;
+#   * limit pair: tight stacked values within 5% (max/min limits);
+#   * fit (8 h11, H9), nominal±tolerance (8 ±0.5), hole/thread/qty/
+#     angle callouts (.201 THRU (6), 5/16-18 UNC, 2X .165, 60° (TYP));
+#   * dual-sheet single: on a sheet with >=2 validated dual pairs, a
+#     bare token matching exactly one side's printed-format convention
+#     (its partner was consumed by the dimension parser) binds in that
+#     unit. A token matching both/neither format stays blocking.
+# Non-geometric additions: revision-table date+name rows, general
+# tolerance-block rows (X ± 0.50 MM, range± rows, DECIMAL rows),
+# GD&T value+datum frames (0.005 B C). Genuinely unbound dimensional
+# tokens (bare numbers with no pair/suffix/context evidence) remain
+# `unclassified` and BLOCKING.
+# ---------------------------------------------------------------------------
+
+try:  # package import (app.services...) with standalone fallback
+    from app.services.unit_context import (
+        MM_PER_INCH, bind_dual_unit_pairs, detect_unit_context,
+        normalize_unit, parse_dimension_token, parse_dual_dimension,
+        tokens_adjacent, validate_dual_pair,
+    )
+except Exception:  # pragma: no cover
+    from unit_context import (  # type: ignore[no-redef]
+        MM_PER_INCH, bind_dual_unit_pairs, detect_unit_context,
+        normalize_unit, parse_dimension_token, parse_dual_dimension,
+        tokens_adjacent, validate_dual_pair,
+    )
+
+_NUMS = r"(?:\d+(?:\.\d+)?|\.\d+)"
+# R/r excluded: radius symbol (R5) is a dimension, not a fit class.
+_FIT_LETTERS = set("ABCDEFGHJNPSTUVWXYZabcdefghjnpstuvwxyz")
+_FIT_DIM = re.compile(r"^([Ø⌀∅]?\s*" + _NUMS + r")\s*([A-Za-z])(\d{1,2})$")
+_FIT_BARE = re.compile(r"^([A-Za-z])(\d{1,2})$")
+_TOL_DIM = re.compile(
+    r"^([Ø⌀∅]?\s*" + _NUMS + r")\s*±\s*(" + _NUMS + r")\s*(mm|in\.?|inch(?:es)?)?$",
+    re.IGNORECASE)
+_TOL_ASYM = re.compile(
+    r"^([Ø⌀∅]?\s*" + _NUMS + r")\s*\+\s*(" + _NUMS + r")\s*/\s*-\s*(" + _NUMS + r")$")
+_TOL_BLOCK_ROW = re.compile(
+    r"^(?:[Xx](?:\.[Xx]+)?\s*±\s*" + _NUMS + r"\s*(?:mm|in\.?|inch(?:es)?)?"
+    r"|angles?\s*±\s*" + _NUMS + r"\s*°?"
+    # ASME general-tolerance rows: "FRACTIONAL 1/32",
+    # "ANGULAR: MACH 1 BEND 5" (machined/bent angle tolerances, deg).
+    r"|fractional\s*±?\s*\d+\s*/\s*\d+"
+    r"|angular\s*:?\s*(?:±\s*" + _NUMS + r"\s*°?"
+    r"|(?:(?:mach(?:ine)?|bend)\s*" + _NUMS + r"\s*°?\s*){1,3})"
+    r"|(?:one|two|three|four)\s+place\s+decimal\s+" + _NUMS +
+    r"|(?:[<>]=?\s*)?" + _NUMS + r"\s*[-–]\s*" + _NUMS +
+    r"\s*(?:mm|in\.?|inch(?:es)?)?"
+    r"(?:\s*±\s*" + _NUMS + r"\s*(?:mm|in\.?|inch(?:es)?)?)+"
+    r"(?:\s+.*)?"
+    r"|(?:±\s*" + _NUMS + r"\s*){2,}(?:\s+.*)?"
+    r"|±\s*" + _NUMS +
+    r"|\(\s*0(?:\.0+)?\s*\)(?:\s*\(\s*0(?:\.0+)?\s*\))+"
+    r")$",
+    re.IGNORECASE)
+_HOLE_CALLOUT = re.compile(
+    r"^(?:(\d+)\s*[xX×]\s*)?([Ø⌀∅]?\s*" + _NUMS + r")\s+"
+    r"(?:hex\s+|pilot\s+|counterbore\s+|countersink\s+)?"
+    r"(thru|through|deep|dp)\b\s*(?:\((\d+)\))?\s*$",
+    re.IGNORECASE)
+_QTY_SUFFIX = re.compile(r"^([Ø⌀∅]?\s*" + _NUMS + r")\s*\((\d+)\)$")
+_ANGLE_CALLOUT = re.compile(
+    r"^(" + _NUMS + r")\s*°\s*(?:\(typ\.?\)|\((\d+)\))?$", re.IGNORECASE)
+_QTY_VALUE = re.compile(
+    r"^(\d+)\s*[xX×]\s*([Ø⌀∅]?\s*" + _NUMS + r")\s*(mm|in\.?|inch(?:es)?|\")?$",
+    re.IGNORECASE)
+_QTY_X_VALUE = re.compile(r"^(\d{1,2})[xX](" + _NUMS + r")$")
+_THREAD_CALLOUT = re.compile(
+    r"^(?:(\d+)\s*[xX×]\s*)?(?:"
+    r"\d+/\d+\s*-\s*\d+\s*(?:UNC|UNF|UNEF|NPT|NPS)\b.*"
+    r"|#\d+\s*-\s*\d+(?:\s*[xX×]\s*" + _NUMS + r"\s*\"?\s*(?:screw|bolt|tap)?)?"
+    r"|M\d+(?:\.\d+)?\s*[xX×]\s*" + _NUMS + r"(?:\s*(?:thru|through|tap|deep))?"
+    r")$",
+    re.IGNORECASE)
+_GDT_FRAME = re.compile(r"^" + _NUMS + r"(?:\s+[A-Z]){1,3}$")
+_DATE_NAME = re.compile(
+    r"^(?:(\d{1,2})/(\d{1,2})/(\d{2,4})(?:\s+[A-Za-z][A-Za-z .'-]*)?"
+    r"|[A-Za-z][A-Za-z .'-]*\s+(\d{1,2})/(\d{1,2})/(\d{2,4}))$")
+_YYYYMMDD = re.compile(r"^((?:19|20)\d{2})(\d{2})(\d{2})$")
+_SHEET_OF = re.compile(r"^sheet\s*\d+\s*(?:of|/)\s*\d+$", re.IGNORECASE)
+_SCALE_PLUS = re.compile(r"^\d+\s*:\s*\d+(?:\s+\d+)?$")
+_RANGE_BOUND = re.compile(r"^[<>]=?\s*" + _NUMS + r"$")
+_QTY_FRAGMENTS = re.compile(r"^(?:\d+\s*[xX×]\s*)+$")
+_QTY_NOTE = re.compile(r"^\d+\s*[xX×]\s+[A-Za-z]{3,}(?:\s+[A-Za-z]{2,})*$")
+_CLEARANCE_NOTE = re.compile(r"^[A-Za-z][A-Za-z ]*#\d+\s+[A-Za-z ]+$")
+_TITLE_SIZE = re.compile(
+    r"^(?:\d+(?:in|mm)\s+)?[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){0,3}"
+    r"(?:\s+\d+\s*[xX×]\s*\d+(?:\.\d+)?)?(?:\s+M\d+)?"
+    r"(?:\s+\d+(?:\.\d+)?)?$",
+    re.IGNORECASE)
+_LEADING_VALUE = re.compile(r"^(?:\d+\s*[xX×]\s*)?[Ø⌀∅]?\s*(" + _NUMS + r")")
+
+
+def _value_mm(value: float, unit: str | None) -> float | None:
+    if unit == "mm":
+        return value
+    if unit == "in":
+        return value * MM_PER_INCH
+    return None
+
+
+def _bound(kind: str, reason: str, **kw: Any) -> Dict[str, Any]:
+    d: Dict[str, Any] = {"kind": kind, "category": kind, "reason": reason}
+    d.update(kw)
+    return d
+
+
+_SCALE_ROW = re.compile(
+    r"^(?:org\.?|original|drawing|sheet|view)?\s*scale\s*:?\s*"
+    r"\d+(?:\.\d+)?\s*:\s*\d+(?:\.\d+)?(?:\s+\d+)?$",
+    re.IGNORECASE)
+_PART_PROJECT_ID = re.compile(
+    r"^(?:part|project|drawing|dwg\.?)\s*(?:id|no\.?|number|#)?\s*:\s*\S+"
+    r"(?:\s+(?:part|project|drawing|dwg\.?)\s*(?:id|no\.?|number|#)?"
+    r"\s*:\s*\S+)*$",
+    re.IGNORECASE)
+_SHEET_OF_BARE = re.compile(r"^\d+\s*of\s*\d+$", re.IGNORECASE)
+# Digit-led catalog code ("012A2E"): alphanumeric, both kinds present,
+# not a fit token ("36H7" ends letter+digits) and not a thread ("M6..").
+_DIGIT_LED_CODE = re.compile(r"^\d[A-Z0-9]*[A-Z][A-Z0-9]*$", re.IGNORECASE)
+
+
+def _classify_bound_single(txt: str, primary_unit: str | None,
+                           tol_table_context: bool) -> Dict[str, Any] | None:
+    """Bound-dimension / Phase-12 non-geometric classification for one
+    callout string, or None to fall through to existing rules."""
+    # Datum origin marker: a bare zero is an ordinate datum, never a
+    # dimension value.
+    if re.fullmatch(r"0(?:\.0+)?", txt):
+        return {"category": "datum_marker",
+                "reason": "Ordinate datum origin (0); non-geometric."}
+    # Scale rows: "ORG. SCALE: 1:1" / "ORIGINAL SCALE 1:2".
+    if _SCALE_ROW.match(txt):
+        return {"category": "scale_note",
+                "reason": "Sheet/view scale annotation row."}
+    # Title-block identity rows: "Part ID: 1117617 Project: P020180-1".
+    if _PART_PROJECT_ID.match(txt):
+        return {"category": "catalog_meta",
+                "reason": "Part/project identification row."}
+    if _SHEET_OF_BARE.match(txt):
+        return {"category": "title_block", "reason": "Sheet numbering."}
+    if re.fullmatch(r"(?:section\s+)?([A-Z])\s*[-–]\s*\1", txt,
+                    re.IGNORECASE):
+        return {"category": "view_label",
+                "reason": "Section view label; non-geometric."}
+    if len(txt) >= 5 and _DIGIT_LED_CODE.match(txt) \
+            and not re.fullmatch(r"\d+[A-Za-z]\d{1,2}", txt):
+        return {"category": "catalog_meta",
+                "reason": "Catalog part/model code (digit-led)."}
+    # Dual-unit single string: 50.8 [2.00] / 8.0mm 0.31in.
+    dual = parse_dual_dimension(txt, primary_unit=primary_unit)
+    if dual is not None:
+        return _bound(
+            "dual_unit_dimension",
+            f"Dual-unit dimension: primary {dual['primary_text']} "
+            f"{dual['primary_unit']} ({dual['primary_source']}), secondary "
+            f"{dual['secondary_text']} {dual['secondary_unit']} validated "
+            f"within rounding (error {dual['rounding_error_mm']:.3f} mm).",
+            value_mm=dual["value_mm"], dual=dual)
+    # Explicit-suffix dimension(s): 8.0mm / 100 mm / merged 6.0mm 13.0mm.
+    m = re.fullmatch(r"([Ø⌀∅]?\s*" + _NUMS + r")\s*(mm|in\.?|inch(?:es)?|\")",
+                     txt, re.IGNORECASE)
+    if m:
+        tok = parse_dimension_token(m.group(1))
+        unit = normalize_unit(m.group(2))
+        if tok is not None and unit:
+            return _bound(
+                "explicit_unit_dimension",
+                f"Explicit unit suffix dimension: {txt} = "
+                f"{_value_mm(tok['value'], unit):.3f} mm.",
+                value_mm=_value_mm(tok["value"], unit),
+                nominal=tok["value"], unit=unit)
+    parts = txt.split()
+    toks = [parse_dimension_token(p) for p in parts]
+    if toks and all(t is not None and t["unit"] for t in toks) and len(parts) <= 4:
+        vals = [{"text": t["text"], "value": t["value"], "unit": t["unit"],
+                 "value_mm": _value_mm(t["value"], t["unit"])} for t in toks if t]
+        return _bound(
+            "explicit_unit_dimension",
+            "Explicit unit suffix dimension(s): " + ", ".join(
+                f"{v['text']} = {v['value_mm']:.3f} mm" for v in vals) + ".",
+            value_mm=vals[0]["value_mm"] if len(vals) == 1 else None,
+            values=vals)
+    # Fit dimension: 8 h11 / 8H9 (nominal + ISO fit class).
+    m = _FIT_DIM.match(txt)
+    if m and m.group(2) in _FIT_LETTERS and 4 <= int(m.group(3)) <= 13:
+        tok = parse_dimension_token(m.group(1))
+        if tok is not None:
+            return _bound(
+                "fit_dimension",
+                f"Fit dimension: nominal {tok['value']:g} "
+                f"{primary_unit or '(unit unresolved)'} fit class "
+                f"{m.group(2)}{m.group(3)}.",
+                value_mm=_value_mm(tok["value"], primary_unit),
+                nominal=tok["value"], fit=f"{m.group(2)}{m.group(3)}",
+                unit=primary_unit)
+    # Bare fit class: H9 / h11 (grade 4-13; D1-style symbols stay blocking).
+    m = _FIT_BARE.match(txt)
+    if m and m.group(1) in set("HhGgFfJjKkMmNnPpSsTtUuXx") \
+            and 5 <= int(m.group(2)) <= 11:
+        return _bound(
+            "fit_callout",
+            f"ISO fit class {txt} (tolerance class, no nominal value).",
+            fit=txt)
+    # Nominal ± tolerance: 8 ±0.5.
+    m = _TOL_DIM.match(txt)
+    if m:
+        tok = parse_dimension_token(m.group(1))
+        unit = normalize_unit(m.group(3)) or primary_unit
+        if tok is not None:
+            return _bound(
+                "tolerance_dimension",
+                f"Dimension with tolerance: {tok['value']:g} ± "
+                f"{float(m.group(2)):g} {unit or '(unit unresolved)'}.",
+                value_mm=_value_mm(tok["value"], unit),
+                nominal=tok["value"], tolerance=float(m.group(2)), unit=unit)
+    m = _TOL_ASYM.match(txt)
+    if m:
+        tok = parse_dimension_token(m.group(1))
+        if tok is not None:
+            return _bound(
+                "tolerance_dimension",
+                f"Dimension with asymmetric tolerance: {tok['value']:g} "
+                f"+{float(m.group(2)):g}/-{float(m.group(3)):g} "
+                f"{primary_unit or '(unit unresolved)'}.",
+                value_mm=_value_mm(tok["value"], primary_unit),
+                nominal=tok["value"], unit=primary_unit)
+    # General tolerance-block rows (non-geometric).
+    if _TOL_BLOCK_ROW.match(txt):
+        return {"category": "tolerance_block",
+                "reason": "General tolerance-block row (decimal-place / "
+                          "range tolerance table), not a dimension value."}
+    if tol_table_context and _RANGE_BOUND.match(txt):
+        return {"category": "tolerance_block",
+                "reason": "Range bound in general tolerance table."}
+    # Hole callout: .201 THRU (6) / .506 HEX THRU.
+    m = _HOLE_CALLOUT.match(txt)
+    if m:
+        tok = parse_dimension_token(m.group(2))
+        if tok is not None:
+            qty = m.group(1) or m.group(4)
+            _vmm = _value_mm(tok["value"], primary_unit)
+            return _bound(
+                "hole_callout",
+                f"Hole callout: {tok['value']:g} "
+                f"{primary_unit or '(unit unresolved)'} {m.group(3).upper()}"
+                + (f", quantity {qty}" if qty else "") + ".",
+                value_mm=_vmm, diameter_mm=_vmm,
+                nominal=tok["value"], unit=primary_unit,
+                thru=m.group(3).lower() in ("thru", "through"),
+                descriptor=m.group(3).upper(),
+                quantity=int(qty) if qty else None)
+    # Thread pitch fragment: "X 0.4 THRU" — the "M2" head of
+    # "2X M2 X 0.4 THRU" was split off (e.g. inside an excluded
+    # isometric-view box). A leading pitch separator + pitch-sized
+    # value + THRU/TAP is thread syntax, never a hole diameter;
+    # nearby M-size context (main classify pass) fills the nominal.
+    m = re.fullmatch(r"[xX×]\s*(" + _NUMS + r")\s*"
+                     r"(thru|through|tap|tapped)?\s*\.?$", txt, re.IGNORECASE)
+    if m and 0.2 <= float(m.group(1)) <= 4.0 and m.group(2):
+        return _bound(
+            "thread_callout",
+            f"Thread pitch fragment: x {float(m.group(1)):g} "
+            f"{m.group(2).upper()} (M-size head split from callout; "
+            f"pitch recorded, nominal from nearby M context if present).",
+            unit="mm", pitch=float(m.group(1)), nominal=None,
+            value_mm=None, diameter_mm=None, fragment=True,
+            thru=m.group(2).lower() in ("thru", "through"))
+    # Thread callout: 5/16-18 UNC / 8X #4-40 x 0.375" SCREW / M8x1.25.
+    if _THREAD_CALLOUT.match(txt):
+        _kw: Dict[str, Any] = {"unit": primary_unit}
+        _mm = re.fullmatch(
+            r"(?:(\d+)\s*[xX×]\s*)?M(\d+(?:\.\d+)?)\s*[xX×]\s*("
+            + _NUMS + r")(?:\s*(thru|through|tap|deep))?",
+            txt, re.IGNORECASE)
+        if _mm:
+            _size = float(_mm.group(2))
+            _kw.update(unit="mm", nominal=_size, value_mm=_size,
+                       diameter_mm=_size, pitch=float(_mm.group(3)),
+                       quantity=int(_mm.group(1)) if _mm.group(1) else None,
+                       thru=bool(_mm.group(4) and _mm.group(4).lower()
+                                 in ("thru", "through")))
+        else:
+            _im = re.match(
+                r"(?:(\d+)\s*[xX×]\s*)?(\d+/\d+|#\d+)\s*-\s*(\d+)",
+                txt, re.IGNORECASE)
+            if _im:
+                _kw.update(
+                    unit="in",
+                    thread=f"{_im.group(2)}-{_im.group(3)}",
+                    tpi=int(_im.group(3)),
+                    quantity=int(_im.group(1)) if _im.group(1) else None)
+                if "/" in _im.group(2):
+                    _a, _b = _im.group(2).split("/")
+                    _nom = int(_a) / int(_b)
+                    _kw.update(nominal=_nom,
+                               value_mm=_nom * MM_PER_INCH,
+                               diameter_mm=_nom * MM_PER_INCH)
+        return _bound("thread_callout",
+                      f"Thread callout: {txt}.", **_kw)
+    # Angle callout: 60.0° (TYP) / 60° (6).
+    m = _ANGLE_CALLOUT.match(txt)
+    if m:
+        return _bound(
+            "angle_callout",
+            f"Angle dimension: {float(m.group(1)):g}°"
+            + (f", quantity {m.group(2)}" if m.group(2) else "") + ".",
+            value_deg=float(m.group(1)),
+            quantity=int(m.group(2)) if m.group(2) else None)
+    # Quantity + value: 2X .165 / 16X 4.0.
+    m = _QTY_VALUE.match(txt)
+    if m and int(m.group(1)) <= 64:
+        tok = parse_dimension_token(m.group(2))
+        unit = normalize_unit(m.group(3)) or primary_unit
+        if tok is not None:
+            _vmm = _value_mm(tok["value"], unit)
+            return _bound(
+                "quantity_dimension",
+                f"Quantity dimension: {m.group(1)}X {tok['value']:g} "
+                f"{unit or '(unit unresolved)'}.",
+                value_mm=_vmm,
+                diameter_mm=_vmm if tok.get("symbol") else None,
+                nominal=tok["value"], unit=unit,
+                quantity=int(m.group(1)))
+    # Qty x size designation: 4X16.
+    m = _QTY_X_VALUE.match(txt)
+    if m:
+        return _bound(
+            "quantity_dimension",
+            f"Quantity x size designation: {m.group(1)}X "
+            f"{float(m.group(2)):g} {primary_unit or '(unit unresolved)'}.",
+            value_mm=_value_mm(float(m.group(2)), primary_unit),
+            nominal=float(m.group(2)), unit=primary_unit,
+            quantity=int(m.group(1)))
+    # Value with quantity suffix: .430 (6) / .75 (2).
+    m = _QTY_SUFFIX.match(txt)
+    if m:
+        tok = parse_dimension_token(m.group(1))
+        if tok is not None:
+            return _bound(
+                "quantity_dimension",
+                f"Dimension with quantity: {tok['value']:g} "
+                f"{primary_unit or '(unit unresolved)'} ({m.group(2)} places).",
+                value_mm=_value_mm(tok["value"], primary_unit),
+                nominal=tok["value"], unit=primary_unit,
+                quantity=int(m.group(2)))
+    # GD&T frame value + datum letters: 0.005 B C.
+    if _GDT_FRAME.match(txt):
+        return {"category": "gdt_frame",
+                "reason": "GD&T tolerance value with datum reference(s); "
+                          "recorded for engineer review."}
+    # Revision-table date (+ author name): 6/18/2019 N. LAWRENCE.
+    m = _DATE_NAME.match(txt)
+    if m:
+        g = [x for x in m.groups() if x is not None]
+        month, day = int(g[0]), int(g[1])
+        if 1 <= month <= 12 and 1 <= day <= 31:
+            return {"category": "revision_table",
+                    "reason": "Revision-table date / author entry."}
+    m = _YYYYMMDD.match(txt)
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return {"category": "revision_table",
+                "reason": "Date stamp (YYYYMMDD) in title/revision block."}
+    if _SHEET_OF.match(txt):
+        return {"category": "title_block", "reason": "Sheet numbering."}
+    if _SCALE_PLUS.match(txt):
+        return {"category": "scale_note", "reason": "View/sheet scale."}
+    if _QTY_FRAGMENTS.match(txt):
+        return {"category": "leader_qualifier",
+                "reason": "Quantity label fragment(s) with no value."}
+    if _QTY_NOTE.match(txt):
+        return {"category": "leader_qualifier",
+                "reason": "Quantity note fragment."}
+    if _CLEARANCE_NOTE.match(txt):
+        return {"category": "general_note",
+                "reason": "Clearance/fastener note (no dimension value)."}
+    # Product-title size line: words + size/thread designation (a size
+    # code must be present; words + a bare trailing number stays blocking).
+    if _TITLE_SIZE.match(txt) and not _PROTECTED_DIM.search(
+            re.sub(r"\d+\s*[xX×]\s*\d+(?:\.\d+)?|\bM\d+\b|^\d+(?:in|mm)\b",
+                   " ", txt, flags=re.I)) and (
+            re.search(r"\d+\s*[xX×]\s*\d|\bM\d+\b|^\d+(?:in|mm)\b", txt, re.I)):
+        return {"category": "catalog_meta",
+                "reason": "Product title / size designation line."}
+    # Dotted part code: 65635.W0041 (letter+digit segments joined by dot).
+    if re.fullmatch(r"[A-Za-z0-9]+(?:\.[A-Za-z0-9]+)+", txt) \
+            and any(c.isalpha() for c in txt) and len(txt) >= 6:
+        return {"category": "catalog_meta",
+                "reason": "Catalog part/model code (dotted segments)."}
+    # Phase 12 round 3: descriptor callouts (thread/hole/places/
+    # centerline/cap-screw/depth/hex/stock/chamfer) + spaced URL /
+    # revision MON dates. Whitelisted descriptors only.
+    return _classify_descriptor_callout(txt, primary_unit)
+
+
+# ---------------------------------------------------------------------------
+# Phase 12 round 3 — descriptor callouts on dual-unit sheets.
+#
+# Leader text that carries its own binding evidence in words:
+# thread/hole/hardware specs ("M6 x 1.0 MOUNTING HOLE",
+# "FOR M6 CAP SCREW", "M6 [1/4-20] CAP SCREW", "#4-40 LOCKING SET
+# SCREW"), dual/explicit values with a descriptor ("6.7mm [0.27in]
+# CLEARANCE HOLE"), bracketed secondary values ("[0.11in] DEEP",
+# "[1.3mm] HEX"), places/centerline/stock/chamfer callouts
+# ("8 PLACES", "CL", "CL 0.98in", "4.763 STK", "2X 10.0 X 45").
+# All bind with recorded values for reconciliation, never dropped.
+# Descriptor words are whitelisted so prose containing a dimension
+# ("shaft diameter is 36 mm") still blocks. Non-geometric additions:
+# spaced-letter URLs ("w w w . vendor . com") and revision-table
+# initials + DD/MON/YY dates.
+# ---------------------------------------------------------------------------
+
+_DESC_WORDS = {
+    "mounting", "tapped", "thru", "through", "hole", "holes", "slot",
+    "clearance", "counterbore", "counterbored", "countersink", "cap",
+    "screw", "screws", "set", "locking", "hex", "socket", "head",
+    "deep", "dp", "pilot", "dowel", "pin", "washer", "and", "threaded",
+    "thread", "aperture", "clear", "both", "sides", "typ", "stock",
+    "stk", "chamfer", "internal", "external",
+}
+_UNIT_RE = r"(mm|in\.?|inch(?:es)?|\")"
+_PREFIX_RE = r"(?:for\s+use\s+with|use\s+with|for|with)\s+"
+_PLACES = re.compile(
+    r"^\(?(\d+)\)?\s+places?\b\s*(?:\(([^)]*)\))?\s*"
+    r"(?:both\s+sides|typ\.?)?\s*$", re.IGNORECASE)
+_CENTERLINE = re.compile(
+    r"^(?:cl|℄|center\s?line|centre\s?line)$", re.IGNORECASE)
+_CENTERLINE_DIM = re.compile(
+    r"^(?:cl|℄)\s+([Ø⌀∅]?\s*" + _NUMS + r")\s*" + _UNIT_RE + r"$"
+    r"|^([Ø⌀∅]?\s*" + _NUMS + r")\s*" + _UNIT_RE +
+    r"\s+(?:cl|℄)$", re.IGNORECASE)
+_CHAMFER = re.compile(
+    r"^(?:(\d+)\s*[xX×]\s*)?(" + _NUMS + r")\s*" + _UNIT_RE + r"?\s*"
+    r"[xX×]\s*(" + _NUMS + r")\s*(°|deg(?:rees)?)?\s*"
+    r"(chamfer|cham\.?)?$", re.IGNORECASE)
+_STOCK = re.compile(
+    r"^(" + _NUMS + r")\s*" + _UNIT_RE + r"?\s+(?:stk|stock)$"
+    r"|^(?:stk|stock)\s+(" + _NUMS + r")\s*" + _UNIT_RE + r"?$",
+    re.IGNORECASE)
+# Metric thread spec with optional pitch, bracketed alternate-unit
+# equivalent, FOR/WITH prefix and/or descriptor words.
+_METRIC_THREAD_DESC = re.compile(
+    r"^(" + _PREFIX_RE + r")?(?:(\d+)\s*[xX×]\s*)?"
+    r"M(\d+(?:\.\d+)?)(?:\s*[xX×]\s*(\d+(?:\.\d+)?))?"
+    r"(?:\s*[\[\(]\s*([^\]\)]{1,24})\s*[\]\)])?"
+    r"(?:\s+([A-Za-z][A-Za-z ]*))?$", re.IGNORECASE)
+# Inch-first hardware equivalent: "FOR USE WITH 1/4in [M6]".
+_INCH_EQUIV_DESC = re.compile(
+    r"^(" + _PREFIX_RE + r")?(\d+)\s*/\s*(\d+)\s*" + _UNIT_RE +
+    r"\s*[\[\(]\s*(M\d+(?:\.\d+)?)\s*[\]\)]"
+    r"(?:\s+([A-Za-z][A-Za-z ]*))?$", re.IGNORECASE)
+# Inch thread spec with descriptor: "#4-40 LOCKING SET SCREW",
+# "1/4-20 CAP SCREW" (UNC/UNF forms bind via _THREAD_CALLOUT above).
+_INCH_THREAD_DESC = re.compile(
+    r"^(" + _PREFIX_RE + r")?(?:(\d+)\s*[xX×]\s*)?"
+    r"(#\d+\s*-\s*\d+|\d+\s*/\s*\d+\s*-\s*\d+)"
+    r"(?:\s+(UNC|UNF|UNEF|NPT|NPS))?"
+    r"(?:\s+([A-Za-z][A-Za-z ]*))?$", re.IGNORECASE)
+# Dual value + descriptor: "6.7mm [0.27in] CLEARANCE HOLE".
+_DUAL_DESC = re.compile(
+    r"^((?:\d+\s*[xX×]\s*)?[Ø⌀∅]?\s*" + _NUMS +
+    r"\s*(?:mm|in\.?|inch(?:es)?|\")?\s*"
+    r"[\[\(]\s*[Ø⌀∅]?\s*" + _NUMS +
+    r"\s*(?:mm|in\.?|inch(?:es)?|\")?\s*[\]\)])"
+    r"\s+([A-Za-z][A-Za-z ]*)$", re.IGNORECASE)
+# Bracketed secondary value + descriptor: "[0.11in] DEEP", "[1.3mm] HEX".
+_BRACKET_DESC = re.compile(
+    r"^[\[\(]\s*([Ø⌀∅]?\s*" + _NUMS + r")\s*" + _UNIT_RE + r"?\s*[\]\)]"
+    r"\s+([A-Za-z][A-Za-z ]*)$", re.IGNORECASE)
+# Explicit value + descriptor, either order: "THREADED 30mm",
+# "FOR USE WITH 1/8in DOWEL PIN", "30mm THREADED".
+_VALUE_DESC = re.compile(
+    r"^(" + _PREFIX_RE + r")?([Ø⌀∅]?\s*(?:\d+\s*/\s*\d+|" + _NUMS +
+    r"))\s*" + _UNIT_RE + r"\s+([A-Za-z][A-Za-z ]*)$", re.IGNORECASE)
+_DESC_VALUE = re.compile(
+    r"^([A-Za-z][A-Za-z ]*?)\s+([Ø⌀∅]?\s*(?:\d+\s*/\s*\d+|" + _NUMS +
+    r"))\s*" + _UNIT_RE + r"$", re.IGNORECASE)
+# Bare value + dimension descriptor (unit from sheet context):
+# "1.3 HEX", "5 DEEP" (thru/deep also bind via _HOLE_CALLOUT).
+_BARE_VALUE_DESC = re.compile(
+    r"^([Ø⌀∅]?\s*" + _NUMS + r")\s+(hex|deep|dp)$", re.IGNORECASE)
+_MONTHS = ("jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec")
+_REVISION_MON_DATE = re.compile(
+    r"^(?:[A-Za-z][A-Za-z .'-]*?\s+)?(\d{1,2})/(" + _MONTHS +
+    r")/(\d{2,4})(?:\s+[A-Za-z][A-Za-z .'-]*)?$", re.IGNORECASE)
+_SPACED_URL = re.compile(
+    r"^(?:https?://)?(?:www\.)?[\w-]+(?:\.[\w-]+)+(?:/\S*)?$",
+    re.IGNORECASE)
+
+
+def _descriptor_ok(desc: str | None) -> bool:
+    if not desc:
+        return False
+    words = re.findall(r"[A-Za-z]+", desc)
+    return bool(words) and all(w.lower() in _DESC_WORDS for w in words)
+
+
+def _desc_kind(desc: str, default: str = "hole_callout") -> str:
+    words = {w.lower() for w in re.findall(r"[A-Za-z]+", desc or "")}
+    if words & {"deep", "dp"}:
+        return "depth_callout"
+    if "hex" in words:
+        return "hex_callout"
+    if words & {"stk", "stock"}:
+        return "stock_callout"
+    if "chamfer" in words:
+        return "chamfer_callout"
+    if words & {"threaded", "thread", "tapped"}:
+        return "thread_callout"
+    return default
+
+
+def _parse_value_text(s: str) -> float | None:
+    s = re.sub(r"^[Ø⌀∅]\s*", "", s.strip())
+    m = re.fullmatch(r"(\d+)\s*/\s*(\d+)", s)
+    if m:
+        return int(m.group(1)) / int(m.group(2)) if int(m.group(2)) else None
+    tok = parse_dimension_token(s)
+    return tok["value"] if tok is not None else None
+
+
+def _classify_descriptor_callout(
+        txt: str, primary_unit: str | None) -> Dict[str, Any] | None:
+    """Bound descriptor callouts / round-3 non-geometric, or None."""
+    # Spaced-letter URL footer: "w w w . vendor . com".
+    compact = re.sub(r"\s+", "", txt)
+    if _SPACED_URL.match(compact) and (
+            compact.lower().startswith(("www.", "http"))
+            or re.search(r"\.(?:com|org|net|io|co|info|biz)(?:/|$)",
+                         compact, re.IGNORECASE)):
+        return {"category": "catalog_meta",
+                "reason": f"Vendor URL footer: {compact}."}
+    # Revision-table initials + DD/MON/YY date: "AV 22/AUG/13",
+    # "REDRAWN CG 08/SEP/14".
+    m = _REVISION_MON_DATE.match(txt)
+    if m and 1 <= int(m.group(1)) <= 31:
+        return {"category": "revision_table",
+                "reason": "Revision-table date / initials entry."}
+    # Places: "8 PLACES", "3 PLACES (INDICATED BY 'X')".
+    m = _PLACES.match(txt)
+    if m:
+        return _bound(
+            "places_callout",
+            f"Quantity places callout: {m.group(1)} places"
+            + (f" ({m.group(2)})" if m.group(2) else "") + ".",
+            quantity=int(m.group(1)))
+    # Centerline: "CL" / "CL 0.98in".
+    if _CENTERLINE.match(txt):
+        return _bound("centerline_callout",
+                      "Centerline symbol/label (no dimension value).")
+    m = _CENTERLINE_DIM.match(txt)
+    if m:
+        val_s = m.group(1) or m.group(3)
+        unit = normalize_unit(m.group(2) or m.group(4))
+        val = _parse_value_text(val_s)
+        if val is not None and unit:
+            return _bound(
+                "centerline_callout",
+                f"Centerline dimension: {val:g} {unit} from centerline.",
+                value_mm=_value_mm(val, unit), nominal=val, unit=unit)
+    # Chamfer: "2X 10.0 X 45" / "10 X 45°" / "10 X 45 CHAMFER".
+    # Qty prefix, degree mark or the word CHAMFER is required so a
+    # plain "100 X 60" rectangle size never binds as a chamfer.
+    m = _CHAMFER.match(txt)
+    if m and (m.group(1) or m.group(5) or m.group(6)):
+        nominal, angle = float(m.group(2)), float(m.group(4))
+        if 0 < angle < 90 and nominal > 0:
+            unit = normalize_unit(m.group(3)) or primary_unit
+            return _bound(
+                "chamfer_callout",
+                f"Chamfer callout: {nominal:g} "
+                f"{unit or '(unit unresolved)'} x {angle:g}°"
+                + (f", quantity {m.group(1)}" if m.group(1) else "") + ".",
+                value_mm=_value_mm(nominal, unit), nominal=nominal,
+                unit=unit, angle_deg=angle,
+                quantity=int(m.group(1)) if m.group(1) else None)
+    # Stock thickness: "4.763 STK" / "STK 4.763".
+    m = _STOCK.match(txt)
+    if m:
+        val = float(m.group(1) or m.group(3))
+        unit = normalize_unit(m.group(2) or m.group(4)) or primary_unit
+        return _bound(
+            "stock_callout",
+            f"Stock thickness callout: {val:g} "
+            f"{unit or '(unit unresolved)'}.",
+            value_mm=_value_mm(val, unit), nominal=val, unit=unit)
+    # Metric thread + descriptor / prefix / alternate equivalent.
+    m = _METRIC_THREAD_DESC.match(txt)
+    if m and (m.group(1) or m.group(5) or _descriptor_ok(m.group(6))) \
+            and (not m.group(6) or _descriptor_ok(m.group(6))):
+        size = float(m.group(3))
+        desc = (m.group(6) or "").strip()
+        return _bound(
+            "thread_callout",
+            f"Metric thread callout: M{size:g}"
+            + (f" x {float(m.group(4)):g}" if m.group(4) else "")
+            + (f" [{m.group(5).strip()}]" if m.group(5) else "")
+            + (f" {desc}" if desc else "") + ".",
+            value_mm=size, nominal=size, unit="mm",
+            pitch=float(m.group(4)) if m.group(4) else None,
+            quantity=int(m.group(2)) if m.group(2) else None,
+            descriptor=desc or None,
+            secondary_thread=m.group(5).strip() if m.group(5) else None)
+    # Inch-first hardware equivalent: "FOR USE WITH 1/4in [M6]".
+    m = _INCH_EQUIV_DESC.match(txt)
+    if m and (not m.group(6) or _descriptor_ok(m.group(6))):
+        val = int(m.group(2)) / int(m.group(3))
+        unit = normalize_unit(m.group(4)) or "in"
+        return _bound(
+            "thread_callout",
+            f"Hardware equivalent callout: {m.group(2)}/{m.group(3)} "
+            f"{unit} [{m.group(5)}]"
+            + (f" {m.group(6).strip()}" if m.group(6) else "") + ".",
+            value_mm=_value_mm(val, unit), nominal=val, unit=unit,
+            descriptor=(m.group(6) or "").strip() or None,
+            secondary_thread=m.group(5))
+    # Inch thread + descriptor: "#4-40 LOCKING SET SCREW".
+    m = _INCH_THREAD_DESC.match(txt)
+    if m and (m.group(1) or m.group(4) or _descriptor_ok(m.group(5))) \
+            and (not m.group(5) or _descriptor_ok(m.group(5))):
+        desc = (m.group(5) or "").strip()
+        return _bound(
+            "thread_callout",
+            f"Inch thread callout: {m.group(3)}"
+            + (f" {m.group(4)}" if m.group(4) else "")
+            + (f" {desc}" if desc else "") + ".",
+            unit="in", thread=m.group(3).replace(" ", ""),
+            quantity=int(m.group(2)) if m.group(2) else None,
+            descriptor=desc or None)
+    # Dual value + descriptor: "6.7mm [0.27in] CLEARANCE HOLE".
+    m = _DUAL_DESC.match(txt)
+    if m and _descriptor_ok(m.group(2)):
+        dual = parse_dual_dimension(m.group(1), primary_unit=primary_unit)
+        if dual is not None:
+            desc = m.group(2).strip()
+            kind = _desc_kind(desc, default="dual_unit_dimension")
+            return _bound(
+                kind,
+                f"Dual-unit {desc.lower()} callout: primary "
+                f"{dual['primary_text']} {dual['primary_unit']}, "
+                f"secondary {dual['secondary_text']} "
+                f"{dual['secondary_unit']} validated within rounding "
+                f"(error {dual['rounding_error_mm']:.3f} mm).",
+                value_mm=dual["value_mm"], dual=dual, descriptor=desc,
+                nominal=dual["primary_value"], unit=dual["primary_unit"],
+                secondary_value=dual["secondary_value"],
+                secondary_unit=dual["secondary_unit"],
+                diameter_mm=(dual["value_mm"] if (
+                    dual.get("symbol") in ("Ø", "⌀", "∅")
+                    or {"hole", "holes", "aperture", "bore"}
+                    & {w.lower() for w in re.findall(r"[A-Za-z]+", desc)})
+                    else None),
+                depth_mm=(dual["value_mm"]
+                          if kind == "depth_callout" else None),
+                thru="thru" in desc.lower()
+                or "through" in desc.lower())
+    # Bracketed secondary value + descriptor: "[0.11in] DEEP".
+    # The bracket marks the secondary unit; the primary partner was
+    # consumed by the dimension parser. Value recorded, not dropped.
+    m = _BRACKET_DESC.match(txt)
+    if m and _descriptor_ok(m.group(3)):
+        val = _parse_value_text(m.group(1))
+        unit = normalize_unit(m.group(2))
+        if unit is None and primary_unit in ("mm", "in"):
+            unit = "in" if primary_unit == "mm" else "mm"
+        if val is not None:
+            desc = m.group(3).strip()
+            return _bound(
+                _desc_kind(desc),
+                f"Bracketed secondary {desc.lower()} callout: {val:g} "
+                f"{unit or '(unit unresolved)'} (primary partner not "
+                f"in remaining callouts).",
+                value_mm=_value_mm(val, unit), nominal=val, unit=unit,
+                descriptor=desc, bracketed=True,
+                depth_mm=(_value_mm(val, unit)
+                          if _desc_kind(desc) == "depth_callout" else None),
+                diameter_mm=(_value_mm(val, unit)
+                             if "Ø" in m.group(1) or "⌀" in m.group(1)
+                             else None))
+    # Explicit value + descriptor: "FOR USE WITH 1/8in DOWEL PIN".
+    m = _VALUE_DESC.match(txt)
+    if m and _descriptor_ok(m.group(4)):
+        val = _parse_value_text(m.group(2))
+        unit = normalize_unit(m.group(3))
+        if val is not None and unit:
+            desc = m.group(4).strip()
+            return _bound(
+                _desc_kind(desc),
+                f"{desc.title()} callout: {val:g} {unit}.",
+                value_mm=_value_mm(val, unit), nominal=val, unit=unit,
+                descriptor=desc)
+    # Descriptor + explicit value: "THREADED 30mm".
+    m = _DESC_VALUE.match(txt)
+    if m and _descriptor_ok(m.group(1)):
+        val = _parse_value_text(m.group(2))
+        unit = normalize_unit(m.group(3))
+        if val is not None and unit:
+            desc = m.group(1).strip()
+            return _bound(
+                _desc_kind(desc),
+                f"{desc.title()} callout: {val:g} {unit}.",
+                value_mm=_value_mm(val, unit), nominal=val, unit=unit,
+                descriptor=desc)
+    # Bare value + hex/depth descriptor: "1.3 HEX".
+    m = _BARE_VALUE_DESC.match(txt)
+    if m:
+        val = _parse_value_text(m.group(1))
+        if val is not None:
+            desc = m.group(2).strip()
+            return _bound(
+                _desc_kind(desc),
+                f"{desc.title()} callout: {val:g} "
+                f"{primary_unit or '(unit unresolved)'}.",
+                value_mm=_value_mm(val, primary_unit), nominal=val,
+                unit=primary_unit, descriptor=desc)
+    return None
+
+
+def _leading_value(txt: str) -> tuple[float, int] | None:
+    m = _LEADING_VALUE.match(txt)
+    if not m:
+        return None
+    s = m.group(1)
+    return float(s), (len(s.split(".", 1)[1]) if "." in s else 0)
+
+
 _EXCLUDED_KIND_CATEGORY = {
     "dense_table": "spec_table_cell",
     "revision_table": "revision_table",
@@ -605,46 +1344,387 @@ _EXCLUDED_KIND_CATEGORY = {
 def classify_remaining_callouts(
     remaining_callouts: List[Dict[str, Any]],
     excluded_boxes: List[Dict[str, Any]] | None = None,
+    unit_context: Dict[str, Any] | str | None = None,
 ) -> Dict[str, Any]:
-    """Classify every non-parsed text element into `non_geometric_callouts` vs `unclassified_callouts`.
+    """Classify every non-parsed text element.
 
-    Anything unclassifiable lands in `unclassified_callouts` and BLOCKS `VERIFIED`!
+    Returns `non_geometric_callouts` vs `unclassified_callouts`
+    (BLOCKING), plus `bound_callouts` when Phase 12 binding evidence
+    identifies dimensional callouts (dual-unit pairs, explicit-suffix,
+    limit/fit/tolerance/hole/thread/qty/angle dims). Bound entries are
+    also mirrored into `non_geometric_callouts` under their bound
+    category so existing reports show them; the key is omitted when
+    empty for backward compatibility.
 
-    Phase 11: `excluded_boxes` is now honoured (it was accepted but
-    ignored) — unclassified text inside a dense-table / revision / BOM /
-    title / general-notes box is recorded under that category, and dense
-    aligned table grids are detected from callout positions. Protected
-    dimensional callouts stay blocking in both paths (dense-table boxes
-    excepted: their cells bind via variant selection).
+    `unit_context` (detect_unit_context result or 'mm'/'in') names the
+    sheet primary unit for dual binding; when omitted it is inferred
+    from the remaining callout texts themselves. Anything genuinely
+    unbound lands in `unclassified_callouts` and BLOCKS `VERIFIED`!
     """
     entries: List[Dict[str, Any]] = []
     for c in remaining_callouts or []:
         if isinstance(c, dict):
             txt = str(c.get("text") or "").strip()
             bbox = c.get("bbox")
+            evidence = c.get("bound_evidence")
         else:
             txt = str(c or "").strip()
             bbox = None
-        if not txt:
+            evidence = None
+        if txt:
+            entries.append({"text": txt, "bbox": bbox,
+                            "category": None, "reason": None, "bound": None,
+                            "bound_evidence": evidence
+                            if isinstance(evidence, dict) else None})
+
+    # Sheet unit context: caller-supplied, else inferred from the
+    # remaining texts (declarations often survive into remaining).
+    if isinstance(unit_context, dict):
+        primary_unit = normalize_unit(unit_context.get("unit"))
+        dual_declared = bool(unit_context.get("dual"))
+    elif isinstance(unit_context, str):
+        primary_unit, dual_declared = normalize_unit(unit_context), False
+    else:
+        ctx = detect_unit_context([e["text"] for e in entries])
+        primary_unit, dual_declared = ctx.get("unit"), bool(ctx.get("dual"))
+
+    bound_callouts: List[Dict[str, Any]] = []
+
+    def mark(i: int, bound: Dict[str, Any]) -> None:
+        e = entries[i]
+        e["category"] = bound["category"]
+        e["reason"] = bound["reason"]
+        if "kind" in bound:  # dimensional: record structured binding
+            e["bound"] = bound
+            rec = {"text": e["text"], "bbox": e["bbox"]}
+            rec.update({k: v for k, v in bound.items() if k != "category"})
+            bound_callouts.append(rec)
+
+    tol_table_context = sum(
+        1 for e in entries
+        if re.match(r"^(?:[<>]=?\s*)?" + _NUMS + r"\s*[-–]\s*" + _NUMS +
+                    r"(?:\s*±\s*" + _NUMS + r")+", e["text"])) >= 2
+
+    # Phase 12 round 4a: parser bound-single evidence (dual secondary /
+    # limit partner / exact duplicate of a parsed dimension, value +
+    # position verified in dim_line_parser) binds directly.
+    for i, e in enumerate(entries):
+        ev = e.get("bound_evidence")
+        if ev and ev.get("kind") and ev.get("reason"):
+            mark(i, _bound(str(ev["kind"]), str(ev["reason"]),
+                           **{k: v for k, v in ev.items()
+                              if k not in ("kind", "reason")}))
+
+    # Phase 12 round 4b: section cutting-plane markers. A lone letter
+    # that a section label on the same sheet names ("SECTION X-X")
+    # is a section marker, not a dimension symbol.
+    section_letters = set()
+    for e in entries:
+        for m in re.finditer(r"\b([A-Z])\s*[-–]\s*\1\b", e["text"]):
+            section_letters.add(m.group(1))
+    if section_letters:
+        for e in entries:
+            if e["category"] is None and e["text"] in section_letters:
+                e["category"] = "view_label"
+                e["reason"] = (
+                    f"Section cutting-plane marker '{e['text']}' "
+                    f"(section {e['text']}-{e['text']} labelled on "
+                    f"sheet); non-geometric.")
+
+    # Phase 12a: spatial dual-unit pairs (stacked/adjacent tokens).
+    dual_pairs = bind_dual_unit_pairs(entries, primary_unit=primary_unit)
+    for pair in dual_pairs:
+        bound = _bound(
+            "dual_unit_dimension",
+            f"Dual-unit dimension (stacked/adjacent tokens): primary "
+            f"{pair['primary_text']} {pair['primary_unit']} "
+            f"({pair['primary_source']}), secondary "
+            f"{pair['secondary_text']} {pair['secondary_unit']} validated "
+            f"within rounding (error {pair['rounding_error_mm']:.3f} mm).",
+            value_mm=pair["value_mm"], dual=pair,
+            nominal=pair["primary_value"], unit=pair["primary_unit"],
+            secondary_value=pair["secondary_value"],
+            secondary_unit=pair["secondary_unit"],
+            diameter_mm=(pair["value_mm"]
+                         if pair.get("symbol") in ("Ø", "⌀", "∅") else None),
+            quantity=pair.get("quantity"),
+            texts=pair["texts"])
+        for i in pair["indexes"]:
+            mark(i, bound)
+    # Merged explicit rows paired token-wise:
+    # "6.0mm 13.0mm" over "0.24in 0.51in".
+    for i, ea in enumerate(entries):
+        if ea["category"] is not None:
             continue
-        matched_cat = None
-        matched_reason = None
-        for cat, pat, reason in _RULES:
-            if pat.search(txt):
-                matched_cat = cat
-                matched_reason = reason
+        ta = [parse_dimension_token(p) for p in ea["text"].split()]
+        if len(ta) < 2 or not all(t and t["unit"] for t in ta):
+            continue
+        ba = _valid_bbox(ea.get("bbox"))
+        if ba is None:
+            continue
+        for j, eb in enumerate(entries):
+            if j == i or eb["category"] is not None:
+                continue
+            tb = [parse_dimension_token(p) for p in eb["text"].split()]
+            bb = _valid_bbox(eb.get("bbox"))
+            if len(tb) != len(ta) or bb is None \
+                    or not all(t and t["unit"] for t in tb) \
+                    or not tokens_adjacent(ba, bb):
+                continue
+            pairs = [validate_dual_pair(x["text"], y["text"],
+                                        primary_unit=primary_unit)
+                     for x, y in zip(ta, tb) if x and y]
+            if all(p is not None for p in pairs):
+                bound = _bound(
+                    "dual_unit_dimension",
+                    "Dual-unit dimensions (merged explicit rows): " +
+                    "; ".join(
+                        f"{p['primary_text']} {p['primary_unit']} / "
+                        f"{p['secondary_text']} {p['secondary_unit']}"
+                        for p in pairs if p) + ".",
+                    value_mm=None, duals=pairs,
+                    texts=[ea["text"], eb["text"]])
+                mark(i, bound)
+                mark(j, bound)
+                dual_pairs.append({"indexes": [i, j], "duals": pairs})
                 break
-        if matched_cat is None:
-            # Phase 9/11: datasheet prose / compliance / marketing /
-            # spec-table / catalog metadata. Dimensional tokens return
-            # None here and stay unclassified (blocking).
-            prose = _classify_datasheet_prose(txt)
+
+    # Phase 12b: single-callout binding evidence.
+    for i, e in enumerate(entries):
+        if e["category"] is not None:
+            continue
+        bound = _classify_bound_single(e["text"], primary_unit,
+                                       tol_table_context)
+        if bound is not None:
+            # Thread pitch fragment ("X 0.4 THRU"): fill nominal/qty
+            # from a nearby M-size head ("2X M2" on the same baseline
+            # or just above/below) when one survives in remaining.
+            if bound.get("fragment") and bound.get("pitch"):
+                ba = _valid_bbox(e.get("bbox"))
+                best = None
+                for j, eb in enumerate(entries):
+                    if j == i:
+                        continue
+                    mm = re.search(
+                        r"(?:(\d+)\s*[xX×]\s*)?\bM(\d+(?:\.\d+)?)\b",
+                        eb["text"])
+                    if not mm:
+                        continue
+                    bb = _valid_bbox(eb.get("bbox"))
+                    if ba is not None and bb is not None:
+                        dx = max(bb[0] - ba[2], ba[0] - bb[2], 0.0)
+                        dy = abs(0.5 * (ba[1] + ba[3])
+                                 - 0.5 * (bb[1] + bb[3]))
+                        if dx > 90.0 or dy > 30.0:
+                            continue
+                        dist = dx + dy
+                    else:
+                        dist = 0.0
+                    if best is None or dist < best[0]:
+                        best = (dist, mm, eb["text"])
+                if best is not None:
+                    _d, mm, _ctx = best
+                    _size = float(mm.group(2))
+                    bound.update(
+                        nominal=_size, value_mm=_size,
+                        diameter_mm=_size,
+                        quantity=(int(mm.group(1))
+                                  if mm.group(1) else None),
+                        context_text=_ctx)
+                    bound["reason"] = (
+                        f"Thread callout fragment: M{_size:g} x "
+                        f"{bound['pitch']:g} THRU (M-size head "
+                        f"'{_ctx}' nearby; pitch fragment "
+                        f"'{e['text']}').")
+            mark(i, bound)
+
+    # Phase 12b2: adjacent explicit + bracketed-secondary descriptor
+    # pair on one baseline ("2.67mm" + "[0.11in] DEEP",
+    # "5.7mm" + "[0.23in] DEEP") is ONE dual dimension split by the
+    # line merger, not two features. Both entries stay bound/visible;
+    # roles + partner links let reconciliation count it once.
+    for a in bound_callouts:
+        if a.get("kind") != "explicit_unit_dimension":
+            continue
+        ba = _valid_bbox(a.get("bbox"))
+        if ba is None or a.get("value_mm") is None:
+            continue
+        for b in bound_callouts:
+            if b is a or not b.get("bracketed") \
+                    or b.get("value_mm") is None:
+                continue
+            bb = _valid_bbox(b.get("bbox"))
+            if bb is None or b.get("unit") == a.get("unit"):
+                continue
+            gap = max(bb[0] - ba[2], ba[0] - bb[2])
+            dy = abs(0.5 * (ba[1] + ba[3]) - 0.5 * (bb[1] + bb[3]))
+            if gap > 12.0 or dy > max(4.0, 0.6 * (ba[3] - ba[1])):
+                continue
+            if abs(a["value_mm"] - b["value_mm"]) > max(
+                    0.16, 0.03 * max(a["value_mm"], b["value_mm"])):
+                continue
+            a.update(dual_role="primary", dual_partner_text=b["text"],
+                     secondary_value=b.get("nominal"),
+                     secondary_unit=b.get("unit"),
+                     descriptor=b.get("descriptor"),
+                     depth_mm=(a["value_mm"] if b.get("kind")
+                               == "depth_callout" else a.get("depth_mm")))
+            b.update(dual_role="secondary", dual_partner_text=a["text"],
+                     primary_value=a.get("nominal"),
+                     primary_unit=a.get("unit"))
+            break
+
+    # Phase 12c: limit pairs — tight stacked values within 5% are
+    # max/min limit dimensions. Partner may be a bare token or a bound
+    # hole/qty callout carrying the other limit as its leading value.
+    for i, e in enumerate(entries):
+        if e["category"] is not None:
+            continue
+        tok = parse_dimension_token(e["text"])
+        ba = _valid_bbox(e.get("bbox"))
+        if tok is None or ba is None or tok["unit"] or tok["value"] <= 0 \
+                or tok["quantity"] is not None:
+            continue
+        best = None
+        for j, eb in enumerate(entries):
+            if j == i:
+                continue
+            bb = _valid_bbox(eb.get("bbox"))
+            if bb is None:
+                continue
+            # Stacked and centre-aligned (limit dims print one above
+            # the other); a side-by-side series of position dims with
+            # similar values must never bind as limits.
+            acx, bcx = 0.5 * (ba[0] + ba[2]), 0.5 * (bb[0] + bb[2])
+            align = min(abs(acx - bcx), abs(ba[0] - bb[0]), abs(ba[2] - bb[2]))
+            if align > max(6.0, 0.25 * min(ba[2] - ba[0], bb[2] - bb[0])):
+                continue
+            if not tokens_adjacent(ba, bb):
+                continue
+            _pt = parse_dimension_token(eb["text"])
+            if not (_pt is not None and _pt["quantity"] is None) and not (
+                    _HOLE_CALLOUT.match(eb["text"])
+                    or _QTY_SUFFIX.match(eb["text"])):
+                continue
+            lv = _leading_value(eb["text"])
+            if lv is None or lv[1] != tok["decimals"] or lv[0] <= 0:
+                continue
+            rel = abs(tok["value"] - lv[0]) / max(tok["value"], lv[0])
+            if 0 < rel <= 0.05 and (best is None or rel < best[0]):
+                best = (rel, j, lv[0])
+        if best is not None:
+            _rel, j, other = best
+            hi, lo = max(tok["value"], other), min(tok["value"], other)
+            bound = _bound(
+                "limit_dimension",
+                f"Limit dimension pair: {hi:g} / {lo:g} "
+                f"{primary_unit or '(unit unresolved)'} (stacked max/min "
+                f"limits, partner '{entries[j]['text']}').",
+                value_mm=_value_mm(hi, primary_unit),
+                nominal=hi, limit_min=lo, limit_max=hi,
+                unit=primary_unit, texts=[e["text"], entries[j]["text"]])
+            mark(i, bound)
+            if entries[j]["category"] is None:
+                mark(j, bound)
+
+    # Phase 12d: dual-sheet singles. With >=2 validated dual pairs the
+    # sheet's printed-format convention is established; a bare token
+    # matching exactly one side's format binds in that unit (partner
+    # consumed by the dimension parser). Ambiguous formats stay blocking.
+    fmt: Dict[str, set] = {"mm": set(), "in": set()}
+    for pair in dual_pairs:
+        for d in ([pair] if "primary_text" in pair else pair.get("duals") or []):
+            for side in ("primary", "secondary"):
+                t = parse_dimension_token(d[f"{side}_text"])
+                if t is not None:
+                    fmt[d[f"{side}_unit"]].add(t["decimals"])
+    if len(dual_pairs) >= 2 and fmt["mm"] and fmt["in"]:
+        for i, e in enumerate(entries):
+            if e["category"] is not None:
+                continue
+            tok = parse_dimension_token(e["text"])
+            if tok is None or tok["unit"] or tok["value"] <= 0:
+                continue
+            key = tok["decimals"]
+            in_mm, in_in = key in fmt["mm"], key in fmt["in"]
+            if in_mm == in_in:
+                continue
+            unit = "mm" if in_mm else "in"
+            mark(i, _bound(
+                "dual_unit_dimension",
+                f"Dual-sheet dimension: {e['text']} {unit} (printed format "
+                f"matches the {unit} side of {len(dual_pairs)} validated "
+                f"dual pairs; partner not in remaining callouts).",
+                value_mm=_value_mm(tok["value"], unit),
+                nominal=tok["value"], unit=unit))
+
+    # Phase 13: superscript ISO fit class split from its nominal by
+    # text extraction ("4" + raised "B13" = 4 B13 slot width). The
+    # bare-fit rule above only accepts common letters/grades (H9, h11)
+    # so symbol tokens like D1 stay blocking; a wider letter/grade
+    # binds ONLY with spatial evidence — immediately right of a bare
+    # numeric nominal, raised like a superscript — plus fit context
+    # elsewhere on the sheet (another fit designation) or a clear
+    # superscript raise. Alone, "B13" remains unclassified.
+    _iso_fit_letters = set("ABCDEFGHJNPSTUVWXYZabcdefghjnpstuvwxyz")
+    _fit_context = sum(
+        1 for e in entries
+        if _FIT_DIM.match(e["text"])
+        or (lambda m: bool(m) and m.group(1) in _iso_fit_letters
+            and 4 <= int(m.group(2)) <= 18)(_FIT_BARE.match(e["text"])))
+    for i, e in enumerate(entries):
+        if e["category"] is not None:
+            continue
+        m = _FIT_BARE.match(e["text"])
+        if not m or m.group(1) not in _iso_fit_letters \
+                or not (4 <= int(m.group(2)) <= 18):
+            continue
+        ba = _valid_bbox(e.get("bbox"))
+        if ba is None:
+            continue
+        for j, eb in enumerate(entries):
+            if j == i or eb["category"] is not None:
+                continue
+            tok = parse_dimension_token(eb["text"])
+            bb = _valid_bbox(eb.get("bbox"))
+            if tok is None or tok["unit"] or tok["value"] <= 0 \
+                    or bb is None:
+                continue
+            gap_x = ba[0] - bb[2]
+            h_nom = max(bb[3] - bb[1], 1.0)
+            raise_pt = bb[1] - ba[1]  # superscript: fit sits higher
+            if not (-2.0 <= gap_x <= 14.0):
+                continue
+            if ba[3] > bb[3] + 2.0 or raise_pt < -0.2 * h_nom:
+                continue
+            if _fit_context < 2 and raise_pt < 0.35 * h_nom:
+                continue
+            bound = _bound(
+                "fit_dimension",
+                f"Fit dimension: nominal {tok['value']:g} "
+                f"{primary_unit or '(unit unresolved)'} fit class "
+                f"{e['text']} (superscript fit token adjacent to its "
+                f"nominal '{eb['text']}'; {_fit_context} fit "
+                f"designation(s) on sheet).",
+                value_mm=_value_mm(tok["value"], primary_unit),
+                nominal=tok["value"], fit=e["text"],
+                unit=primary_unit, texts=[eb["text"], e["text"]])
+            mark(i, bound)
+            mark(j, bound)
+            break
+
+    # Existing rules + Phase 9/11 prose for everything still unmarked.
+    for e in entries:
+        if e["category"] is not None:
+            continue
+        for cat, pat, reason in _RULES:
+            if pat.search(e["text"]):
+                e["category"], e["reason"] = cat, reason
+                break
+        if e["category"] is None:
+            prose = _classify_datasheet_prose(e["text"])
             if prose is not None:
-                matched_cat, matched_reason = prose
-        entries.append({
-            "text": txt, "bbox": bbox,
-            "category": matched_cat, "reason": matched_reason,
-        })
+                e["category"], e["reason"] = prose
 
     # Spatial pass over still-unclassified entries.
     table_cells = _dense_table_cell_indexes(entries)
@@ -678,6 +1758,28 @@ def classify_remaining_callouts(
                 "variant/spec selection, not a drawing dimension label."
             )
 
+    # Safety: a protected dimension-shaped callout (explicit unit, Ø/R,
+    # fit, tolerance) sitting inside a spatially-detected dense
+    # spec-table grid must not be silently bound as a drawing dimension
+    # either — inside a table it is a spec/variant value, and binding
+    # it would let a coincidental value match reconcile it away.
+    # Demote to unclassified (blocking). Ranges/lists/bare spec values
+    # keep their spec_table_cell classification above. (An excluded
+    # dense_table *box* is segmenter-detected table evidence and keeps
+    # its existing honoured behaviour in the spatial pass above.)
+    for i, e in enumerate(entries):
+        if e["bound"] is None or not _PROTECTED_DIM.search(e["text"]):
+            continue
+        if i not in table_cells:
+            continue
+        e["category"] = None
+        e["reason"] = None
+        e["bound"] = None
+        for k, rec in enumerate(bound_callouts):
+            if rec.get("text") == e["text"] and rec.get("bbox") == e["bbox"]:
+                del bound_callouts[k]
+                break
+
     non_geo: List[Dict[str, Any]] = []
     unclassified: List[Dict[str, Any]] = []
     for e in entries:
@@ -696,7 +1798,10 @@ def classify_remaining_callouts(
                 "bbox": e["bbox"],
             })
 
-    return {
+    result: Dict[str, Any] = {
         "non_geometric_callouts": non_geo,
         "unclassified_callouts": unclassified,
     }
+    if bound_callouts:
+        result["bound_callouts"] = bound_callouts
+    return result

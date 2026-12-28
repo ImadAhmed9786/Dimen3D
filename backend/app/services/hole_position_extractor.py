@@ -10,6 +10,10 @@ Phase 3 rules (ZERO `hole_margin` proportion guessing!):
     -> NEEDS CLARIFICATION naming the hole and both values (never silently averaged).
   - Pattern inference (`source="pattern-inferred"`) is recorded ONLY when explicit quantity prefix,
     equal diameters, and symmetric detected centers all agree within tolerance.
+  - Phase 12 counting only: concentric/duplicate circles at one center count as ONE hole
+    feature (all diameters recorded); envelope/mostly-outside circles are excluded; the
+    quantity cross-check compares distinct centers and still reports any genuine mismatch.
+    The ±0.5% scale gate and ±0.1 mm position cross-check are unchanged.
 """
 from __future__ import annotations
 
@@ -26,10 +30,21 @@ logger = logging.getLogger(__name__)
 SCALE_RESIDUAL_MAX_REL = 0.005  # ±0.5% independent X/Y scale agreement
 POSITION_CALLOUT_TOL_MM = 0.1   # ±0.1 mm callout cross-check tolerance
 SYMMETRY_TOL_MM = 0.75          # tolerance for labeling equal symmetric measured holes as pattern-inferred
+# Phase 12 (counting/clustering correctness ONLY; the ±0.5% scale gate and the
+# ±0.1 mm position cross-check above are untouched): concentric circles
+# (counterbore / spotface / thread / pitch circle) and exact duplicate circles
+# at one center are ONE hole feature, not one hole per drawn circle.
+CONCENTRIC_CENTER_TOL_PX = 3.0  # centers closer than this (or 15% of the smaller diameter) are one feature
 
 
 def _dedup_circles(circles: List[Dict[str, Any]], min_dist_px: float = 6.0) -> List[Dict[str, Any]]:
-    """Collapse inner/outer stroke-border duplicate contours of the same physical circle."""
+    """Collapse inner/outer stroke-border duplicate contours of the same physical circle.
+
+    Phase 12: only near-equal diameters collapse here. A concentric circle of a
+    clearly different diameter (counterbore/spotface/thread) is kept separate
+    so `_cluster_hole_circles` can record it as one feature with multiple
+    diameters instead of averaging it into a fictitious diameter.
+    """
     kept: List[Dict[str, Any]] = []
     # Group nearby centers and average their stroke radii so ink thickness cancels out cleanly!
     groups: List[List[Dict[str, Any]]] = []
@@ -38,7 +53,9 @@ def _dedup_circles(circles: List[Dict[str, Any]], min_dist_px: float = 6.0) -> L
         for g in groups:
             cx0 = sum(x["cx"] for x in g) / len(g)
             cy0 = sum(x["cy"] for x in g) / len(g)
-            if math.hypot(c["cx"] - cx0, c["cy"] - cy0) < max(min_dist_px, g[0]["radius"] * 0.45):
+            d0 = sum(x["diameter"] for x in g) / len(g)
+            same_diameter = abs(c["diameter"] - d0) <= max(5.0, 0.25 * min(c["diameter"], d0))
+            if same_diameter and math.hypot(c["cx"] - cx0, c["cy"] - cy0) < max(min_dist_px, g[0]["radius"] * 0.45):
                 g.append(c)
                 placed = True
                 break
@@ -53,6 +70,85 @@ def _dedup_circles(circles: List[Dict[str, Any]], min_dist_px: float = 6.0) -> L
             "source": g[0].get("source", "raster-measured"),
         })
     return kept
+
+
+def _cluster_hole_circles(
+    circles: List[Dict[str, Any]],
+    expected_diameter_px: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """Cluster detected circles into distinct hole features by center (Phase 12).
+
+    Circles sharing a center — exact duplicates, counterbore/spotface/thread
+    concentric circles, pitch circles — are ONE hole feature carrying every
+    distinct diameter found at that center. The representative diameter is the
+    one matching the explicit callout diameter when known, otherwise the
+    smallest (the through hole). Centers farther apart than the tolerance stay
+    separate features, so a genuine count mismatch is never suppressed: the
+    tolerance is capped well below one diameter, and two distinct
+    non-overlapping holes cannot have centers that close.
+    """
+    clusters: List[List[Dict[str, Any]]] = []
+    for c in circles:
+        d_c = float(c.get("diameter") or 2.0 * float(c.get("radius") or 0.0))
+        placed = False
+        for cl in clusters:
+            cx0 = sum(float(x["cx"]) for x in cl) / len(cl)
+            cy0 = sum(float(x["cy"]) for x in cl) / len(cl)
+            d_min = min(float(x.get("diameter") or 2.0 * float(x.get("radius") or 0.0)) for x in cl)
+            tol = max(CONCENTRIC_CENTER_TOL_PX, 0.15 * min(d_c, d_min))
+            if math.hypot(float(c["cx"]) - cx0, float(c["cy"]) - cy0) <= tol:
+                cl.append(c)
+                placed = True
+                break
+        if not placed:
+            clusters.append([c])
+
+    features: List[Dict[str, Any]] = []
+    for cl in clusters:
+        # Band near-equal diameters (exact duplicates / stroke borders) into one
+        # averaged diameter; clearly different diameters stay distinct bands.
+        bands: List[List[float]] = []
+        for d in sorted(float(x.get("diameter") or 2.0 * float(x.get("radius") or 0.0)) for x in cl):
+            if bands and d - (sum(bands[-1]) / len(bands[-1])) <= max(4.0, 0.20 * (sum(bands[-1]) / len(bands[-1]))):
+                bands[-1].append(d)
+            else:
+                bands.append([d])
+        diameters = [sum(b) / len(b) for b in bands]
+        if expected_diameter_px and expected_diameter_px > 0:
+            rep_d = min(diameters, key=lambda d: abs(d - expected_diameter_px))
+        else:
+            rep_d = diameters[0]
+        features.append({
+            "cx": sum(float(x["cx"]) for x in cl) / len(cl),
+            "cy": sum(float(x["cy"]) for x in cl) / len(cl),
+            "radius": rep_d / 2.0,
+            "diameter": rep_d,
+            "concentric_diameters_px": diameters,
+            "circle_count": len(cl),
+            "source": cl[0].get("source", "raster-measured"),
+        })
+    return features
+
+
+def _circle_inside_view(c: Dict[str, Any], top_r: Dict[str, float]) -> bool:
+    """True when a circle can be a hole in this view (Phase 12 counting only).
+
+    Excludes the view envelope itself (a circle spanning the whole view is the
+    outer boundary, not a hole) and circles mostly outside the view rectangle
+    (geometry belonging to an adjacent/iso view). A real hole lies inside the
+    material, so only a generous overflow beyond the envelope is excluded.
+    """
+    d = float(c.get("diameter") or 2.0 * float(c.get("radius") or 0.0))
+    if d >= 0.97 * min(top_r["w"], top_r["h"]):
+        return False
+    r = d / 2.0
+    overflow = max(
+        top_r["x"] - (float(c["cx"]) - r),
+        (float(c["cx"]) + r) - (top_r["x"] + top_r["w"]),
+        top_r["y"] - (float(c["cy"]) - r),
+        (float(c["cy"]) + r) - (top_r["y"] + top_r["h"]),
+    )
+    return overflow <= max(4.0, 0.35 * r)
 
 
 def _find_clean_ortho_rects(image_path: Path) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, float]], Tuple[int, int]]:
@@ -281,6 +377,9 @@ def extract_plate_holes_and_views(
             "view_bounds_map": {},
             "holes": [],
             "issues": ["Could not detect a clean Top-view envelope rectangle for pixel→mm hole calibration."],
+            "raw_circle_count": 0,
+            "excluded_circle_count": 0,
+            "distinct_hole_centers": 0,
         }
 
     # Build tight geometry-only view bounds map (prevents nearby OCR text from polluting CHECK_A!)
@@ -336,12 +435,22 @@ def extract_plate_holes_and_views(
         raw_circs = _detect_subpixel_holes_in_rect(image_path, top_r, expected_d_px=exp_d_px)
         src_label = "raster-measured"
 
+    # Phase 12 counting reconciliation: drop circles that cannot be holes in
+    # this view (envelope / mostly-outside adjacent-view geometry), then
+    # cluster concentric + duplicate circles into distinct hole features.
+    # The count cross-check below compares DISTINCT CENTERS to the callout.
+    raw_circle_count = len(raw_circs)
+    in_view_circs = [c for c in raw_circs if _circle_inside_view(c, top_r)]
+    excluded_circle_count = raw_circle_count - len(in_view_circs)
+    scale_avg = 0.5 * (sx + sy)
+    exp_d_px_all = (expected_hole_diameter_mm / scale_avg) if (expected_hole_diameter_mm and scale_avg > 0) else None
+    feature_circs = _cluster_hole_circles(in_view_circs, expected_diameter_px=exp_d_px_all)
+
     # Sort deterministically (top-to-bottom, left-to-right in part XY coords)
     cx_mid = top_r["cx"]
     cy_mid = top_r["cy"]
-    scale_avg = 0.5 * (sx + sy)
     measured: List[Dict[str, Any]] = []
-    for c in raw_circs:
+    for c in feature_circs:
         hx = (float(c["cx"]) - cx_mid) * sx
         hy = (cy_mid - float(c["cy"])) * sy
         d_meas = float(c["diameter"]) * scale_avg
@@ -352,15 +461,25 @@ def extract_plate_holes_and_views(
             "cy_mm": round(hy, 3),
             "diameter": d_use,
             "measured_diameter_mm": round(d_meas, 3),
+            "concentric_diameters_mm": [round(d * scale_avg, 3) for d in c.get("concentric_diameters_px", [float(c["diameter"])])],
+            "circle_count": int(c.get("circle_count", 1)),
             "source": src_label,
         })
     measured.sort(key=lambda m: (round(m["cy_mm"], 1), round(m["cx_mm"], 1)))
 
-    # Cross-check hole count against explicit quantity prefix
+    # Cross-check DISTINCT hole centers against explicit quantity prefix.
+    # Concentric/duplicate circles already counted once above; a remaining
+    # mismatch is genuine and is always reported, never suppressed.
     if expected_hole_count is not None and expected_hole_count > 0:
         if len(measured) != expected_hole_count:
+            detail = ""
+            if raw_circle_count != len(measured):
+                detail = (
+                    f" ({raw_circle_count} circle(s) clustered into {len(measured)} distinct center(s);"
+                    " concentric/duplicate circles counted once.)"
+                )
             issues.append(
-                f"Detected {len(measured)} hole(s) inside Top view, but callout specifies {expected_hole_count}×."
+                f"Detected {len(measured)} hole(s) inside Top view, but callout specifies {expected_hole_count}×.{detail}"
             )
 
     # Check if detected equal-diameter holes are symmetric when qty >= 2 (transparency label only)
@@ -387,6 +506,10 @@ def extract_plate_holes_and_views(
             "position_source": m["source"],
             "pattern_symmetric": is_sym,
             "callout_delta_mm": callout_delta,
+            # Phase 12 transparency: every diameter drawn at this center
+            # (e.g. through + counterbore) and how many circles formed it.
+            "concentric_diameters_mm": m["concentric_diameters_mm"],
+            "circle_count": m["circle_count"],
         })
 
     return {
@@ -397,4 +520,8 @@ def extract_plate_holes_and_views(
         "view_bounds_map": vb,
         "holes": holes_out,
         "issues": issues,
+        # Phase 12 counting transparency (additive keys).
+        "raw_circle_count": raw_circle_count,
+        "excluded_circle_count": excluded_circle_count,
+        "distinct_hole_centers": len(holes_out),
     }

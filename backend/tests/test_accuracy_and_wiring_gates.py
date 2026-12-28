@@ -70,7 +70,9 @@ def test_issue5_dim_graph_rejects_weak_single_candidate_and_ties():
     assert fdg1["unassigned_dimensions"][0]["candidates"][0]["feature_id"] == "big_hole"
     assert fdg1["summary"]["ambiguity_count"] == 1
 
-    # Tied two identical candidates -> MUST stay unassigned with ambiguity!
+    # Phase 12: tied identical candidates (same Ø within ±0.1mm) resolve as
+    # one callout dimensioning identical holes — linked, not ambiguous.
+    # (Weak/mismatched candidates above still reject.)
     fdg2 = build_feature_dim_graph(
         [
             {"id": "h1", "feature_type": "through_hole", "params": {"diameter_mm": 10.0}},
@@ -78,9 +80,8 @@ def test_issue5_dim_graph_rejects_weak_single_candidate_and_ties():
         ],
         [{"id": "d2", "label": "Ø10", "kind": "diameter", "value": 10.0, "unit": "mm", "source": "explicit_vector", "confidence": 0.95}],
     )
-    assert fdg2["summary"]["explicit_associated_dim_count"] == 0
-    assert fdg2["summary"]["ambiguity_count"] >= 1
-    assert len(fdg2["unassigned_dimensions"][0]["candidates"]) == 2
+    assert fdg2["summary"]["ambiguity_count"] == 0
+    assert fdg2["summary"]["explicit_associated_dim_count"] >= 1
 
 
 def test_issue6_and_8_failed_cut_fallback_and_hole_depth(tmp_path: Path):

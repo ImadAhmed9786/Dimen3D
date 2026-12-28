@@ -70,16 +70,20 @@ def test_catalog_codes_and_fragments_classify():
 
 
 def test_dimensional_tokens_still_block():
+    # Phase 12: explicit-unit / fit / quantity / angle tokens classify as
+    # BOUND dimensions (reconciled downstream; unmatched bound dims block).
+    bound = ["±0.1", "100 mm", "1 \"", "2\"", "4xØ10", "36h7", "H7", "10°"]
     dimensional = [
-        "36", "125", "651", "10-20", "100 mm", "1 \"", "2\"", "C \"",
-        "Ø10", "øT", "R5", "4xØ10", "36h7", "H7/g6", "dH7", "H7", "D1",
-        "E10", "L=120", "100 x 60", "±0.1", "D +0.2", "4-C2", "10°",
+        "36", "125", "651", "10-20", "C \"",
+        "Ø10", "øT", "R5", "H7/g6", "dH7", "D1",
+        "E10", "L=120", "100 x 60", "D +0.2", "4-C2",
         "2 x O through", "4 x øAK hole", "3\" MIN. CLEARANCE",
         "M8x1.25 pilot hole depth", "The shaft diameter is 36 mm",
         "Weight 2.5 kg", "premium D1 flange", "N", "BZ", "AP∗", "CU",
     ]
-    non_geo, unclassified = _classify(dimensional)
+    non_geo, unclassified = _classify(dimensional + bound)
     assert set(unclassified) == set(dimensional), non_geo
+    assert all(t in non_geo for t in bound), non_geo
 
 
 def test_sentence_mentioning_symbol_is_prose():

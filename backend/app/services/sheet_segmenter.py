@@ -31,7 +31,12 @@ _TITLE_KW_RE = re.compile(
     r"\b(dwg\.?\s*no\.?|drawn\s+by|checked|engr|approved|sheet\s+\d+\s+of\s+\d+|"
     r"unless\s+otherwise\s+specified|do\s+not\s+scale|material\s*:|surface\s+finish|"
     r"tolerances\s*:|part\s+name\s*:|drawing\s+no\.?|rev\s+description|scale\s+\d+\s*:\s*\d+|"
-    r"print\s+at\s+\d+\s*%)\b",
+    # Bare title-block field labels (no colon / "by"): "DRAWN", "APPROVAL",
+    # "ITEM #", "APPROX WEIGHT", "DRAWING PROJECTION". Only counted in the
+    # bottom-right quadrant and only with >=2 hits, so a lone prose use of
+    # e.g. "drawn" elsewhere never excludes geometry.
+    r"print\s+at\s+\d+\s*%|drawn|approval|item\s*#|approx\.?\s+weight|"
+    r"drawing\s+projection)\b",
     re.IGNORECASE,
 )
 _VIEW_LABEL_RE = re.compile(
@@ -266,9 +271,108 @@ def _detect_closed_circles_from_segments(segs: List[Tuple[float, float, float, f
     return dedup
 
 
+def _diag_length_frac(segs: List[Tuple[float, float, float, float]]) -> float:
+    """Length-weighted fraction of non-H/V stroke (isometric/circle tell)."""
+    tot = diag = 0.0
+    for x1, y1, x2, y2 in segs or []:
+        ln = math.hypot(x2 - x1, y2 - y1)
+        tot += ln
+        if abs(x1 - x2) >= 0.35 and abs(y1 - y2) >= 0.35:
+            diag += ln
+    return diag / tot if tot > 0 else 0.0
+
+
+def _extract_thickness_notes(
+    blocks: List[Tuple[float, float, float, float, str]],
+    sheet_units: Optional[str],
+) -> List[Dict[str, Any]]:
+    """Structured stock/thickness evidence from notes/material text.
+
+    Additive evidence only: e.g. ``12AWG (.08") Aluminum`` -> 0.08 in /
+    2.032 mm with gauge 12; ``3mm THK``; ``Material: 2.0 sheet``. A bare
+    gauge with no stated decimal is reported with ``value_mm=None``
+    (sheet-gauge thickness is material-dependent; never fabricated).
+    Tolerance/fillet/break-edge lines are not stock specs.
+    """
+    out: List[Dict[str, Any]] = []
+    seen = set()
+
+    def _add(raw: str, value: Optional[float], unit: Optional[str],
+             kind: str, gauge: Optional[int], conf: float) -> None:
+        unit = unit or sheet_units
+        value_mm = None
+        if value is not None and unit in ("in", "mm"):
+            value_mm = round(value * 25.4 if unit == "in" else value, 4)
+            if not (0.1 <= value_mm <= 100.0):
+                return
+        key = (raw.strip().lower(), value, unit, gauge)
+        if key in seen:
+            return
+        seen.add(key)
+        out.append({
+            "kind": kind, "raw_text": " ".join(raw.split()),
+            "value": value, "unit": unit if value is not None else None,
+            "value_mm": value_mm, "gauge_awg": gauge,
+            "source": "notes", "confidence": conf,
+        })
+
+    num = r"(\d+(?:\.\d+)?|\.\d+)"
+    unit_re = r'\s*("|in(?:ch(?:es)?)?|mm)(?![A-Za-z])'
+    unit_opt = r'(?:\s*("|in(?:ch(?:es)?)?|mm)(?![A-Za-z]))?'
+    for _x0, _y0, _x1, _y1, raw_block in blocks:
+        for line in str(raw_block).splitlines():
+            txt = " ".join(line.split())
+            if not txt or re.search(
+                    r"\b(tolerances?|fillet|break\s+edges?|chamfer|radius)\b",
+                    txt, re.IGNORECASE):
+                continue
+            m = re.search(r"\b(\d{1,2})\s*[- ]?\s*(?:AWG|GA\.?|GAUGE)\b", txt, re.IGNORECASE) or \
+                re.search(r"\b(?:AWG|GAUGE)\s*:?\s*(\d{1,2})\b", txt, re.IGNORECASE)
+            if m:
+                gauge = int(m.group(1))
+                # Stated decimal beside the gauge, e.g. 12AWG (.08")
+                dm = re.search(r"\(\s*" + num + unit_re, txt, re.IGNORECASE) or \
+                    re.search(num + unit_re, txt[m.end():], re.IGNORECASE)
+                if dm:
+                    u = "in" if dm.group(2).startswith(('"', "in")) else "mm"
+                    _add(txt, float(dm.group(1)), u, "gauge_stock", gauge, 0.95)
+                else:
+                    _add(txt, None, None, "gauge_stock", gauge, 0.7)
+                continue
+            m = re.search(num + unit_opt + r"\s*(?:THK|THICK(?:NESS)?|STK|STOCK|WALL)\b",
+                          txt, re.IGNORECASE) or \
+                re.search(r"\b(?:(?:wall|sheet|plate)\s+)?(?:thickness|thk|stock)\s*(?:is|:|=)?\s*" + num + unit_opt,
+                          txt, re.IGNORECASE) or \
+                re.search(r"\bthick\s*(?:is|:|=)?\s*" + num + unit_opt,
+                          txt, re.IGNORECASE)
+            if m:
+                u = None
+                if m.group(2):
+                    u = "in" if m.group(2).startswith(('"', "in")) else "mm"
+                _add(txt, float(m.group(1)), u, "thickness_note", None, 0.95)
+                continue
+            if re.search(r"\b(material|sheet|plate|stock)\b", txt, re.IGNORECASE):
+                m = re.search(num + unit_re + r"\s*(?:thick|sheet|plate|stock)?\b",
+                              txt, re.IGNORECASE)
+                if m and re.search(r"\b(thick|sheet|plate|stock|material)\b",
+                                   txt, re.IGNORECASE):
+                    u = "in" if m.group(2).startswith(('"', "in")) else "mm"
+                    # Only when the number is tied to the stock wording,
+                    # not e.g. a material grade number elsewhere in line.
+                    tail = txt[m.end():m.end() + 24]
+                    head = txt[max(0, m.start() - 24):m.start()]
+                    if re.search(r"\b(thick|sheet|plate|stock)\b", tail, re.IGNORECASE) or \
+                            re.search(r"\b(material|sheet|plate|stock)\b[^0-9]*$",
+                                      head, re.IGNORECASE):
+                        _add(txt, float(m.group(1)), u, "material_stock", None, 0.85)
+    return out
+
+
 def _cluster_segs_into_views(
     thick_segs: List[Tuple[float, float, float, float]],
     gap_pt: float = 28.0,
+    page_w: Optional[float] = None,
+    page_h: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Cluster thick visible-geometry segments into separate orthographic view bounding boxes."""
     if not thick_segs:
@@ -324,12 +428,22 @@ def _cluster_segs_into_views(
 
     # Second pass: merge overlapping or tightly nested cluster bboxes (e.g. inner holes inside outer plate!)
     cl_list = [c for c in clusters.values() if (c["bbox"][2] - c["bbox"][0]) >= 3.0 or (c["bbox"][3] - c["bbox"][1]) >= 3.0]
+
+    def _is_frame_bbox(bb: List[float]) -> bool:
+        # Sheet frame / panel rectangle: spans nearly the whole page in
+        # both axes. It must never swallow the views nested inside it.
+        return bool(page_w and page_h
+                    and (bb[2] - bb[0]) > 0.80 * page_w
+                    and (bb[3] - bb[1]) > 0.80 * page_h)
+
     changed = True
     while changed:
         changed = False
         for i in range(len(cl_list)):
             for j in range(i + 1, len(cl_list)):
                 a, b = cl_list[i]["bbox"], cl_list[j]["bbox"]
+                if _is_frame_bbox(a) or _is_frame_bbox(b):
+                    continue
                 if not (a[2] + gap_pt * 0.45 < b[0] or b[2] + gap_pt * 0.45 < a[0] or a[3] + gap_pt * 0.45 < b[1] or b[3] + gap_pt * 0.45 < a[1]):
                     a[0], a[1] = min(a[0], b[0]), min(a[1], b[1])
                     a[2], a[3] = max(a[2], b[2]), max(a[3], b[3])
@@ -344,7 +458,13 @@ def _cluster_segs_into_views(
     for c in cl_list:
         x0, y0, x1, y1 = c["bbox"]
         w_v, h_v = x1 - x0, y1 - y0
-        if w_v >= 12.0 and h_v >= 6.0 and len(c["segs"]) >= 3:
+        if _is_frame_bbox(c["bbox"]):
+            continue
+        # Normal views, plus thin plate/sheet elevation strips: a flat
+        # plate seen edge-on can be only ~3 pt wide but 100+ pt long.
+        substantive = (w_v >= 12.0 and h_v >= 6.0) or \
+            (w_v >= 40.0 and h_v >= 2.0) or (h_v >= 40.0 and w_v >= 2.0)
+        if substantive and len(c["segs"]) >= 3:
             out.append({
                 "bbox": [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)],
                 "w": round(w_v, 2),
@@ -371,7 +491,9 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
 
     units, units_explicit = _detect_units(full_text)
     unit_context = None
-    if units is None:
+    if True:  # Phase 12: unit_context resolves dual declarations the naive
+        # regex misreads (e.g. "DUAL DIMENSIONS ARE IN INCHES [MM]" with mm
+        # primary); prefer its resolved unit when it has one.
         # Phase 11: richer unit evidence (dual dims, suffixes, fractions,
         # thread/tolerance conventions). Per-page call: multi-page catalogs
         # alternate inch/mm product pages. Ambiguous -> stays None and the
@@ -507,23 +629,123 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                                    "bbox": [max(0.0, _tx0 - 12.0), max(0.0, _ty0 - 12.0),
                                             min(pw, _tx1 + 12.0), min(ph, _ty1 + 12.0)]})
 
-    # Filter out sheet border frame lines (within 4% of page margin & spanning > 40% of page)
+    # Sheet frame / panel rectangles (a rect spanning >82% of the page in
+    # either axis): their edges are sheet furniture, not part geometry.
+    # Without this, a black frame rect clusters as one page-size "view"
+    # and its nested-merge swallows every real view inside it.
+    frame_rects = [(rx0, ry0, rx1, ry1) for rx0, ry0, rx1, ry1 in rects
+                   if ((rx1 - rx0) > 0.82 * pw and (ry1 - ry0) > 0.50 * ph)
+                   or ((ry1 - ry0) > 0.82 * ph and (rx1 - rx0) > 0.50 * pw)]
+
+    def _is_frame_rect_edge(x1: float, y1: float, x2: float, y2: float) -> bool:
+        for rx0, ry0, rx1, ry1 in frame_rects:
+            on_h = (abs(y1 - y2) < 1.5 and min(abs(y1 - ry0), abs(y1 - ry1)) < 1.5
+                    and min(x1, x2) >= rx0 - 1.5 and max(x1, x2) <= rx1 + 1.5
+                    and abs(x2 - x1) > 0.5 * (rx1 - rx0))
+            on_v = (abs(x1 - x2) < 1.5 and min(abs(x1 - rx0), abs(x1 - rx1)) < 1.5
+                    and min(y1, y2) >= ry0 - 1.5 and max(y1, y2) <= ry1 + 1.5
+                    and abs(y2 - y1) > 0.5 * (ry1 - ry0))
+            if on_h or on_v:
+                return True
+        return False
+
+    # Filter out sheet border frame lines (near page margin & spanning > 40% of page)
     def _is_border_line(x1: float, y1: float, x2: float, y2: float) -> bool:
+        if _is_frame_rect_edge(x1, y1, x2, y2):
+            return True
         ln = math.hypot(x2 - x1, y2 - y1)
         if ln > max(pw, ph) * 0.45:
-            if abs(y1 - y2) < 1.5 and (y1 < ph * 0.06 or y1 > ph * 0.94):
+            if abs(y1 - y2) < 1.5 and (y1 < ph * 0.07 or y1 > ph * 0.93):
                 return True
-            if abs(x1 - x2) < 1.5 and (x1 < pw * 0.06 or x1 > pw * 0.94):
+            if abs(x1 - x2) < 1.5 and (x1 < pw * 0.07 or x1 > pw * 0.93):
                 return True
         # Short margin tick marks (zone dividers)
         if ln < 24.0 and (max(x1, x2) < pw * 0.04 or min(x1, x2) > pw * 0.96 or max(y1, y2) < ph * 0.04 or min(y1, y2) > ph * 0.96):
             return True
         return False
 
-    work_lines = [
+    _candidate_lines = [
         ln for ln in all_line_items
         if not _is_border_line(ln[0], ln[1], ln[2], ln[3])
-        and not _point_in_any(0.5 * (ln[0] + ln[2]), 0.5 * (ln[1] + ln[3]), excluded_boxes)
+    ]
+    # Title-block boxes are heuristic rectangles padded past the keyword
+    # hits; the padding can clip the corner of a real view drawn beside
+    # the title block, severing its profile. A segment inside the box
+    # that belongs to a connected component living overwhelmingly
+    # outside it (stroke length outside >= 3x inside, extending >=40 pt
+    # past the box's left/top edge) is that view's geometry, not title
+    # furniture — title frame/symbol components sit inside the box.
+    # Segments also inside any other exclusion kind stay excluded.
+    _title_boxes = [b for b in excluded_boxes
+                    if b.get("kind") == "title_block"]
+    _other_boxes = [b for b in excluded_boxes
+                    if b.get("kind") != "title_block"]
+    _rescued: set = set()
+    if _title_boxes:
+        _parent = list(range(len(_candidate_lines)))
+
+        def _find(a: int) -> int:
+            while _parent[a] != a:
+                _parent[a] = _parent[_parent[a]]
+                a = _parent[a]
+            return a
+
+        _grid: Dict[Tuple[int, int], List[int]] = {}
+        for _i, _ln in enumerate(_candidate_lines):
+            for _x, _y in ((_ln[0], _ln[1]), (_ln[2], _ln[3])):
+                _grid.setdefault((round(_x / 2.0), round(_y / 2.0)),
+                                 []).append(_i)
+        for _i, _ln in enumerate(_candidate_lines):
+            for _x, _y in ((_ln[0], _ln[1]), (_ln[2], _ln[3])):
+                for _dx in (-1, 0, 1):
+                    for _dy in (-1, 0, 1):
+                        for _j in _grid.get(
+                                (round(_x / 2.0) + _dx,
+                                 round(_y / 2.0) + _dy), []):
+                            if _j <= _i:
+                                continue
+                            _o = _candidate_lines[_j]
+                            if min(math.hypot(_o[0] - _x, _o[1] - _y),
+                                   math.hypot(_o[2] - _x,
+                                              _o[3] - _y)) <= 2.5:
+                                _ra, _rb = _find(_i), _find(_j)
+                                if _ra != _rb:
+                                    _parent[_ra] = _rb
+        _comp: Dict[int, List[int]] = {}
+        for _i in range(len(_candidate_lines)):
+            _comp.setdefault(_find(_i), []).append(_i)
+        for _tb in _title_boxes:
+            _tx0, _ty0 = _tb["bbox"][0], _tb["bbox"][1]
+            for _idxs in _comp.values():
+                _in_len = _out_len = 0.0
+                _min_x = _min_y = float("inf")
+                for _i in _idxs:
+                    _ln = _candidate_lines[_i]
+                    _seg_len = math.hypot(_ln[2] - _ln[0],
+                                          _ln[3] - _ln[1])
+                    if _point_in_any(0.5 * (_ln[0] + _ln[2]),
+                                     0.5 * (_ln[1] + _ln[3]), [_tb]):
+                        _in_len += _seg_len
+                    else:
+                        _out_len += _seg_len
+                    _min_x = min(_min_x, _ln[0], _ln[2])
+                    _min_y = min(_min_y, _ln[1], _ln[3])
+                if (_in_len > 0.0 and _out_len >= 3.0 * _in_len
+                        and (_min_x <= _tx0 - 40.0
+                             or _min_y <= _ty0 - 40.0)):
+                    for _i in _idxs:
+                        _ln = _candidate_lines[_i]
+                        if _point_in_any(0.5 * (_ln[0] + _ln[2]),
+                                         0.5 * (_ln[1] + _ln[3]),
+                                         [_tb]) and not _point_in_any(
+                                0.5 * (_ln[0] + _ln[2]),
+                                0.5 * (_ln[1] + _ln[3]), _other_boxes):
+                            _rescued.add(_i)
+    work_lines = [
+        ln for _i, ln in enumerate(_candidate_lines)
+        if _i in _rescued
+        or not _point_in_any(0.5 * (ln[0] + ln[2]),
+                             0.5 * (ln[1] + ln[3]), excluded_boxes)
     ]
 
     # Automatic thick vs thin stroke-width threshold (CAD exports use ~1.3–2.0 pt for visible edges, ~0.7–1.08 pt for dims!)
@@ -547,7 +769,112 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     work_arrows = [a for a in arrowheads if not _point_in_any(a["tip"][0], a["tip"][1], excluded_boxes)]
 
     # Cluster thick geometry strokes into orthographic views (drop stray tiny table/border leftovers)
-    raw_views = _cluster_segs_into_views(thick_segs, gap_pt=max(16.0, min(pw, ph) * 0.022))
+    _gap = max(16.0, min(pw, ph) * 0.022)
+    raw_views = _cluster_segs_into_views(thick_segs, gap_pt=_gap, page_w=pw, page_h=ph)
+
+    # Stroke-class fallback: some CAD exports draw ALL part geometry at
+    # the annotation weight, with the only heavier strokes being a small
+    # projection symbol / logo. The percentile threshold then keeps just
+    # that symbol and no profile view exists. If the thick class yields
+    # no substantive view but the next lower width class yields a much
+    # larger one, cluster geometry from that class instead. thin_segs is
+    # deliberately left unchanged so the dimension parser still sees the
+    # annotation strokes it expects.
+    stroke_fallback = None
+    def _substantive(views_: List[Dict[str, Any]]) -> bool:
+        return any(max(v["w"], v["h"]) >= 60.0 and min(v["w"], v["h"]) >= 12.0
+                   for v in views_)
+
+    def _trim_annotation_bbox(v: Dict[str, Any]) -> None:
+        # Annotation-weight geometry clusters include centre / extension
+        # lines poking past the part outline, inflating the bbox. Trim
+        # each bbox to edges supported by real stroke length
+        # (vertical-seg length per x, horizontal per y); segment lists
+        # themselves are unchanged.
+        if max(v["w"], v["h"]) < 60.0:
+            return
+        # Edge-on strips: the end edges are short by construction, so
+        # stroke-length support cannot distinguish them from interior
+        # hole edges; trimming would shorten the strip's long extent
+        # (its projection-match length) to an interior feature.
+        if min(v["w"], v["h"]) < 40.0 and \
+                min(v["w"], v["h"]) < 0.25 * max(v["w"], v["h"]):
+            return
+        x_len: Dict[float, float] = {}
+        y_len: Dict[float, float] = {}
+        for x1, y1, x2, y2 in v["segs"]:
+            if abs(x1 - x2) < 0.35 and abs(y1 - y2) >= 2.0:
+                k = round(0.5 * (x1 + x2), 1)
+                x_len[k] = x_len.get(k, 0.0) + abs(y1 - y2)
+            elif abs(y1 - y2) < 0.35 and abs(x1 - x2) >= 2.0:
+                k = round(0.5 * (y1 + y2), 1)
+                y_len[k] = y_len.get(k, 0.0) + abs(x1 - x2)
+        xs = [x for x, ln in x_len.items() if ln >= 0.20 * v["h"]]
+        ys = [y for y, ln in y_len.items() if ln >= 0.20 * v["w"]]
+        if len(xs) >= 2 and len(ys) >= 2:
+            nx0, nx1 = max(v["bbox"][0], min(xs)), min(v["bbox"][2], max(xs))
+            ny0, ny1 = max(v["bbox"][1], min(ys)), min(v["bbox"][3], max(ys))
+            if nx1 - nx0 >= 0.5 * v["w"] and ny1 - ny0 >= 0.5 * v["h"]:
+                v["bbox"] = [round(nx0, 2), round(ny0, 2),
+                             round(nx1, 2), round(ny1, 2)]
+                v["w"] = round(nx1 - nx0, 2)
+                v["h"] = round(ny1 - ny0, 2)
+                v["cx"] = round(0.5 * (nx0 + nx1), 2)
+                v["cy"] = round(0.5 * (ny0 + ny1), 2)
+
+    if not _substantive(raw_views) and len(sw_vals) >= 2:
+        lower = [w for w in sw_vals if w < thick_thresh - 0.01]
+        if lower:
+            fb_thresh = max(lower)
+            fb_segs = [(ln[0], ln[1], ln[2], ln[3]) for ln in work_lines
+                       if ln[4] >= fb_thresh - 0.01]
+            fb_views = _cluster_segs_into_views(fb_segs, gap_pt=_gap,
+                                                page_w=pw, page_h=ph)
+            base_area = max((v["w"] * v["h"] for v in raw_views), default=0.0)
+            fb_area = max((v["w"] * v["h"] for v in fb_views), default=0.0)
+            if _substantive(fb_views) and fb_area >= 4.0 * max(base_area, 1.0):
+                stroke_fallback = {"from_thresh_pt": round(thick_thresh, 3),
+                                   "to_thresh_pt": round(fb_thresh, 3)}
+                thick_thresh = fb_thresh
+                thick_segs = fb_segs
+                raw_views = fb_views
+                for v in raw_views:
+                    _trim_annotation_bbox(v)
+    elif len(sw_vals) == 1:
+        # Single stroke class: geometry and annotation share one weight
+        # (e.g. after the heavier title-block symbol is excluded), so
+        # clusters carry the same extension-line bbox inflation the
+        # fallback trim above removes. Apply the identical trim.
+        # thin_segs must likewise carry the shared class: the fallback
+        # path above deliberately leaves annotation strokes in thin_segs
+        # for the dimension parser, and excluding the heavier symbol
+        # must not silently strip every leader/dimension line (and with
+        # it the evidence binding callouts to modeled features).
+        thin_segs = list(thick_segs)
+        for v in raw_views:
+            _trim_annotation_bbox(v)
+
+    # Title/notes panel rectangles: a large cluster of only a few
+    # axis-aligned frame/table lines, no circles, dense alphabetic
+    # text inside is sheet furniture, not a view — it must not steal
+    # a standard view type (front/top/side) from real geometry.
+    _kept_raw: List[Dict[str, Any]] = []
+    for v in raw_views:
+        bb = v["bbox"]
+        alpha_words = sum(
+            1 for w in words
+            if bb[0] <= w[0] and w[2] <= bb[2]
+            and bb[1] <= w[1] and w[3] <= bb[3]
+            and any(ch.isalpha() for ch in str(w[4])))
+        if (not v.get("circles") and len(v.get("segs") or []) <= 24
+                and _diag_length_frac(v.get("segs") or []) == 0.0
+                and alpha_words >= 20
+                and v["w"] * v["h"] > 0.04 * pw * ph):
+            excluded_boxes.append({"kind": "title_block",
+                                   "bbox": list(bb)})
+            continue
+        _kept_raw.append(v)
+    raw_views = _kept_raw
 
     # Classify each view using nearest explicit view label (handles BOTH labels BELOW and labels ABOVE views!)
     # Removing the old blind 0.48×0.44 page rectangle prevents slicing adjacent orthographic views;
@@ -604,6 +931,48 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     # (so unaligned isometric views never hijack 'front' just by having a large bbox!)
     # Only consider substantive views (>= 25 pt) as alignment peers, and respect already-assigned `used_types`!
     unlabeled = [v for v in views if v["view_type"] is None]
+
+    def _is_strip(v: Dict[str, Any]) -> bool:
+        # Edge-on plate/sheet elevation: long, thin, H/V-dominated.
+        # Such a strip is orthographic by construction, never isometric,
+        # even when its extent only roughly matches the face view (bent
+        # sheet-metal sections, stepped plates).
+        if max(v["w"], v["h"]) < 40.0:
+            return False
+        if max(v["w"], v["h"]) < 4.0 * max(min(v["w"], v["h"]), 1.0):
+            return False
+        return _diag_length_frac(v.get("segs") or []) <= 0.40
+
+    def _assign_strip(v: Dict[str, Any], primary: Optional[Dict[str, Any]]) -> bool:
+        if not _is_strip(v):
+            return False
+        if primary is not None:
+            # The strip must projection-match the primary view: most of
+            # its long extent overlaps the primary's, and the extents
+            # are comparable. This rejects table/title strips that merely
+            # overlap a small detail view.
+            if v["w"] >= v["h"]:
+                overlap = min(v["bbox"][2], primary["bbox"][2]) - \
+                    max(v["bbox"][0], primary["bbox"][0])
+                long_v, long_p = v["w"], primary["w"]
+            else:
+                overlap = min(v["bbox"][3], primary["bbox"][3]) - \
+                    max(v["bbox"][1], primary["bbox"][1])
+                long_v, long_p = v["h"], primary["h"]
+            if overlap < 0.5 * long_v:
+                return False
+            if not (0.55 * long_p <= long_v <= 1.45 * long_p):
+                return False
+        cands = ("front", "top", "section") if v["w"] >= v["h"] \
+            else ("side", "front", "section")
+        for cand in cands:
+            if cand == "section" or cand not in used_types:
+                v["view_type"] = cand
+                if cand in ("top", "front", "side"):
+                    used_types.add(cand)
+                return True
+        return False
+
     if unlabeled:
         big_unlabeled = [v for v in unlabeled if max(v["w"], v["h"]) >= 25.0]
         def _align_peers(v: Dict[str, Any]) -> Tuple[int, float]:
@@ -643,6 +1012,8 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                     continue
                 same_x = abs(other["w"] - primary["w"]) / max(primary["w"], 1.0) <= 0.08 and abs(other["cx"] - primary["cx"]) <= max(primary["w"] * 0.15, 25.0)
                 same_y = abs(other["h"] - primary["h"]) / max(primary["h"], 1.0) <= 0.08 and abs(other["cy"] - primary["cy"]) <= max(primary["h"] * 0.15, 25.0)
+                if _assign_strip(other, primary):
+                    continue
                 alt_vt = "front" if primary["view_type"] == "top" else "top"
                 if same_x and alt_vt not in used_types:
                     other["view_type"] = alt_vt
@@ -662,6 +1033,16 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
             # Partially labeled sheet: assign remaining missing standard types cleanly without duplicates!
             for v in unlabeled:
                 if max(v["w"], v["h"]) < 25.0:
+                    v["view_type"] = "detail"
+                    continue
+                _ref = next((o for o in views
+                             if o is not v and o.get("view_type") in ("top", "front", "side")),
+                            None)
+                if _assign_strip(v, _ref):
+                    continue
+                if _is_strip(v):
+                    # Unaligned strip: detail, never steals a standard
+                    # type from a substantive view on a labeled sheet.
                     v["view_type"] = "detail"
                     continue
                 for cand_vt in ("front", "top", "side"):
@@ -695,6 +1076,48 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
             if "top" not in used_types:
                 v["view_type"] = "top"
                 used_types.add("top")
+    # Phase 12: an unlabeled, circle-free, diagonal-dominated cluster
+    # that projection-aligns with no standard view is an isometric
+    # pictorial, not a detail: exclude it so its extents/circles never
+    # pollute profile or scale evidence. Explicitly labeled details and
+    # aligned ortho profiles (gussets etc.) are protected.
+    _std_views = [v for v in views if v.get("view_type") in ("top", "front", "side")]
+    _kept_views: List[Dict[str, Any]] = []
+    for v in views:
+        # Unaligned thin-strip fragments (split detail edges, symbols)
+        # admitted by the strip cluster rule are not views.
+        if (v.get("view_type") == "detail"
+                and v.get("classification_source") != "explicit_label"
+                and min(v["w"], v["h"]) <= 12.0
+                and max(v["w"], v["h"]) >= 6.0 * max(min(v["w"], v["h"]), 1.0)
+                and _is_strip(v)):
+            def _strip_aligned(o: Dict[str, Any]) -> bool:
+                if v["w"] >= v["h"]:
+                    ov = min(v["bbox"][2], o["bbox"][2]) - max(v["bbox"][0], o["bbox"][0])
+                    return ov >= 0.4 * min(v["w"], o["w"])
+                ov = min(v["bbox"][3], o["bbox"][3]) - max(v["bbox"][1], o["bbox"][1])
+                return ov >= 0.4 * min(v["h"], o["h"])
+            if not any(_strip_aligned(o) for o in _std_views):
+                continue
+        if (v.get("view_type") == "detail"
+                and v.get("classification_source") != "explicit_label"
+                and max(v["w"], v["h"]) >= 80.0
+                and not v.get("circles")
+                and _diag_length_frac(v.get("segs") or []) >= 0.50):
+            def _aligned(o: Dict[str, Any]) -> bool:
+                same_x = abs(o["w"] - v["w"]) / max(v["w"], o["w"], 1.0) <= 0.08 \
+                    and abs(o["cx"] - v["cx"]) <= max(v["w"] * 0.15, 25.0)
+                same_y = abs(o["h"] - v["h"]) / max(v["h"], o["h"], 1.0) <= 0.08 \
+                    and abs(o["cy"] - v["cy"]) <= max(v["h"] * 0.15, 25.0)
+                return same_x or same_y
+            if not any(_aligned(o) for o in _std_views):
+                iso_b = {"kind": "isometric_view", "bbox": list(v["bbox"])}
+                excluded_boxes.append(iso_b)
+                iso_boxes.append(iso_b)
+                continue
+        _kept_views.append(v)
+    views = _kept_views
+
     # Phase 10: merge split section halves — two equal-size, aligned,
     # circle-free clusters separated by a bore/center gap are one section
     # view (their union width equals the part diameter).
@@ -763,4 +1186,9 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
         "curve_circles": curve_circles,
         "blocks": blocks,
         "words": words,
+        # Additive Phase 12 evidence (no downstream consumer yet; the
+        # plate builder's thickness evidence currently comes from leader
+        # callouts / companion-view extents only).
+        "thickness_notes": _extract_thickness_notes(blocks, units),
+        "stroke_fallback": stroke_fallback,
     }
