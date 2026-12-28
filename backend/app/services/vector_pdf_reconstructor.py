@@ -589,6 +589,35 @@ def _try_build_shell_enclosure(
             "params": {"width_mm": cav_w, "length_mm": cav_l, "depth_mm": cav_d, "wall_mm": wall},
         },
     ]
+    if boss_lc and boss_h is not None:
+        b_val = float(boss_lc["value_mm"])
+        b_matches = [c for c in top_circles if abs(c["diameter"] * mm_per_pt - b_val) <= max(0.35, b_val * 0.03)]
+        if len(b_matches) == int(boss_lc.get("quantity", 1)):
+            for bi, c in enumerate(b_matches):
+                features_meta.append({
+                    "id": f"boss_{bi + 1}",
+                    "feature_type": "through_hole",
+                    "position_mm": [round((c["cx"] - top_v["cx"]) * mm_per_pt, 3), round((top_v["cy"] - c["cy"]) * mm_per_pt, 3), 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "source_view": "top",
+                    "explicit_or_inferred": "explicit",
+                    "params": {"diameter_mm": round(b_val, 3), "depth_mm": boss_h},
+                })
+    if hole_lc:
+        h_val = float(hole_lc["value_mm"])
+        h_dp = float(hole_lc["depth_mm"])
+        h_matches = [c for c in top_circles if abs(c["diameter"] * mm_per_pt - h_val) <= max(0.35, h_val * 0.03)]
+        if len(h_matches) == int(hole_lc.get("quantity", 1)):
+            for hi, c in enumerate(h_matches):
+                features_meta.append({
+                    "id": f"pilot_{hi + 1}",
+                    "feature_type": "blind_hole",
+                    "position_mm": [round((c["cx"] - top_v["cx"]) * mm_per_pt, 3), round((top_v["cy"] - c["cy"]) * mm_per_pt, 3), 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "source_view": "top",
+                    "explicit_or_inferred": "explicit",
+                    "params": {"diameter_mm": round(h_val, 3), "depth_mm": h_dp},
+                })
     spec = ParametricModelSpec(
         part_type="plate_with_holes",
         part_name=f"Enclosure ({L_mm:g}×{W_mm:g}×{H_mm:g} mm)",
@@ -736,6 +765,141 @@ def _try_build_l_or_u_bracket(
     return spec, features_meta
 
 
+def _try_build_base_with_cyl_boss(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """General Detector E: Rectangular base plate with central cylindrical boss/bore & base mounting holes."""
+    top_v = views_by_type.get("top")
+    front_v = views_by_type.get("front")
+    if not top_v or not front_v:
+        return None
+    leaders = parsed.get("leader_callouts") or []
+    if any(lc["kind"] in ("wall_thickness", "floor_thickness", "thickness", "keyway") for lc in leaders):
+        return None
+    L_mm = round(top_v["w"] * mm_per_pt, 3)
+    W_mm = round(top_v["h"] * mm_per_pt, 3)
+    H_mm = round(front_v["h"] * mm_per_pt, 3)
+    top_circles = list(top_v.get("circles") or [])
+    if len(top_circles) < 2:
+        return None
+    # Concentric boss OD + optional bore ID centered at top_v center
+    con = sorted(
+        [
+            c for c in top_circles
+            if math.hypot(c["cx"] - top_v["cx"], c["cy"] - top_v["cy"]) * mm_per_pt <= max(0.8, min(L_mm, W_mm) * 0.04)
+        ],
+        key=lambda c: c["diameter"],
+        reverse=True,
+    )
+    if not con:
+        return None
+    boss_od = round(con[0]["diameter"] * mm_per_pt, 3)
+    if boss_od >= min(L_mm, W_mm) * 0.96 or boss_od < min(L_mm, W_mm) * 0.25:
+        return None
+    bore_d = round(con[-1]["diameter"] * mm_per_pt, 3) if len(con) >= 2 else 0.0
+    h_lvls, _ = _view_hv_levels(front_v, mm_per_pt)
+    if len(h_lvls) < 3:
+        return None
+    # Pick lowest substantive base thickness level matching an explicit front-view dim (total_h - boss_h)
+    base_h = None
+    for lv in h_lvls[1:-1]:
+        if 1.5 <= lv <= H_mm * 0.65:
+            # Prefer level whose complement (H - lv) matches a vertical front linear dim!
+            if _match_linear_dim(parsed.get("linear_dims") or [], H_mm - lv, view_type="front", axis="V", tol_mm=0.25):
+                base_h = round(lv, 3)
+                break
+    if base_h is None:
+        base_h = round(h_lvls[1], 3)
+    boss_h = round(H_mm - base_h, 3)
+    if boss_h < 2.0 or base_h < 1.5:
+        return None
+
+    # Snap outer dims to matching linear dims
+    for axis, target_v, vt, key in (("H", L_mm, "top", "L"), ("V", W_mm, "top", "W"), ("V", H_mm, "front", "H")):
+        ld = _match_linear_dim(parsed.get("linear_dims") or [], target_v, view_type=vt, axis=axis, tol_mm=0.2)
+        if ld:
+            if key == "L":
+                L_mm = round(float(ld["value_mm"]), 3)
+            elif key == "W":
+                W_mm = round(float(ld["value_mm"]), 3)
+            else:
+                H_mm = round(float(ld["value_mm"]), 3)
+    boss_h = round(H_mm - base_h, 3)
+
+    base_holes = [c for c in top_circles if c not in con and c["diameter"] * mm_per_pt >= 1.5]
+    holes_out: List[Dict[str, Any]] = []
+    ops: List[Dict[str, Any]] = [
+        {
+            "id": "cyl_boss",
+            "name": f"Central Boss Ø{boss_od:g}×{boss_h:g} mm",
+            "op_type": "extrude_boss",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(base_h / 2.0, 3), "origin": [0, 0, round(base_h / 2.0, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": "cb_c", "kind": "circle", "cx": 0.0, "cy": 0.0, "r": round(boss_od / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": boss_h, "direction": "+", "both": False},
+        }
+    ]
+    if bore_d >= 1.5:
+        ops.append({
+            "id": "central_bore",
+            "name": f"Central Bore Ø{bore_d:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY", "offset": round(base_h / 2.0 + boss_h, 3), "origin": [0, 0, round(base_h / 2.0 + boss_h, 3)], "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": "br_c", "kind": "circle", "cx": 0.0, "cy": 0.0, "r": round(bore_d / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": H_mm + 4.0, "direction": "-", "both": False},
+        })
+    for hi, c in enumerate(base_holes):
+        hd = round(c["diameter"] * mm_per_pt, 3)
+        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        hy = round((top_v["cy"] - c["cy"]) * mm_per_pt, 3)
+        holes_out.append({
+            "id": f"hole_{hi + 1}",
+            "label": f"Base Hole Ø{hd:g} mm",
+            "x": hx,
+            "y": hy,
+            "diameter": hd,
+            "depth": None,
+            "count": 1,
+            "position_source": "vector_pdf_chain",
+        })
+
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
+        },
+        {
+            "id": "central_boss_step",
+            "feature_type": "stepped_segment",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"outer_diameter_mm": boss_od, "inner_diameter_mm": bore_d},
+        },
+    ]
+    spec = ParametricModelSpec(
+        part_type="plate_with_holes",
+        part_name=f"Boss Base ({L_mm:g}×{W_mm:g}×{H_mm:g} mm)",
+        units="mm",
+        projection=projection,
+        length=L_mm,
+        width=W_mm,
+        height=base_h,
+        hole_pattern_type="none",
+        hole_pattern_count=0,
+        holes=holes_out,
+        operations=ops,
+    )
+    return spec, features_meta
+
+
 def reconstruct_cad_vector_pdf(
     pdf_path: Path,
     prep: Dict[str, Any],
@@ -806,6 +970,7 @@ def reconstruct_cad_vector_pdf(
             _try_build_revolved_bushing,
             _try_build_shell_enclosure,
             _try_build_l_or_u_bracket,
+            _try_build_base_with_cyl_boss,
             _try_build_plate_with_holes,
         ):
             try:
