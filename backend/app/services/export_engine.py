@@ -63,7 +63,7 @@ def load_verified_brep(conversion_id: str) -> Optional[Any]:
         BRepTools.Read_s(shape, str(brep_path), builder)
         if shape.IsNull():
             return None
-        return bd.Shape(shape)
+        return bd.Shape.cast(shape)
     except Exception as exc:
         logger.warning("Failed to reload verified B-Rep for %s: %s", conversion_id, exc)
         return None
