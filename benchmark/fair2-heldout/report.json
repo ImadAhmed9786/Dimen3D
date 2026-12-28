@@ -1,0 +1,622 @@
+{
+  "summary": {
+    "n": 20,
+    "elapsed_s": 91.3,
+    "automatic": {
+      "NEEDS CLARIFICATION": 20
+    },
+    "confirmed": {
+      "NEEDS CLARIFICATION": 19,
+      "VERIFIED": 1
+    },
+    "failed_auto": 0,
+    "failed_confirmed": 0
+  },
+  "results": [
+    {
+      "id": "FAIR2_01",
+      "file": "drawings/FAIR2_A01.pdf",
+      "format": "vector PDF",
+      "part_type": "hub/adapter (25.4mm dia adapter for square tip/tilt optic mount, DWG 85713)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: '25.4mm DIA. ADAPTER FOR SQUARE TIP/TILT'.",
+          "Chamfer callout '2X 120\u00b0' not modeled by the generic plate builder \u2014 confirm edge treatment.",
+          "Bound dimension '3X M3 x 0.5' (thread_callout, 3 mm) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: '25.4mm DIA. ADAPTER FOR SQUARE TIP/TILT'.",
+          "Chamfer callout '2X 120\u00b0' not modeled by the generic plate builder \u2014 confirm edge treatment.",
+          "Bound dimension '3X M3 x 0.5' (thread_callout, 3 mm) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_02",
+      "file": "drawings/FAIR2_A02.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket/adapter (1in offset, 1in OD mount, 45deg mounting adapter, DWG 59001)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: '10.40'.",
+          "Thread 1/4-20 depiction circle(s) \u00d86.303 mm in the end view assigned as tap/minor depiction \u2014 tapped bore depth/axial extent not dimensioned in the elevation; confirm thread depth before VERIFIED.",
+          "Concentric circle(s) \u00d811.699 mm in the end view are not assigned to a modeled bore/step diameter \u2014 confirm unmodeled feature geometry."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: '10.40'.",
+          "Thread 1/4-20 depiction circle(s) \u00d86.303 mm in the end view assigned as tap/minor depiction \u2014 tapped bore depth/axial extent not dimensioned in the elevation; confirm thread depth before VERIFIED.",
+          "Concentric circle(s) \u00d811.699 mm in the end view are not assigned to a modeled bore/step diameter \u2014 confirm unmodeled feature geometry."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_03",
+      "file": "drawings/FAIR2_A03.pdf",
+      "format": "vector PDF",
+      "part_type": "flange (M27 male to C-mount female flange, DWG 14668)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "missing": [
+          "3 unclassified annotation(s) require engineer review: '11.00', '1\"-32', 'M27 MALE TO C-MOUNT FEMALE - 32MM'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile.",
+          "top view has 4 circle(s) (\u00d815.97, \u00d824.57, \u00d825.57, \u00d831.95 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "section view profile has 12 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "missing": [
+          "3 unclassified annotation(s) require engineer review: '11.00', '1\"-32', 'M27 MALE TO C-MOUNT FEMALE - 32MM'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile.",
+          "top view has 4 circle(s) (\u00d815.97, \u00d824.57, \u00d825.57, \u00d831.95 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "section view profile has 12 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_04",
+      "file": "drawings/FAIR2_A04.pdf",
+      "format": "vector PDF",
+      "part_type": "flange/mount (25.4mm side flange direct mount, DWG 36414)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: '1.035\" x 40TPI', 'CA'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 3 circle(s) (\u00d822, \u00d823.5, \u00d824.1 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 7 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "detail view has 1 circle(s) (\u00d826.26 mm) no builder could assign to modeled holes/bores.",
+          "detail view profile has 7 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: '1.035\" x 40TPI', 'CA'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 3 circle(s) (\u00d822, \u00d823.5, \u00d824.1 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 7 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "detail view has 1 circle(s) (\u00d826.26 mm) no builder could assign to modeled holes/bores.",
+          "detail view profile has 7 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_05",
+      "file": "drawings/FAIR2_A05.pdf",
+      "format": "vector PDF",
+      "part_type": "collar/adapter (E-series S-mount adapter, DWG 18282)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "missing": [
+          "3 unclassified annotation(s) require engineer review: '1.', '2.', '25.4mm DIA. OPTIC MOUNTS'.",
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Generic plate: side view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "side view has 3 circle(s) (\u00d811.5, \u00d812.1, \u00d830 mm) no builder could assign to modeled holes/bores.",
+          "front view profile has 6 horizontal / 4 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "No feature builder matched the segmented views (side, front) with 4 linear + 1 leader dimension(s); feature/view confirmation required before solid reconstruction."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "missing": [
+          "3 unclassified annotation(s) require engineer review: '1.', '2.', '25.4mm DIA. OPTIC MOUNTS'.",
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Generic plate: side view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "side view has 3 circle(s) (\u00d811.5, \u00d812.1, \u00d830 mm) no builder could assign to modeled holes/bores.",
+          "front view profile has 6 horizontal / 4 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "No feature builder matched the segmented views (side, front) with 4 linear + 1 leader dimension(s); feature/view confirmation required before solid reconstruction."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_06",
+      "file": "drawings/FAIR2_A06.pdf",
+      "format": "vector PDF",
+      "part_type": "ring/adapter (M30.5x0.5 to T-mount step-up adapter, DWG 12482)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: '5.5', 'M30.5 x 0.5 TO T-MOUNT STEP-UP ADAPTER'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile.",
+          "top view has 4 circle(s) (\u00d827.41, \u00d841.85, \u00d846.45, \u00d847.84 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "section view profile has 10 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: '5.5', 'M30.5 x 0.5 TO T-MOUNT STEP-UP ADAPTER'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile.",
+          "top view has 4 circle(s) (\u00d827.41, \u00d841.85, \u00d846.45, \u00d847.84 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 8 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "section view profile has 10 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_07",
+      "file": "drawings/FAIR2_B01.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket (Pololu 2258 steel L-bracket for NEMA 23 stepper)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 1.25); engineer confirmation required for VERIFIED.)",
+          "2 unclassified annotation(s) require engineer review: 'l l u', '18 Aug 2015'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "front view profile has 5 horizontal / 5 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "side view has 5 circle(s) (\u00d85.5, \u00d838.1 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 9 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: 'l l u', '18 Aug 2015'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "front view profile has 5 horizontal / 5 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "side view has 5 circle(s) (\u00d85.5, \u00d838.1 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 9 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "top view profile has 10 horizontal / 5 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_08",
+      "file": "drawings/FAIR2_B02.pdf",
+      "format": "vector PDF",
+      "part_type": "hub (Pololu 1993 universal aluminum mounting hub, 0.25in shaft, 4-40 holes)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (conflicting evidence (mm 1.25 vs in 1.15); engineer confirmation required for VERIFIED.)"
+        ]
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR2_09",
+      "file": "drawings/FAIR2_B03.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket (Pololu 2676 stamped aluminum 25D gearmotor bracket)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 4,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 1.25); engineer confirmation required for VERIFIED.)",
+          "4 unclassified annotation(s) require engineer review: '2676', 'l l u', '21 Oct 2014', 'bkt04c'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "front view profile has 5 horizontal / 29 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 4,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "4 unclassified annotation(s) require engineer review: '2676', 'l l u', '21 Oct 2014', 'bkt04c'.",
+          "Generic plate: top view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "front view profile has 5 horizontal / 29 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "top view has 7 circle(s) (\u00d83.3 mm) no builder could assign to modeled holes/bores."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_10",
+      "file": "drawings/FAIR2_B04.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket (AutomationDirect 166381 inside corner bracket, 40x40mm)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 1,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (mm evidence 1.55 vs in 0.25; engineer confirmation required for VERIFIED.)",
+          "1 unclassified annotation(s) require engineer review: 'X2'."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 1,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: 'X2'."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_11",
+      "file": "drawings/FAIR2_B05.pdf",
+      "format": "vector PDF",
+      "part_type": "flanged housing/bushing (AutomationDirect SFP12 PBC Simplicity plain bearing, square flange)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 1,
+        "missing": [
+          "Units assumed in \u2014 confirm? (only weak evidence (in score 1.3); engineer confirmation required for VERIFIED.)",
+          "1 unclassified annotation(s) require engineer review: 'X4'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "No front/section elevation view segmented.",
+          "top view has 7 circle(s) (\u00d85.55, \u00d85.58, \u00d819.08, \u00d820.37, \u00d876.19 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 6 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 1,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: 'X4'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "No front/section elevation view segmented.",
+          "top view has 7 circle(s) (\u00d85.55, \u00d85.58, \u00d819.08, \u00d820.37, \u00d876.19 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 6 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "No feature builder matched the segmented views (top, side) with 7 linear + 2 leader dimension(s); feature/view confirmation required before solid reconstruction."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_12",
+      "file": "drawings/FAIR2_B06.pdf",
+      "format": "vector PDF",
+      "part_type": "flange plate (AutomationDirect W0950120002 Metal Work flange mount plate)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: 'X2'."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 1,
+        "missing": [
+          "1 unclassified annotation(s) require engineer review: 'X2'."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_13",
+      "file": "drawings/FAIR2_B07.pdf",
+      "format": "vector PDF",
+      "part_type": "flange plate (AutomationDirect HDM-1207 Peninsular flange mount plate, 3.25in bore)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: 'THRU X4', '5/8-18 X 1.5\" FLAT'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "side view has 14 circle(s) (\u00d818.26, \u00d828.24, \u00d830.17, \u00d851.18, \u00d852.71 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 20 horizontal / 18 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 6 horizontal / 3 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "No feature builder matched the segmented views (side, front) with 5 linear + 1 leader dimension(s); feature/view confirmation required before solid reconstruction."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 2,
+        "missing": [
+          "2 unclassified annotation(s) require engineer review: 'THRU X4', '5/8-18 X 1.5\" FLAT'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "side view has 14 circle(s) (\u00d818.26, \u00d828.24, \u00d830.17, \u00d851.18, \u00d852.71 mm) no builder could assign to modeled holes/bores.",
+          "side view profile has 20 horizontal / 18 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 6 horizontal / 3 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "No feature builder matched the segmented views (side, front) with 5 linear + 1 leader dimension(s); feature/view confirmation required before solid reconstruction."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_14",
+      "file": "drawings/FAIR2_C01.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket/housing (Oriental Motor SOL0U04 motor mounting bracket, 42mm frame)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 8,
+        "missing": [
+          "8 unclassified annotation(s) require engineer review: '\u25a0 For Motor Frame Size: \u25a142 mm (\u25a11.65 in.)', 'A320U', '\u25cf SOL0U04', '0GN\u25a1KA', '(0.35) (0.04)'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 1 circle(s) (\u00d835.97 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 5 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 9 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "side view profile has 8 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 8,
+        "missing": [
+          "8 unclassified annotation(s) require engineer review: '\u25a0 For Motor Frame Size: \u25a142 mm (\u25a11.65 in.)', 'A320U', '\u25cf SOL0U04', '0GN\u25a1KA', '(0.35) (0.04)'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 1 circle(s) (\u00d835.97 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 5 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 9 horizontal / 10 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "side view profile has 8 horizontal / 6 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_15",
+      "file": "drawings/FAIR2_C02.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket/housing (Oriental Motor SOL6M8 motor mounting bracket, 104mm frame)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 5,
+        "missing": [
+          "5 unclassified annotation(s) require engineer review: '\u25a0 For Motor Frame Size: \u25a1104 mm (\u25a14.09 in.)', 'For round shaft type motors with a frame size 104 mm', '(0.43) (0.06)', '(4.09 in.)', '(0.04) (0.47)'.",
+          "Parametric drawing: dimensions are symbols (g, BH, BX) keyed to a size table. Select a variant row to bind dimensions: as-drawn.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 1 circle(s) (\u00d890.96 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 7 horizontal / 7 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 10 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 5,
+        "confirmations": [
+          "variant"
+        ],
+        "missing": [
+          "5 unclassified annotation(s) require engineer review: '\u25a0 For Motor Frame Size: \u25a1104 mm (\u25a14.09 in.)', 'For round shaft type motors with a frame size 104 mm', '(0.43) (0.06)', '(4.09 in.)', '(0.04) (0.47)'.",
+          "Companion elevation minor extent exceeds 30% of the plate face minor extent \u2014 not a thin plate profile; thickness/step geometry not determined by the generic plate builder.",
+          "top view has 1 circle(s) (\u00d890.96 mm) no builder could assign to modeled holes/bores.",
+          "top view profile has 7 horizontal / 7 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "front view profile has 10 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "side view profile has 5 horizontal / 4 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_16",
+      "file": "drawings/FAIR2_C03.pdf",
+      "format": "vector PDF",
+      "part_type": "plate (Oriental Motor SOT6 torque arm)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Generic plate: top view profile is dominated by long diagonal edges (isometric/detail view, not a plate face).",
+          "Generic plate: side view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "No front/section elevation view segmented.",
+          "top view has 5 circle(s) (\u00d88.47, \u00d810.53 mm) no builder could assign to modeled holes/bores.",
+          "No feature builder matched the segmented views (top, side) with 0 linear + 4 leader dimension(s); feature/view confirmation required before solid reconstruction.",
+          "7 bound dimension(s) not modeled (no solid built): '4/(0.16)' (4 mm), '68.5/(2.70)' (68.5 mm), '50.4\u00b10.2' (50.4 mm), '100\u00b10.2' (100 mm), '47.6\u00b10.2' (47.6 mm), '119.2' (119.2 mm), '9.6' (9.6 mm)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Generic plate: top view profile is dominated by long diagonal edges (isometric/detail view, not a plate face).",
+          "Generic plate: side view outer profile could not be closed from segmented geometry \u2014 profile not determined.",
+          "No front/section elevation view segmented.",
+          "top view has 5 circle(s) (\u00d88.47, \u00d810.53 mm) no builder could assign to modeled holes/bores.",
+          "No feature builder matched the segmented views (top, side) with 0 linear + 4 leader dimension(s); feature/view confirmation required before solid reconstruction.",
+          "7 bound dimension(s) not modeled (no solid built): '4/(0.16)' (4 mm), '68.5/(2.70)' (68.5 mm), '50.4\u00b10.2' (50.4 mm), '100\u00b10.2' (100 mm), '47.6\u00b10.2' (47.6 mm), '119.2' (119.2 mm), '9.6' (9.6 mm)."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_17",
+      "file": "drawings/FAIR2_C04.pdf",
+      "format": "vector PDF",
+      "part_type": "hub/coupling (Oriental Motor MCL20 flexible coupling)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Primary 'length' dimension could not be tagged unambiguously from dimension/view evidence (seeded 29 mm for display only \u2014 engineer confirmation required; no scale calibration on this pairing).",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 0,
+        "missing": [
+          "Primary length or outer diameter not explicitly tagged.",
+          "Part thickness / height not explicitly tagged.",
+          "Primary 'length' dimension could not be tagged unambiguously from dimension/view evidence (seeded 29 mm for display only \u2014 engineer confirmation required; no scale calibration on this pairing).",
+          "Explicit outer diameter or axial length needed to lock section-view scale (mm/px)."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_18",
+      "file": "drawings/FAIR2_C05.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket (Keyence OP-87408 standard mounting bracket, SUS316L t=2.0)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 5,
+        "missing": [
+          "Units assumed in \u2014 confirm? (in evidence 1.8 vs mm 0; engineer confirmation required for VERIFIED.)",
+          "5 unclassified annotation(s) require engineer review: '1.14\" (R)', '0.20\" (R)', '\u00d7 0.14\"', 't = 2.0', '0.71\" 8\u00b0 3\u00b0'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually.",
+          "19 bound dimension(s) not modeled (no solid built): '2' (50.8 mm), '25.4/1.00\"' (25.4 mm), '18.8/0.74\"' (18.8 mm), '16.5/0.65\"' (16.5 mm), '46.5/1.83\"' (46.5 mm), '30.2/1.19\"' (30.2 mm), '16.3/0.64\"' (16.3 mm), '3.5/0.14\"' (3.5 mm)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 5,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "5 unclassified annotation(s) require engineer review: '1.14\" (R)', '0.20\" (R)', '\u00d7 0.14\"', 't = 2.0', '0.71\" 8\u00b0 3\u00b0'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually.",
+          "19 bound dimension(s) not modeled (no solid built): '2' (50.8 mm), '25.4/1.00\"' (25.4 mm), '18.8/0.74\"' (18.8 mm), '16.5/0.65\"' (16.5 mm), '46.5/1.83\"' (46.5 mm), '30.2/1.19\"' (30.2 mm), '16.3/0.64\"' (16.3 mm), '3.5/0.14\"' (3.5 mm)."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_19",
+      "file": "drawings/FAIR2_C06.pdf",
+      "format": "vector PDF",
+      "part_type": "bracket (Keyence OP-87410 robust mounting bracket, SUS316L t=3.0)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Part thickness / height not explicitly tagged.",
+          "Primary 'height' dimension could not be tagged unambiguously from dimension/view evidence (seeded 43 mm for display only \u2014 engineer confirmation required; no scale calibration on this pairing).",
+          "Scale calibration residual 21.63% exceeds \u00b10.5% tolerance (sx=0.27877, sy=0.21847 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 2 hole(s) inside Top view, but callout specifies 1\u00d7. (4 circle(s) clustered into 2 distinct center(s); concentric/duplicate circles counted once.)",
+          "Front width (191 px) and Top width (72 px) differ by 63% \u2014 check view pairing."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Part thickness / height not explicitly tagged.",
+          "Primary 'height' dimension could not be tagged unambiguously from dimension/view evidence (seeded 43 mm for display only \u2014 engineer confirmation required; no scale calibration on this pairing).",
+          "Scale calibration residual 21.63% exceeds \u00b10.5% tolerance (sx=0.27877, sy=0.21847 mm/px) \u2014 confirm envelope/scale before trusting measured hole centers.",
+          "Detected 2 hole(s) inside Top view, but callout specifies 1\u00d7. (4 circle(s) clustered into 2 distinct center(s); concentric/duplicate circles counted once.)",
+          "Front width (191 px) and Top width (72 px) differ by 63% \u2014 check view pairing."
+        ]
+      }
+    },
+    {
+      "id": "FAIR2_20",
+      "file": "drawings/FAIR2_C07.pdf",
+      "format": "vector PDF",
+      "part_type": "plate (Keyence OP-84219 / R-2L reflector plate)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "missing": [
+          "Units assumed in \u2014 confirm? (in evidence 1.8 vs mm 0; engineer confirmation required for VERIFIED.)",
+          "3 unclassified annotation(s) require engineer review: 'OP-84219 (R-2L)', '51.', 'OP-96436 (R-3)'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually.",
+          "9 bound dimension(s) not modeled (no solid built): '47/1.85\"' (47 mm), '30/1.18\"' (30 mm), '14/.55\"' (14 mm), '2.4\"/61' (60.96 mm), '25.6/1.01\"' (25.6 mm), '30.4/1.20\"' (30.4 mm), '51.2/2.02\"' (51.2 mm), '40/1.57\"' (40 mm)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "FAIL",
+        "unclassified": 3,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "3 unclassified annotation(s) require engineer review: 'OP-84219 (R-2L)', '51.', 'OP-96436 (R-3)'.",
+          "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually.",
+          "9 bound dimension(s) not modeled (no solid built): '47/1.85\"' (47 mm), '30/1.18\"' (30 mm), '14/.55\"' (14 mm), '2.4\"/61' (60.96 mm), '25.6/1.01\"' (25.6 mm), '30.4/1.20\"' (30.4 mm), '51.2/2.02\"' (51.2 mm), '40/1.57\"' (40 mm)."
+        ]
+      }
+    }
+  ]
+}
