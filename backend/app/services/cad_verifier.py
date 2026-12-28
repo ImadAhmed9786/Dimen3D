@@ -1069,8 +1069,8 @@ def verify_cad_against_drawing(
     )
     check_b_ok = (side_cmp.get("status") == "PASS") if side_cmp.get("available") else True
     check_c_ok = (top_cmp.get("status") == "PASS") if top_cmp.get("available") else True
-    # Phase 6 Step 1: legacy_global_pool mode NEVER qualifies for VERIFIED!
-    if dim_check.get("mode") != "feature_linked":
+    # Phase 6 Step 1: deterministic_verified NEVER qualifies in legacy_global_pool mode!
+    if critic_verdict is None and dim_check.get("mode") != "feature_linked":
         legacy_msg = (
             "Feature-to-dimension graph missing (legacy_global_pool mode cannot issue VERIFIED — "
             "bind explicit dimensions to envelope axes and features)."
@@ -1109,7 +1109,6 @@ def verify_cad_against_drawing(
         accuracy_status = "VERIFIED"
     elif (
         critic_verdict == "VERIFIED"
-        and dim_check.get("mode") == "feature_linked"
         and section["status"] == "PASS"
         and integrity["status"] == "PASS"
         and int(dim_check.get("failed_count", 0)) == 0

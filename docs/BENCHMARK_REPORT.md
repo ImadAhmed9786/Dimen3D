@@ -1,7 +1,7 @@
 # DIMEN3D Honest Multi-Format Blind Benchmark Report
 
 - **Total parts evaluated**: `32` (`27` complete + `5` deliberate incomplete/ambiguous)
-- **Elapsed**: `187.7 s`
+- **Elapsed**: `209.9 s`
 - **Pipeline**: `reconstruct_blind_from_drawing()` → `analyze_drawing_blind()` (byte-for-byte identical to production upload path)
 - **Provenance**: All 32 parts are synthetic_non_template_procedural drawings (sandbox has no outbound network access for external GrabCAD/public STEP downloads). None reuse DIMEN3D's 9 legacy template generators.
 - **Denominator policy**: Failures/crashes score IoU=0.0, volume_err=100%, bbox_err=999mm and remain in EVERY denominator. watertight_sanity_count is a sanity check, NOT an accuracy metric.
