@@ -348,7 +348,7 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
             )
 
     if unit_assumed:
-        issues.append("Drawing units not stated in title block (assumed mm — engineer confirmation required for VERIFIED).")
+        issues.append("Units assumed mm — confirm? (Drawing units not stated in title block; engineer confirmation required for VERIFIED.)")
 
     # Also match leader Ø callouts against exact tessellated circles inside their view when calibrated!
     if mm_per_pt and scale_calibrated:

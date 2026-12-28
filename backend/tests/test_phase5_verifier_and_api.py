@@ -138,3 +138,69 @@ def test_http_api_matches_direct_reconstructor_for_vector_profile(tmp_path: Path
         assert rec["report"]["verification_status"] == direct["verification_status"]
     finally:
         client.delete(f"/api/conversions/{cid}")
+
+
+def test_unit_confirmation_clears_only_unit_prompt_not_unclassified(tmp_path: Path) -> None:
+    """One-click confirm-clarifications(key='units') clears unit_assumed prompt while unclassified text STILL blocks VERIFIED."""
+    import fitz
+    from fastapi.testclient import TestClient
+    from app.database import init_db
+    from app.main import app
+
+    pdf_p = tmp_path / "no_units_with_unclass.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=842, height=595)
+    page.draw_rect(fitz.Rect(20, 20, 822, 575), color=(0, 0, 0), width=1.2)
+    s = 2.8346457
+    tx0, ty0, tw, th, fh = 120.0, 90.0, 80.0 * s, 60.0 * s, 10.0 * s
+    page.draw_rect(fitz.Rect(tx0, ty0, tx0 + tw, ty0 + th), color=(0, 0, 0), width=1.6)
+    page.insert_text((tx0 + 60, ty0 + th + 35), "TOP VIEW", fontsize=9)
+    fy0 = ty0 + th + 75.0
+    page.draw_rect(fitz.Rect(tx0, fy0, tx0 + tw, fy0 + fh), color=(0, 0, 0), width=1.6)
+    page.insert_text((tx0 + 60, fy0 + fh + 22), "FRONT VIEW", fontsize=9)
+    # Dimension lines (no units stated anywhere on sheet!)
+    dim_y = ty0 - 20.0
+    page.draw_line((tx0, dim_y), (tx0 + tw, dim_y), color=(0, 0, 0), width=0.7)
+    for tip, dx in (((tx0, dim_y), -1.0), ((tx0 + tw, dim_y), 1.0)):
+        bx = tip[0] - dx * 8.0
+        a = page.new_shape()
+        a.draw_polyline([tip, (bx, dim_y + 2.5), (bx, dim_y - 2.5), tip])
+        a.finish(fill=(0, 0, 0), color=None)
+        a.commit()
+    page.insert_text((tx0 + tw / 2 - 6, dim_y - 3), "80", fontsize=9)
+    dim_x = tx0 + tw + 20.0
+    page.draw_line((dim_x, fy0), (dim_x, fy0 + fh), color=(0, 0, 0), width=0.7)
+    for tip, dy in (((dim_x, fy0), -1.0), ((dim_x, fy0 + fh), 1.0)):
+        by = tip[1] - dy * 8.0
+        a = page.new_shape()
+        a.draw_polyline([tip, (dim_x + 2.5, by), (dim_x - 2.5, by), tip])
+        a.finish(fill=(0, 0, 0), color=None)
+        a.commit()
+    page.insert_text((dim_x + 5, fy0 + fh / 2 + 3), "10", fontsize=9)
+    # Unclassified bare dimension number that MUST stay blocking after unit confirmation!
+    page.insert_text((500, 260), "42", fontsize=9)
+    doc.save(str(pdf_p))
+    doc.close()
+
+    init_db()
+    client = TestClient(app)
+    with pdf_p.open("rb") as fh:
+        cid = client.post("/api/conversions/upload", files={"file": (pdf_p.name, fh, "application/pdf")}, data={"units": "mm", "projection": "third_angle"}).json()["id"]
+    try:
+        ana = client.post(f"/api/conversions/{cid}/analyze").json()
+        miss0 = ana["analysis"].get("missing_info") or []
+        assert any("units assumed" in m.lower() for m in miss0), f"Expected unit prompt, got {miss0}"
+
+        conf = client.post(
+            f"/api/conversions/{cid}/confirm-clarifications",
+            json={"confirmations": [{"key": "units", "value": "mm", "evidence": "engineer_unit_toggle"}], "rebuild_solid": True},
+        )
+        assert conf.status_code == 200
+        body = conf.json()
+        miss1 = (body.get("report") or {}).get("missing_information") or []
+        assert not any("units assumed" in m.lower() for m in miss1), f"Unit prompt should clear: {miss1}"
+        assert any(e.get("key") == "units" and e.get("source") == "engineer_confirmed" for e in ((body.get("report") or {}).get("engineer_confirmed") or []))
+        assert (body.get("report") or {}).get("unclassified_callouts"), "Unclassified '42' must remain recorded"
+        assert (body.get("report") or {}).get("verification_status") != "VERIFIED", "Unclassified '42' must STILL block VERIFIED"
+    finally:
+        client.delete(f"/api/conversions/{cid}")

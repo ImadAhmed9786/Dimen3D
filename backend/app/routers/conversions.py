@@ -1581,12 +1581,51 @@ def confirm_clarifications(
 
     for it in items:
         key = str(it.get("key") or "").strip()
+        evidence = str(it.get("evidence") or "engineer_panel_confirm")
+
+        # Phase 5 Step 3: One-click unit confirmation (does NOT clear unclassified bare dims!)
+        if key == "units":
+            unit_val = str(it.get("value") or "").strip().lower()
+            if unit_val not in ("mm", "in"):
+                raise HTTPException(status_code=400, detail=f"Invalid unit confirmation '{unit_val}': expected 'mm' or 'in'.")
+            prev_unit = str(analysis_data.get("sheet_summary", {}).get("unit_used") or c.units or "mm").lower()
+            c.units = unit_val
+            params["units"] = unit_val
+            if prev_unit != unit_val:
+                # Explicit scale switch between mm and in (25.4x)
+                factor = 25.4 if (unit_val == "in" and prev_unit == "mm") else (1.0 / 25.4)
+                for pkey in ("length", "width", "height", "outer_diameter", "inner_diameter", "fillet_radius", "chamfer_size"):
+                    if pkey in params and params[pkey]:
+                        params[pkey] = round(float(params[pkey]) * factor, 4)
+                analysis_data["units_converted_from"] = prev_unit
+            ss = dict(analysis_data.get("sheet_summary") or {})
+            ss["unit_assumed"] = False
+            ss["unit_explicit"] = True
+            ss["unit_used"] = unit_val
+            analysis_data["sheet_summary"] = ss
+            mv["missing_info"] = [
+                m for m in (mv.get("missing_info") or [])
+                if "units assumed" not in m.lower() and "units not stated" not in m.lower()
+            ]
+            analysis_data["missing_info"] = [
+                m for m in (analysis_data.get("missing_info") or [])
+                if "units assumed" not in m.lower() and "units not stated" not in m.lower()
+            ]
+            confirmed_log.append({
+                "key": "units",
+                "role": "units",
+                "feature_id": None,
+                "value": unit_val,
+                "source": "engineer_confirmed",
+                "evidence": evidence,
+            })
+            continue
+
         val_mm = float(it.get("value_mm") or 0.0)
         if val_mm <= 0.0:
             raise HTTPException(status_code=400, detail=f"Invalid confirmation value for '{key}': must be > 0 mm.")
         role = str(it.get("role") or ("thickness" if key in ("height", "thickness") else key))
         fid = str(it.get("feature_id") or ("outer_envelope" if role in ("length", "width", "height", "thickness") else ""))
-        evidence = str(it.get("evidence") or "engineer_panel_confirm")
 
         if key in params:
             params[key] = round(val_mm, 3)
