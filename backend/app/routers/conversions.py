@@ -319,8 +319,13 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
             "auto_rotated": prep.get("auto_rotated", False),
         }
 
-    # Extract front-view silhouette metadata ONLY for single-view fallback preview (never multi-view!)
-    if source_type in ("raster", "pdf") and suggested_params.get("part_type") not in ("multiview_feature_graph",):
+    # Extract front-view silhouette metadata ONLY for single-view fallback preview (never overwrite vector-reconstructed profiles!)
+    if (
+        source_type in ("raster", "pdf")
+        and suggested_params.get("part_type") not in ("multiview_feature_graph",)
+        and not suggested_params.get("profile_polygon")
+        and not analysis_payload.get("sheet_summary")
+    ):
         det_views = analysis_payload.get("multiview", {}).get("detected_views", [])
         front_v = next((v for v in det_views if v.get("view_type") == "front"), None)
         front_bounds = front_v.get("bounds") if front_v else geometry.get("bbox")
@@ -427,6 +432,10 @@ def _run_reconstruct(
                 "drawing_ir": analysis_data.get("drawing_ir"),
                 "feature_dim_graph": analysis_data.get("feature_dim_graph"),
                 "fallback_flags": analysis_data.get("fallback_flags", []),
+                "non_geometric_callouts": analysis_data.get("non_geometric_callouts", []),
+                "unclassified_callouts": analysis_data.get("unclassified_callouts", []),
+                "units_converted_from": analysis_data.get("units_converted_from"),
+                "is_assembly": analysis_data.get("is_assembly", False),
             },
             dimensions=dims_data,
             original_image_path=preview_path if (preview_path and preview_path.is_file()) else None,
@@ -456,6 +465,10 @@ def _run_reconstruct(
                 "drawing_ir": analysis_data.get("drawing_ir"),
                 "feature_dim_graph": analysis_data.get("feature_dim_graph"),
                 "fallback_flags": analysis_data.get("fallback_flags", []),
+                "non_geometric_callouts": analysis_data.get("non_geometric_callouts", []),
+                "unclassified_callouts": analysis_data.get("unclassified_callouts", []),
+                "units_converted_from": analysis_data.get("units_converted_from"),
+                "is_assembly": analysis_data.get("is_assembly", False),
             },
             dimensions=dims_data,
             parameters=spec.model_dump(),
