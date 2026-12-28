@@ -1854,7 +1854,11 @@ def _try_build_single_view_stepped_shaft(
             if abs(float(lc["value_mm"]) / 2.0 - r_out) <= 0.3:
                 r_out = round(float(lc["value_mm"]) / 2.0, 3)
                 break
-        segs.append({"x0": round(xa, 3), "x1": round(xb, 3), "r_in": 0.0, "r_out": r_out})
+        # Merge consecutive equal-radius segments (e.g. a keyway end-line splits a single cylindrical step!)
+        if segs and abs(segs[-1]["r_out"] - r_out) <= 0.05:
+            segs[-1]["x1"] = round(xb, 3)
+        else:
+            segs.append({"x0": round(xa, 3), "x1": round(xb, 3), "r_in": 0.0, "r_out": r_out})
 
     if not segs:
         return None

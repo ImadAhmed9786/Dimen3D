@@ -442,10 +442,21 @@ def reconstruct_and_revalidate_multiview(
             fg["base_plate"]["barrel_overlap"] = round(old_ov + 6.0, 1)
             actions.append(f"Increased base barrel_overlap {old_ov} -> {fg['base_plate']['barrel_overlap']} mm to fuse disconnected solids.")
 
-        # Targeted Correction 2: Missing internal cavity when explicit inner Ø callout exists
-        if exp_diams and len(exp_diams) >= 2 and not sec.get("has_internal_cavity", False):
+        # Targeted Correction 2: Missing internal cavity ONLY when explicit bore/inner/thru Ø callout exists!
+        # Never treat the smaller outer step of a solid stepped shaft (e.g. Ø25/Ø20) as a hollow bore!
+        has_explicit_inner = (
+            float(cur_spec_dict.get("inner_diameter", 0.0) or 0.0) > 0.2
+            or any(
+                d.get("kind") == "inner_diameter"
+                or any(k in str(d.get("raw_text") or d.get("label") or "").lower() for k in ("bore", "inner", "thru", "through", "i.d"))
+                for d in (extracted_dims or [])
+            )
+        )
+        segs_cur = list(fg.get("revolve_segments") or [])
+        min_seg_od = min((float(s.get("r_out", 0.0)) * 2.0 for s in segs_cur if float(s.get("r_out", 0.0)) > 0), default=0.0)
+        if has_explicit_inner and exp_diams and len(exp_diams) >= 2 and not sec.get("has_internal_cavity", False):
             inner_target = exp_diams[0]
-            if float(fg.get("forced_bore_mm", 0.0)) < inner_target - 0.5:
+            if (min_seg_od == 0.0 or inner_target < min_seg_od - 1.5) and float(fg.get("forced_bore_mm", 0.0)) < inner_target - 0.5:
                 fg["forced_bore_mm"] = round(inner_target, 2)
                 actions.append(f"Added through-bore cut Ø{inner_target:g} mm to match explicit internal diameter callout.")
 
