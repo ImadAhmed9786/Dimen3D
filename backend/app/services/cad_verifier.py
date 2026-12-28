@@ -608,10 +608,15 @@ def _compute_aligned_view_comparison(
         _, th = cv2.threshold(cv2.GaussianBlur(roi, (3, 3), 0), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         # Morphological close thickens thin lines uniformly so line-thickness variation doesn't break contour matching
         closed = cv2.morphologyEx(th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
-        cnts, _ = cv2.findContours(closed, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-        if not cnts:
+        cnts, hier = cv2.findContours(closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts or hier is None:
             return out
-        best_c = max(cnts, key=cv2.contourArea)
+        top_idxs = [i for i in range(len(cnts)) if int(hier[0][i][3]) == -1]
+        if not top_idxs:
+            return out
+        outer_idx = max(top_idxs, key=lambda i: cv2.contourArea(cnts[i]))
+        best_c = cnts[outer_idx]
+        outer_area = max(float(cv2.contourArea(best_c)), 1.0)
         bx, by, bw, bh = cv2.boundingRect(best_c)
         if bw < 14 or bh < 14:
             return out
@@ -623,6 +628,44 @@ def _compute_aligned_view_comparison(
 
         dm_raw = np.zeros((bh, bw), dtype=np.uint8)
         cv2.drawContours(dm_raw, [best_c - np.array([[[bx, by]]])], -1, 255, thickness=-1)
+
+        # Punch out closed internal holes/bores from the drawing itself (hollow-vs-hollow comparison).
+        # Handles BOTH:
+        #  (a) detached dark hole rings inside the main white body interior (RETR_TREE depth-2), and
+        #  (b) holes bridged to the outer edge by dashed centerlines/leaders (extra depth-1 children).
+        def _children_of(idx: int) -> List[int]:
+            res: List[int] = []
+            c_i = int(hier[0][idx][2])
+            while c_i != -1:
+                res.append(c_i)
+                c_i = int(hier[0][c_i][0])
+            return res
+
+        def _is_compact_hole(ci: int, max_area_frac: float) -> bool:
+            c_area = float(cv2.contourArea(cnts[ci]))
+            if c_area < 0.005 * outer_area or c_area > max_area_frac * outer_area:
+                return False
+            cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+            if cx <= bx + bw * 0.04 or (cx + cw) >= bx + bw * 0.96 or cy <= by + bh * 0.04 or (cy + ch_h) >= by + bh * 0.96:
+                return False
+            hull_area = max(float(cv2.contourArea(cv2.convexHull(cnts[ci]))), 1e-6)
+            solidity = c_area / hull_area
+            extent = c_area / max(float(cw * ch_h), 1.0)
+            perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
+            circ = (4.0 * math.pi * c_area) / (perim * perim)
+            return circ >= 0.60 or (solidity >= 0.88 and extent >= 0.68 and 0.75 <= (cw / max(float(ch_h), 1.0)) <= 1.33)
+
+        direct_children = _children_of(outer_idx)
+        if direct_children:
+            main_int_idx = max(direct_children, key=lambda i: cv2.contourArea(cnts[i]))
+            # (b) extra depth-1 white interiors (bridged by centerlines/leaders)
+            for ci in direct_children:
+                if ci != main_int_idx and _is_compact_hole(ci, max_area_frac=0.65):
+                    cv2.drawContours(dm_raw, [cnts[ci] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
+            # (a) detached depth-2 closed hole/bore rings sitting strictly inside main_int_idx
+            for gi in _children_of(main_int_idx):
+                if _is_compact_hole(gi, max_area_frac=0.88):
+                    cv2.drawContours(dm_raw, [cnts[gi] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
         pad = int(canvas_size * 0.08)
         usable = canvas_size - 2 * pad
         sd = usable / float(max(bw, bh))
