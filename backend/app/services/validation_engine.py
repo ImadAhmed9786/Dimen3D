@@ -290,12 +290,6 @@ def generate_validation_report(
         elif verification_status == "VERIFIED" and (unconsumed_callouts or orphan_features or missing_info):
             verification_status = "NEEDS CLARIFICATION" if missing_info else "PARTIALLY VERIFIED"
 
-    # Phase 4 Step 3: Non-empty unclassified callouts strictly block VERIFIED (never silently drop!)
-    non_geo_callouts = list(analysis.get("non_geometric_callouts") or [])
-    unclassified_callouts = list(analysis.get("unclassified_callouts") or [])
-    if unclassified_callouts and verification_status == "VERIFIED":
-        verification_status = "NEEDS CLARIFICATION"
-
     else:
         failed_features = [
             {"id": ft.get("id"), "name": ft.get("name"), "type": ft.get("type"), "error": ft.get("error")}
@@ -307,6 +301,12 @@ def generate_validation_report(
         orphan_features = []
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
         verification_status = "FAILED" if (not is_valid or failed_features) else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
+
+    # Phase 4 Step 3: Non-empty unclassified callouts strictly block VERIFIED (never silently drop!)
+    non_geo_callouts = list(analysis.get("non_geometric_callouts") or [])
+    unclassified_callouts = list(analysis.get("unclassified_callouts") or [])
+    if unclassified_callouts and verification_status == "VERIFIED":
+        verification_status = "NEEDS CLARIFICATION"
 
     # Honest confidence (never claims 100% accuracy just because solid is valid!)
     base_conf = float(analysis.get("confidence_score", 0.65))
