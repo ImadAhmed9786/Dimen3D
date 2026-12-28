@@ -449,7 +449,7 @@ def reconstruct_and_revalidate_multiview(
             or any(
                 d.get("kind") == "inner_diameter"
                 or any(k in str(d.get("raw_text") or d.get("label") or "").lower() for k in ("bore", "inner", "thru", "through", "i.d"))
-                for d in (extracted_dims or [])
+                for d in (dimensions or [])
             )
         )
         segs_cur = list(fg.get("revolve_segments") or [])
