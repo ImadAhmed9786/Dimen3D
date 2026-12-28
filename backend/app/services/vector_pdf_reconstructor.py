@@ -716,6 +716,15 @@ def _try_build_l_or_u_bracket(
 
     # Cut per-face holes matched from Top & Side views (never silently ignore hole circles!)
     ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [
+        {
+            "id": "outer_envelope",
+            "feature_type": "outer_envelope",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
+        },
+    ]
     if top_v:
         for hi, c in enumerate(top_v.get("circles") or []):
             hd = round(c["diameter"] * mm_per_pt, 3)
@@ -732,6 +741,15 @@ def _try_build_l_or_u_bracket(
                 "constraints": [],
                 "params": {"depth": t + 4.0, "direction": "-", "both": False},
             })
+            features_meta.append({
+                "id": f"top_hole_{hi + 1}",
+                "feature_type": "through_hole",
+                "position_mm": [hx, round(hy + W_mm / 2.0, 3), 0.0],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "top",
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": hd, "depth_mm": t},
+            })
     if side_v:
         for hi, c in enumerate(side_v.get("circles") or []):
             hd = round(c["diameter"] * mm_per_pt, 3)
@@ -747,6 +765,15 @@ def _try_build_l_or_u_bracket(
                 "entities": [{"id": f"sh_{hi}", "kind": "circle", "cx": sy, "cy": sz, "r": round(hd / 2.0, 3)}],
                 "constraints": [],
                 "params": {"depth": L_mm + 4.0, "direction": "+", "both": True},
+            })
+            features_meta.append({
+                "id": f"side_hole_{hi + 1}",
+                "feature_type": "through_hole",
+                "position_mm": [0.0, sy, sz],
+                "orientation": [1.0, 0.0, 0.0],
+                "source_view": "side",
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": hd, "depth_mm": t},
             })
 
     # Apply explicit bend inside/outside fillets when dimensioned; otherwise block VERIFIED honestly!
@@ -766,15 +793,6 @@ def _try_build_l_or_u_bracket(
     else:
         missing_info.append("Sheet-metal bend inside radius not dimensioned — confirm bend radius before manufacturing.")
 
-    features_meta: List[Dict[str, Any]] = [
-        {
-            "id": "outer_envelope",
-            "feature_type": "outer_envelope",
-            "source_view": "front",
-            "explicit_or_inferred": "explicit",
-            "params": {"length_mm": L_mm, "width_mm": W_mm, "height_mm": H_mm},
-        },
-    ]
     if r_leaders and fg_extra.get("bend_fillets"):
         features_meta.append({
             "id": "bend_fillets",
@@ -917,9 +935,29 @@ def _try_build_base_with_cyl_boss(
             "feature_type": "stepped_segment",
             "source_view": "front",
             "explicit_or_inferred": "explicit",
-            "params": {"outer_diameter_mm": boss_od, "inner_diameter_mm": bore_d},
+            "params": {"outer_diameter_mm": boss_od},
         },
     ]
+    if bore_d >= 1.5:
+        features_meta.append({
+            "id": "central_bore",
+            "feature_type": "central_bore",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": bore_d, "depth_mm": H_mm},
+        })
+    for h_d in holes_out:
+        features_meta.append({
+            "id": h_d["id"],
+            "feature_type": "through_hole",
+            "position_mm": [h_d["x"], h_d["y"], 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "top",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": h_d["diameter"], "depth_mm": base_h},
+        })
     spec = ParametricModelSpec(
         part_type="plate_with_holes",
         part_name=f"Boss Base ({L_mm:g}×{W_mm:g}×{H_mm:g} mm)",

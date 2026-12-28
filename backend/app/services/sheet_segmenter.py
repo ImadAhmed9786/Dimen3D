@@ -448,18 +448,23 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
     # Cluster thick geometry strokes into orthographic views (drop stray tiny table/border leftovers)
     raw_views = _cluster_segs_into_views(thick_segs, gap_pt=max(16.0, min(pw, ph) * 0.022))
 
-    # Classify each view using nearest explicit view label first (strictly below view takes priority!)
+    # Classify each view using nearest explicit view label (handles BOTH labels BELOW and labels ABOVE views!)
     used_lbls = set()
     used_types = set()
     views: List[Dict[str, Any]] = []
-    # Match smallest/tightest label-to-view pairs globally so a label below view A never steals view B!
+    # Match smallest/tightest label-to-view pairs globally so a label never steals a neighboring view!
     pairs: List[Tuple[float, int, int]] = []
     for vi, v in enumerate(raw_views):
         for li, vl in enumerate(view_labels):
             dx = abs(vl["x"] - v["cx"])
             dy_below = vl["y"] - v["bbox"][3]
-            if dx <= max(v["w"] * 0.55, 75.0) and (-12.0 <= dy_below <= 70.0):
-                pairs.append((dx * 0.4 + abs(dy_below), vi, li))
+            dy_above = v["bbox"][1] - vl["y"]
+            if dx <= max(v["w"] * 0.60, 80.0):
+                if -12.0 <= dy_below <= 70.0:
+                    pairs.append((dx * 0.4 + abs(dy_below), vi, li))
+                elif -12.0 <= dy_above <= 85.0:
+                    # Slight tiebreak so labels strictly BELOW a view beat accidental labels above an adjacent view
+                    pairs.append((dx * 0.4 + abs(dy_above) + 25.0, vi, li))
     pairs.sort(key=lambda t: t[0])
     assigned_v: Dict[int, Dict[str, Any]] = {}
     for _, vi, li in pairs:
@@ -505,12 +510,20 @@ def segment_pdf_sheet(pdf_path: Path, page_index: int = 0) -> Dict[str, Any]:
                     peers += 1
             return (peers, v["w"] * v["h"])
 
+        def _ortho_hv_frac(v: Dict[str, Any]) -> float:
+            segs = v.get("segs") or []
+            if not segs:
+                return 0.0
+            hv = sum(1 for x1, y1, x2, y2 in segs if abs(x1 - x2) < 0.35 or abs(y1 - y2) < 0.35)
+            return hv / float(len(segs))
+
         if not any(v["view_type"] in ("front", "top") for v in views) and big_unlabeled:
             aligned_candidates = [v for v in big_unlabeled if _align_peers(v)[0] > 0]
             if aligned_candidates:
-                primary = max(aligned_candidates, key=lambda v: (_align_peers(v)[0], len(v["circles"]), v["w"] * v["h"]))
+                # Prefer aligned orthographic views with actual H/V edges over diagonal isometric views!
+                primary = max(aligned_candidates, key=lambda v: (_align_peers(v)[0], 1 if _ortho_hv_frac(v) >= 0.25 else 0, len(v["circles"]), v["w"] * v["h"]))
             else:
-                primary = max(big_unlabeled, key=lambda v: v["w"] * v["h"])
+                primary = max(big_unlabeled, key=lambda v: (1 if _ortho_hv_frac(v) >= 0.25 else 0, v["w"] * v["h"]))
             primary_vt = "top" if primary["circles"] and "top" not in used_types else ("front" if "front" not in used_types else "detail")
             primary["view_type"] = primary_vt
             if primary_vt in ("top", "front", "side"):

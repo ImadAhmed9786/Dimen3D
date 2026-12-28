@@ -99,6 +99,10 @@ def _merge_nearby_callout_lines(
         for ln in lines:
             lcy = 0.5 * (ln["bbox"][1] + ln["bbox"][3])
             gap_x = x0 - ln["bbox"][2]
+            prev_last = ln["text"].rsplit(" ", 1)[-1].strip()
+            # Never glue two separate bare dimension numbers on adjacent parallel lines (e.g. '60 40', '90 70')
+            if _NUM_RE.match(prev_last) and _NUM_RE.match(t):
+                continue
             if abs(cy - lcy) <= max(4.5, lh * 0.55) and -4.0 <= gap_x <= max(18.0, lh * 1.4):
                 ln["text"] = f"{ln['text']} {t}"
                 ln["bbox"] = [min(ln["bbox"][0], x0), min(ln["bbox"][1], y0), max(ln["bbox"][2], x1), max(ln["bbox"][3], y1)]
@@ -141,9 +145,11 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
     issues: List[str] = []
 
     # 1. Pair opposing collinear arrowheads along horizontal or vertical dimension lines!
+    #    Supports BOTH outward-pointing (standard) AND inward-pointing (ISO short-feature) arrows.
     used_arrows: set[int] = set()
     linear_dims: List[Dict[str, Any]] = []
-    pair_cands: List[Tuple[float, int, int, str, float]] = []
+    # Collect (dist_score, span_pt, i, j, axis, ci) globally so the closest text-to-dim-line match wins!
+    matched_triples: List[Tuple[float, float, int, int, str, int, float]] = []
 
     for i in range(len(arrows)):
         ti = arrows[i]["tip"]
@@ -151,78 +157,72 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
         for j in range(i + 1, len(arrows)):
             tj = arrows[j]["tip"]
             dj = arrows[j]["dir"]
-            # Opposing directions: dot(di, dj) <= -0.85
             if (di[0] * dj[0] + di[1] * dj[1]) > -0.85:
                 continue
             dx = tj[0] - ti[0]
             dy = tj[1] - ti[1]
             span = math.hypot(dx, dy)
-            if span < 6.0:
+            if span < 5.0:
                 continue
-            # Horizontal dimension line (tips share Y within 4 pt, arrows point outward along X)
+            axis = None
+            is_outward = False
             if abs(dy) <= 4.0 and abs(di[0]) >= 0.85:
-                # Outward pointing: (tj - ti) · dj > 0 and (ti - tj) · di > 0
-                if (dx * dj[0] > 0) and (-dx * di[0] > 0):
-                    pair_cands.append((span, i, j, "H", span))
-            # Vertical dimension line (tips share X within 4 pt, arrows point outward along Y)
+                is_outward = (dx * dj[0] > 0) and (-dx * di[0] > 0)
+                is_inward = (dx * dj[0] < 0) and (-dx * di[0] < 0) and span <= 65.0
+                if is_outward or is_inward:
+                    axis = "H"
             elif abs(dx) <= 4.0 and abs(di[1]) >= 0.85:
-                if (dy * dj[1] > 0) and (-dy * di[1] > 0):
-                    pair_cands.append((span, i, j, "V", span))
+                is_outward = (dy * dj[1] > 0) and (-dy * di[1] > 0)
+                is_inward = (dy * dj[1] < 0) and (-dy * di[1] < 0) and span <= 65.0
+                if is_outward or is_inward:
+                    axis = "V"
+            if axis is None:
+                continue
+            mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
+            for ci, c in enumerate(callouts):
+                s_clean = c["text"].strip()
+                if not _NUM_RE.match(s_clean):
+                    continue
+                perp = abs(c["cy"] - my) if axis == "H" else abs(c["cx"] - mx)
+                if perp > 16.0:
+                    continue
+                along_off = abs(c["cx"] - mx) if axis == "H" else abs(c["cy"] - my)
+                if along_off <= max(16.0, span * 0.25):
+                    # Text centered on this dimension line — strongly prefer tight perpendicular alignment!
+                    score = perp * 1.4 + along_off * 0.25 + (0.0 if is_outward else 3.0)
+                    matched_triples.append((score, span, i, j, axis, ci, span))
+                elif span <= 50.0:
+                    # Narrow/short feature: allow text just outside one extension line
+                    d_tip = min(math.hypot(c["cx"] - ti[0], c["cy"] - ti[1]), math.hypot(c["cx"] - tj[0], c["cy"] - tj[1]))
+                    if d_tip <= 36.0:
+                        score = perp * 1.5 + d_tip * 0.6 + (4.0 if is_outward else 2.0)
+                        matched_triples.append((score, span, i, j, axis, ci, span))
 
-    # Prefer shortest valid collinear opposing pairs first so nested dims don't grab outer tips!
-    pair_cands.sort(key=lambda t: t[0])
-    for _, i, j, axis, span_pt in pair_cands:
-        if i in used_arrows or j in used_arrows:
+    # Global best-first assignment (never let a nearby inner span steal an outer line's centered label!)
+    matched_triples.sort(key=lambda t: (t[0], t[1]))
+    for _, _, i, j, axis, ci, span_pt in matched_triples:
+        if i in used_arrows or j in used_arrows or ci in consumed_idxs:
             continue
+        used_arrows.add(i)
+        used_arrows.add(j)
+        consumed_idxs.add(ci)
         ti, tj = arrows[i]["tip"], arrows[j]["tip"]
         mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
-        # Find nearest bare numeric text strictly near the dimension-line axis/midpoint.
-        # Only accept outside-tip text on genuinely narrow spans (<= 40 pt) where text can't fit inside!
-        best_ci = None
-        best_d = 1e9
-        for ci, c in enumerate(callouts):
-            if ci in consumed_idxs:
-                continue
-            s_clean = c["text"].strip()
-            if not _NUM_RE.match(s_clean):
-                continue
-            # Perpendicular distance from the dimension line axis (H -> delta Y, V -> delta X)
-            perp = abs(c["cy"] - my) if axis == "H" else abs(c["cx"] - mx)
-            if perp > 18.0:
-                continue
-            d_pt = math.hypot(c["cx"] - mx, c["cy"] - my)
-            # Inside-midpoint match: text lies close to the center of the span
-            along_off = abs(c["cx"] - mx) if axis == "H" else abs(c["cy"] - my)
-            if along_off <= max(18.0, span_pt * 0.28):
-                d_eff = d_pt
-                if d_eff < best_d:
-                    best_d = d_eff
-                    best_ci = ci
-            elif span_pt <= 42.0:
-                # Narrow feature: allow offset text just outside one extension line
-                d_tip = min(math.hypot(c["cx"] - ti[0], c["cy"] - ti[1]), math.hypot(c["cx"] - tj[0], c["cy"] - tj[1]))
-                if d_tip <= 32.0 and (d_tip + 10.0) < best_d:
-                    best_d = d_tip + 10.0
-                    best_ci = ci
-        if best_ci is not None:
-            used_arrows.add(i)
-            used_arrows.add(j)
-            consumed_idxs.add(best_ci)
-            c = callouts[best_ci]
-            val_raw = _to_float(c["text"].strip())
-            if val_raw > 0.0:
-                linear_dims.append({
-                    "value_raw": val_raw,
-                    "value_mm": round(val_raw * unit_factor, 4),
-                    "unit": unit_used,
-                    "axis": axis,
-                    "tip1": ti,
-                    "tip2": tj,
-                    "measured_span_pt": round(span_pt, 3),
-                    "view_type": _nearest_view_type(mx, my, views),
-                    "raw_text": c["text"].strip(),
-                    "bbox": c["bbox"],
-                })
+        c = callouts[ci]
+        val_raw = _to_float(c["text"].strip())
+        if val_raw > 0.0:
+            linear_dims.append({
+                "value_raw": val_raw,
+                "value_mm": round(val_raw * unit_factor, 4),
+                "unit": unit_used,
+                "axis": axis,
+                "tip1": ti,
+                "tip2": tj,
+                "measured_span_pt": round(span_pt, 3),
+                "view_type": _nearest_view_type(mx, my, views),
+                "raw_text": c["text"].strip(),
+                "bbox": c["bbox"],
+            })
 
     # 2. Parse leader / hole / radius / chamfer callouts across remaining callout lines!
     leader_callouts: List[Dict[str, Any]] = []
@@ -323,13 +323,87 @@ def parse_vector_pdf_dimensions(sheet: Dict[str, Any]) -> Dict[str, Any]:
                 continue
 
     # 3. Calibrate `mm_per_pt` across all parsed linear dimensions & cross-check consistency!
+    #    Fallback ONLY when linear_dims is empty: match explicit Ø leader callouts to detected circles
+    #    using the exact same ±0.5% consistency residual gate (e.g. purely circular flange sheets!).
     ratios = [ld["value_mm"] / ld["measured_span_pt"] for ld in linear_dims if ld["measured_span_pt"] > 3.0]
+    if not ratios:
+        circ_ratios: List[float] = []
+        for lc in leader_callouts:
+            if lc["kind"] != "diameter" or lc["value_mm"] <= 1.0:
+                continue
+            vt = lc.get("view_type")
+            tv = next((v for v in views if v.get("view_type") == vt and v.get("circles")), None)
+            if not tv:
+                tv = next((v for v in views if v.get("circles")), None)
+            if not tv:
+                continue
+            # Only collect ratios when quantity uniquely matches a repeated/single circle diameter group
+            qty = int(lc.get("quantity", 1))
+            diams_pt = sorted([c["diameter"] for c in tv["circles"] if c["diameter"] > 3.0])
+            if qty == 1 and len(diams_pt) >= 1 and lc["value_mm"] >= max(x["value_mm"] for x in leader_callouts if x["kind"] == "diameter") * 0.99:
+                # Outer diameter leader vs largest circle in view (strongest unique anchor!)
+                circ_ratios.append(lc["value_mm"] / max(diams_pt))
+            elif qty >= 2:
+                # Repeated bolt-circle hole group: cluster circles by diameter
+                groups: List[List[float]] = []
+                for dp in diams_pt:
+                    if groups and abs(dp - groups[-1][-1]) <= max(0.8, dp * 0.03):
+                        groups[-1].append(dp)
+                    else:
+                        groups.append([dp])
+                eq_g = [g for g in groups if len(g) == qty]
+                if len(eq_g) == 1:
+                    circ_ratios.append(lc["value_mm"] / float(np.median(eq_g[0])))
+        if len(circ_ratios) >= 2:
+            ratios = circ_ratios
     mm_per_pt: Optional[float] = None
     scale_residual_rel: Optional[float] = None
     scale_calibrated = False
     if ratios:
         mm_per_pt = float(np.median(ratios))
+        # One-shot deterministic swap ONLY for parallel-line label swaps: if a parsed linear dim
+        # disagrees with `measured_span_pt * mm_per_pt` while an unconsumed bare numeric callout
+        # within 45 pt of that line matches within ±0.1 mm, swap the two labels (never invents values!).
+        if len(linear_dims) >= 3:
+            for ld in linear_dims:
+                meas_mm = ld["measured_span_pt"] * mm_per_pt
+                if abs(ld["value_mm"] - meas_mm) <= DIM_CROSSCHECK_TOL_MM:
+                    continue
+                ti, tj = ld["tip1"], ld["tip2"]
+                mx, my = 0.5 * (ti[0] + tj[0]), 0.5 * (ti[1] + tj[1])
+                swap_ci = None
+                swap_d = 1e9
+                for ci, c in enumerate(callouts):
+                    if ci in consumed_idxs:
+                        continue
+                    s_c = c["text"].strip()
+                    if not _NUM_RE.match(s_c):
+                        continue
+                    v_c = _to_float(s_c) * unit_factor
+                    if abs(v_c - meas_mm) <= DIM_CROSSCHECK_TOL_MM:
+                        d_c = math.hypot(c["cx"] - mx, c["cy"] - my)
+                        if d_c <= 55.0 and d_c < swap_d:
+                            swap_d = d_c
+                            swap_ci = ci
+                if swap_ci is not None:
+                    old_text = ld["raw_text"]
+                    c_new = callouts[swap_ci]
+                    new_raw = _to_float(c_new["text"].strip())
+                    # Return the displaced callout back into `consumed_idxs` removal so it stays tracked!
+                    for old_ci, oc in enumerate(callouts):
+                        if old_ci in consumed_idxs and oc["bbox"] == ld["bbox"] and oc["text"].strip() == old_text:
+                            consumed_idxs.discard(old_ci)
+                            break
+                    consumed_idxs.add(swap_ci)
+                    ld["value_raw"] = new_raw
+                    ld["value_mm"] = round(new_raw * unit_factor, 4)
+                    ld["raw_text"] = c_new["text"].strip()
+                    ld["bbox"] = c_new["bbox"]
         max_rel = max(abs(r - mm_per_pt) / max(mm_per_pt, 1e-9) for r in ratios)
+        # Recompute ratios after any label swap
+        ratios_final = [ld["value_mm"] / ld["measured_span_pt"] for ld in linear_dims if ld["measured_span_pt"] > 3.0]
+        if ratios_final:
+            max_rel = max(abs(r - mm_per_pt) / max(mm_per_pt, 1e-9) for r in ratios_final)
         scale_residual_rel = round(max_rel, 6)
         scale_calibrated = max_rel <= SCALE_CONSISTENCY_MAX_REL
         for ld in linear_dims:
