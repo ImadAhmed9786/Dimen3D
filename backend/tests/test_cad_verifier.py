@@ -66,7 +66,7 @@ def test_verifier_honest_status_gates_and_section_cut(tmp_path: Path):
     assert v_offline["checks"]["CHECK_E_DIMENSIONS"]["failed_count"] == 0
     assert (tmp_path / "offline_v.png").is_file()
 
-    # With critic VERIFIED + passing dims + valid single solid + section cut -> VERIFIED!
+    # Phase 7 Step 1: AI critic verdict alone WITHOUT feature_dim_graph MUST NOT issue VERIFIED!
     v_ok = verify_cad_against_drawing(
         part=part,
         cad_result=cad_res,
@@ -78,7 +78,9 @@ def test_verifier_honest_status_gates_and_section_cut(tmp_path: Path):
         section_plane="YZ",
         critic_verdict="VERIFIED",
     )
-    assert v_ok["accuracy_status"] == "VERIFIED"
+    assert v_ok["accuracy_status"] == "NEEDS_CORRECTION"
+    assert v_ok["verification_status"] != "VERIFIED"
+    assert any("legacy_global_pool" in m for m in v_ok["missing_dimensions"])
 
     # With a WRONG explicit dimension (120 vs actual 100) -> MUST block VERIFIED even if critic said VERIFIED!
     wrong_dims = [{"value": 120.0, "kind": "diameter", "unit": "mm", "confidence": 0.95, "label": "OD"}]
@@ -145,7 +147,9 @@ def test_iterative_repair_loop_tracks_best_iteration(tmp_path: Path):
             max_attempts=5,
             verification_image_path=tmp_path / "proof.png",
         )
-    assert bundle["accuracy_status"] == "VERIFIED"
+    # Phase 7 Step 1: critic VERIFIED without feature_dim_graph caps below VERIFIED!
+    assert bundle["accuracy_status"] != "VERIFIED"
+    assert bundle["verification"]["verification_status"] != "VERIFIED"
     assert len(bundle["iteration_history"]) == 2
     assert bundle["iteration_history"][0]["dim_failed"] == 1
     assert bundle["iteration_history"][1]["dim_failed"] == 0

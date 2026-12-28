@@ -216,7 +216,9 @@ def test_ai_cad_coder_self_repair_loop(tmp_path: Path):
          patch("app.services.ai_cad_coder._call_gemini_critic_and_repair", side_effect=fake_critic):
         out = generate_and_verify_cad_script(img, "fake-key", [], [], max_attempts=3)
     assert out["attempts"] == 1
-    assert out["accuracy_status"] == "VERIFIED"
+    # Phase 7 Step 1: mocked AI critic VERIFIED without feature_dim_graph cannot bypass deterministic checks!
+    assert out["accuracy_status"] != "VERIFIED"
+    assert out["verification"]["verification_status"] != "VERIFIED"
     assert out["part_name"] == "Stepped Flanged Hub"
     assert out["script_params"]["length"] == 80.0
 

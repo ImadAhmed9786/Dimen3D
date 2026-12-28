@@ -1069,8 +1069,8 @@ def verify_cad_against_drawing(
     )
     check_b_ok = (side_cmp.get("status") == "PASS") if side_cmp.get("available") else True
     check_c_ok = (top_cmp.get("status") == "PASS") if top_cmp.get("available") else True
-    # Phase 6 Step 1: deterministic_verified NEVER qualifies in legacy_global_pool mode!
-    if critic_verdict is None and dim_check.get("mode") != "feature_linked":
+    # Phase 7 Step 1: BOTH VERIFIED paths strictly require feature_linked dimension binding!
+    if dim_check.get("mode") != "feature_linked":
         legacy_msg = (
             "Feature-to-dimension graph missing (legacy_global_pool mode cannot issue VERIFIED — "
             "bind explicit dimensions to envelope axes and features)."
@@ -1100,21 +1100,35 @@ def verify_cad_against_drawing(
         and all_deltas_within_01
     )
 
+    # AI critic VERIFIED path also requires feature_linked mode AND ALL deterministic checks!
+    critic_verified = (
+        critic_verdict == "VERIFIED"
+        and dim_check.get("mode") == "feature_linked"
+        and check_a_status == "PASS"
+        and check_b_ok
+        and check_c_ok
+        and section["status"] == "PASS"
+        and dim_check.get("status") == "PASS"
+        and int(dim_check.get("failed_count", 0)) == 0
+        and int(dim_check.get("unverified_count", 0)) == 0
+        and int(dim_check.get("checked_count", 0)) > 0
+        and integrity["status"] == "PASS"
+        and len(unconsumed_callouts) == 0
+        and len(orphan_features) == 0
+        and len(fdg_ambiguities) == 0
+        and len(missing_list) == 0
+        and len(fallback_flags) == 0
+        and len(failed_features) == 0
+        and not has_critical_mismatch
+        and all_deltas_within_01
+    )
+
     # Strict honest status gate: NEVER report VERIFIED just because solid is watertight!
     if integrity["status"] != "PASS" or dim_check["failed_count"] > 0 or has_critical_mismatch or failed_features:
         accuracy_status = "NEEDS_CORRECTION"
     elif fallback_flags:
         accuracy_status = "NEEDS_CORRECTION"
-    elif deterministic_verified:
-        accuracy_status = "VERIFIED"
-    elif (
-        critic_verdict == "VERIFIED"
-        and section["status"] == "PASS"
-        and integrity["status"] == "PASS"
-        and int(dim_check.get("failed_count", 0)) == 0
-        and len(unconsumed_callouts) == 0
-        and not missing_list
-    ):
+    elif deterministic_verified or critic_verified:
         accuracy_status = "VERIFIED"
     elif critic_verdict == "INSUFFICIENT_INFO" or (not explicit_dims and not critic_verdict):
         accuracy_status = "INSUFFICIENT_INFO"
