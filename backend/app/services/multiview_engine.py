@@ -148,6 +148,340 @@ def consolidate_depth_clarifications(missing_info: List[str]) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Phase 14: thread / chamfer-angle callout consumption. A bound thread
+# callout whose depiction (tap-drill/minor circles) is modeled but whose
+# depth is not dimensioned, and a chamfer callout that dimensions only an
+# angle, each block VERIFIED -- but as ONE precise question naming the
+# thread/chamfer and the missing depth/size, not as a generic "bound
+# dimension not modeled" echo plus a separate edge-treatment note.
+# Distinct blockers (unclassified annotations, unclosed profiles, ...)
+# stay separate and untouched; nothing is dropped or modeled by guessing.
+# ---------------------------------------------------------------------------
+
+_CHAMFER_ITEM_RE = re.compile(
+    r"^Chamfer callout '(?P<text>[^']*)' not modeled", re.IGNORECASE)
+_THREAD_ECHO_KINDS = {"thread_callout"}
+_CHAMFER_ECHO_KINDS = {"chamfer_callout", "angle_callout",
+                       "countersink_callout"}
+
+
+def consolidate_thread_chamfer_clarifications(
+        missing_info: List[str]) -> List[str]:
+    """Fold unmodeled thread-depth / chamfer-size blockers into one question.
+
+    Fires only on (a) bound thread-callout echoes, (b) bound chamfer/angle
+    echoes, and (c) generic-plate chamfer items. Every other blocker is
+    preserved verbatim and in place; the folded question takes the
+    position of the first folded item. Duplicate callouts (same text)
+    are named once.
+    """
+    items = [str(m) for m in (missing_info or []) if str(m).strip()]
+    clauses: List[str] = []
+    seen: set = set()
+    out: List[str] = []
+    slot: Optional[int] = None
+    for m in items:
+        clause = None
+        echo = _BOUND_ECHO_RE.match(m)
+        cham = _CHAMFER_ITEM_RE.match(m)
+        if echo and echo.group("kind") in _THREAD_ECHO_KINDS:
+            text = echo.group("text")
+            clause = (
+                f"the thread depth/axial extent (or THRU) of '{text}' "
+                f"({echo.group('desc')}; thread major/pitch is dimensioned "
+                f"and its tap/minor depiction may be modeled, but no "
+                f"depth is dimensioned or modeled within ±0.1 mm)")
+            key = ("thread", text.strip().upper())
+        elif echo and echo.group("kind") in _CHAMFER_ECHO_KINDS:
+            text = echo.group("text")
+            clause = (
+                f"the chamfer/countersink size (leg or depth) and edge "
+                f"location for '{text}' ({echo.group('desc')}; the angle "
+                f"is dimensioned but the size is not modeled within "
+                f"±0.1 mm)")
+            key = ("chamfer", text.strip().upper())
+        elif cham:
+            text = cham.group("text")
+            clause = (
+                f"the chamfer size (leg or depth) and edge location for "
+                f"'{text}' (angle dimensioned, edge treatment not modeled "
+                f"by the generic plate builder)")
+            key = ("chamfer", text.strip().upper())
+        if clause is None:
+            out.append(m)
+            continue
+        if slot is None:
+            slot = len(out)
+            out.append("")  # placeholder for the folded question
+        if key not in seen:
+            seen.add(key)
+            clauses.append(clause)
+    if not clauses or slot is None:
+        return items
+    out[slot] = (
+        "One clarification needed — what is "
+        + ", and what is ".join(clauses)
+        + "? VERIFIED is blocked until this is confirmed; no depth/size "
+          "has been guessed.")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 15: bound-dimension echo consolidation.  Spec-table / limit /
+# explicit-unit bound dims that no builder modeled (belt pitch, pitch
+# diameter, variant-table inch values) each echo as a separate blocker;
+# fold duplicates and ask ONE precise question naming each distinct
+# value and what feature it dimensions.  Nothing is dropped or modeled
+# by guessing -- VERIFIED stays blocked.
+# ---------------------------------------------------------------------------
+
+_BOUND_AGG_RE = re.compile(
+    r"^(\d+) bound dimension\(s\) not modeled \(no solid built\): (.+)\.$")
+
+
+_EXTRUSION_STOCK_RE = re.compile(
+    r"^Extrusion length ([\d.]+) mm taken from stock/delivery text")
+_DELIVERY_ECHO_RE = re.compile(
+    r"^Bound dimension '(?P<text>[^']*)' \(delivery_callout, "
+    r"delivery callout\) is not modeled")
+
+
+def consolidate_bound_dimension_clarifications(
+        missing_info: List[str]) -> List[str]:
+    items = [str(m) for m in (missing_info or []) if str(m).strip()]
+    # Phase 15 round 5: stock/delivery length echo + extrusion-length
+    # item are ONE cut-length decision (same length value), not two
+    # blockers.  The profile stays modeled at the stock length and
+    # VERIFIED stays blocked until the engineer confirms the cut
+    # length -- nothing is guessed.  Mismatched lengths never fold.
+    _stock = next((m for m in items if _EXTRUSION_STOCK_RE.match(m)),
+                  None)
+    _delivery = next((m for m in items if _DELIVERY_ECHO_RE.match(m)),
+                     None)
+    if _stock and _delivery:
+        _len = _EXTRUSION_STOCK_RE.match(_stock).group(1)
+        _dtext = _DELIVERY_ECHO_RE.match(_delivery).group("text")
+        if _len in _dtext:
+            _folded = (
+                f"One clarification needed — confirm the cut part "
+                f"length: the extrusion profile is modeled at the "
+                f"stock/delivery length {_len} mm ('{_dtext}'), "
+                f"which comes from delivery text, not a dimensioned "
+                f"view. Is {_len} mm the required part length, or "
+                f"what length should the profile be cut to? VERIFIED "
+                f"is blocked until confirmed; no cut length has been "
+                f"guessed.")
+            items = [_folded if m is _stock else m
+                     for m in items if m is not _delivery]
+    out: List[str] = []
+    echoes: List[str] = []
+    echo_total = 0
+    first_echo: Optional[str] = None
+    seen: set = set()
+    slot: Optional[int] = None
+    for m in items:
+        agg = _BOUND_AGG_RE.match(m)
+        if agg:
+            entries = [e.strip() for e in agg.group(2).split(", ")]
+            distinct = []
+            for e in entries:
+                if e not in distinct:
+                    distinct.append(e)
+            if len(distinct) == len(entries):
+                out.append(m)
+            else:
+                out.append(
+                    f"{len(distinct)} distinct bound dimension(s) not "
+                    f"modeled (no solid built; {len(entries)} table/"
+                    f"variant entries): {', '.join(distinct)}. Confirm "
+                    f"which variant/feature each dimensions before "
+                    f"VERIFIED.")
+            continue
+        echo = _BOUND_ECHO_RE.match(m)
+        if echo and echo.group("kind") not in (
+                _THREAD_ECHO_KINDS | _CHAMFER_ECHO_KINDS):
+            key = (echo.group("text").strip().upper(), echo.group("kind"))
+            if slot is None:
+                slot = len(out)
+                out.append("")
+                first_echo = m
+            echo_total += 1
+            if key not in seen:
+                seen.add(key)
+                echoes.append(
+                    f"'{echo.group('text')}' ({echo.group('kind')}, "
+                    f"{echo.group('desc')})")
+            continue
+        out.append(m)
+    if slot is None:
+        return out
+    if len(echoes) < 2:
+        if echo_total > len(echoes) and first_echo is not None:
+            # Duplicate echoes of one bound callout (same symbol on
+            # two variant views): one precise item, count preserved.
+            out[slot] = first_echo.rstrip(".") + (
+                f" (same callout on {echo_total} views; one "
+                f"clarification).")
+            return out
+        # A lone echo keeps its original precise wording.
+        return items
+    out[slot] = (
+        "One clarification needed — bound dimension(s) "
+        + "; ".join(echoes)
+        + " are not modeled within ±0.1 mm. What feature does each "
+          "dimension (spec-table value, pitch/limit, or a modeled "
+          "feature at a different size)? VERIFIED is blocked until "
+          "confirmed; none has been guessed or dropped.")
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 6 (worker R): raster variant-table clarification.
+# A variant table keyed to dimension letters on a raster isometric
+# view already asks the one real question (select a variant; the
+# visible hole pattern is undimensioned).  The same sheet also trips
+# generic detectors that restate that question or apply inapplicable
+# gates: the parametric-symbol detector (same letters/table), the
+# multi-part detector (station/size words in prose), dimension-line
+# scale calibration (raster isometric ink is never to scale -- the
+# table values are authoritative), and bound-dimension echoes of the
+# variant table entries themselves.  Those echoes fold away only
+# when the variant-table item is present; every distinct blocker
+# stays.  Nothing is modeled or resolved by guessing.
+# ---------------------------------------------------------------------------
+
+_VARIANT_TABLE_ITEM_RE = re.compile(
+    r"^Variant (?:table keyed to|envelope bound from) raster isometric"
+    r" dimension letters")
+_VARIANT_ECHO_RES = (
+    re.compile(r"^Parametric drawing: dimensions are symbols"),
+    re.compile(r"^Multi-part detail sheet detected"),
+    re.compile(r"^Dimension-line scale could not be calibrated"),
+    re.compile(r"^\d+ (?:distinct )?bound dimension\(s\) not modeled"
+               r" \(no solid built; \d+ table/variant entries\)"),
+)
+
+
+def consolidate_variant_table_clarifications(
+        missing_info: List[str]) -> List[str]:
+    items = [str(m) for m in (missing_info or []) if str(m).strip()]
+    if not any(_VARIANT_TABLE_ITEM_RE.match(m) for m in items):
+        return items
+    return [m for m in items
+            if not any(r.match(m) for r in _VARIANT_ECHO_RES)]
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 5 (worker O): same-feature clarification folding.
+# A groove/hidden line pair seen in two companion elevations at the
+# same spacing (within 0.05 mm) is one undimensioned feature, not
+# two blockers; differing spacings stay separate.  A half-section
+# interpretation confirm + assigned-thread depth confirm + reference
+# range datum confirm on one turned elevation fold into one numbered
+# question preserving each clause verbatim in substance.  Nothing is
+# dropped or resolved by guessing in either fold.
+# ---------------------------------------------------------------------------
+
+_GROOVE_ITEM_RE = re.compile(
+    r"^Groove/hidden feature in (\w+) companion elevation: symmetric "
+    r"line pair spacing ([\d.]+) mm about profile face centre "
+    r"\(face ([\d.]+)–([\d.]+) mm\)")
+
+
+def consolidate_groove_clarifications(
+        missing_info: List[str]) -> List[str]:
+    items = [str(m) for m in (missing_info or []) if str(m).strip()]
+    grooves = [(m, _GROOVE_ITEM_RE.match(m)) for m in items]
+    grooves = [(m, g) for m, g in grooves if g]
+    if len(grooves) < 2:
+        return items
+    spacings = [float(g.group(2)) for _m, g in grooves]
+    if max(spacings) - min(spacings) > 0.05:
+        return items  # distinct features: never fold
+    views = " and ".join(
+        f"{g.group(1)} (face {g.group(3)}–{g.group(4)} mm)"
+        for _m, g in grooves)
+    folded = (
+        f"One clarification needed — groove/hidden feature seen in "
+        f"the {views} companion elevations: symmetric line pair "
+        f"spacing {' / '.join(f'{s:g}' for s in spacings)} mm about "
+        f"the profile face centre in each view (same feature, "
+        f"spacings agree within 0.05 mm) — groove depth/profile is "
+        f"not dimensioned in any view. What is the groove depth and "
+        f"profile? VERIFIED is blocked until confirmed; no depth has "
+        f"been guessed.")
+    out, placed = [], False
+    groove_set = {id(m) for m, _g in grooves}
+    for m in items:
+        if id(m) in groove_set:
+            if not placed:
+                out.append(folded)
+                placed = True
+            continue
+        out.append(m)
+    return out
+
+
+_SECTION_CONFIRM_RE = re.compile(
+    r"^Single (\w+) elevation read as a half-section:")
+_THREAD_DEPTH_CONFIRM_RE = re.compile(
+    r"^Thread (\S+) in the single (\w+) elevation is assigned to "
+    r"the internal (Ø[\d.]+ mm) band at axial ([\d.]+–[\d.]+ mm) "
+    r"\(major (Ø[\d.]+ mm), tap (Ø[\d.]+ mm)\)")
+_REFERENCE_RANGE_RE = re.compile(
+    r"^Reference dimension '(\([\d.]+-[\d.]+\))' not consumed: "
+    r"(.+?) — confirm the reference span datum faces")
+
+
+def consolidate_section_thread_reference_clarifications(
+        missing_info: List[str]) -> List[str]:
+    items = [str(m) for m in (missing_info or []) if str(m).strip()]
+    clauses: List[str] = []
+    folded_ids = set()
+    for m in items:
+        s = _SECTION_CONFIRM_RE.match(m)
+        if s:
+            clauses.append(
+                f"confirm the single {s.group(1)} elevation is a "
+                f"half-section (outer radii from the full silhouette "
+                f"side, bore/step radii from the section side)")
+            folded_ids.add(id(m))
+            continue
+        t = _THREAD_DEPTH_CONFIRM_RE.match(m)
+        if t:
+            clauses.append(
+                f"confirm the depth and handedness of thread "
+                f"{t.group(1)} assigned to the internal "
+                f"{t.group(3)} band at axial {t.group(4)} "
+                f"(major {t.group(5)}, tap {t.group(6)}; no depth "
+                f"has been guessed)")
+            folded_ids.add(id(m))
+            continue
+        r = _REFERENCE_RANGE_RE.match(m)
+        if r:
+            clauses.append(
+                f"confirm the datum faces of reference dimension "
+                f"'{r.group(1)}' ({r.group(2)})")
+            folded_ids.add(id(m))
+    if len(clauses) < 2:
+        return items
+    folded = (
+        "One clarification needed — "
+        + "; ".join(f"({i + 1}) {c}" for i, c in enumerate(clauses))
+        + ". VERIFIED is blocked until each is confirmed; none has "
+          "been guessed or dropped.")
+    out, placed = [], False
+    for m in items:
+        if id(m) in folded_ids:
+            if not placed:
+                out.append(folded)
+                placed = True
+            continue
+        out.append(m)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # Phase 12: envelope / thickness tagging + view pairing / scale consistency.
 #
 # Dimension data reaching this engine is usually unbound text extraction
@@ -168,6 +502,206 @@ def consolidate_depth_clarifications(missing_info: List[str]) -> List[str]:
 
 _SCALE_GATE_REL = 0.005  # +-0.5% scale gate (unchanged)
 _LINEAR_KINDS = {"unknown", "linear", "length", "width", "height", "thickness", "wall_thickness"}
+# Phase 14: bound callouts that dimension a linear extent without an
+# explicit length/width/height kind. Dual-unit dims are corroborated by
+# construction (two unit statements of one value, validated upstream);
+# leader/ordinate/unarrowed dims are candidates only -- envelope roles
+# still require span/aspect/extent cross-checks, never the leader alone.
+_LINEAR_CALLOUT_KINDS = {
+    "dual_unit_dimension", "explicit_unit_dimension", "bound_dimension",
+    "ordinate_dimension", "unarrowed_dimension", "edge_on_strip_dimension",
+    "leader_dimension", "linear_dimension", "fit_dimension",
+}
+_DIAMETER_KINDS = {"diameter", "circle_diameter", "diameter_dimension",
+                   "radial_diameter", "countersink_diameter"}
+# Raw text that proves a callout is NOT a linear envelope extent even
+# when its kind is generic: diameter/radius/thread/angle/depth/hole
+# descriptors dimension features, not the envelope.
+_NON_LINEAR_RAW_RE = re.compile(
+    r"[Ø⌀∅ϕΦφ]|\bR\s*\d|\bM\d+(?:\.\d+)?\s*(?:x|×)?\s*\d*\.?\d*\b.*\b(?:tap|thru|thread)"
+    r"|\d\s*°|\b(?:deep|depth|thru|through|hole|bore|tap|thread|chamfer|"
+    r"countersink|counterbore|hex|socket)\b",
+    re.IGNORECASE)
+# Stock values may be decimal, leading-dot, fraction, or mixed fraction
+# (title blocks: '1/4" Thick', '1-1/2 in thick', '.250" THK'), optionally
+# followed by a bracketed dual-unit partner ('thickness 6.35 [.250]').
+_STOCK_VALUE = r"(\d+\s*-\s*\d+/\d+|\d+/\d+|\d+(?:\.\d+)?|\.\d+)"
+_STOCK_BRACKET = r"(?:\s*[\[(]\s*(\d+(?:\.\d+)?|\.\d+)\s*(?:mm|in\.?|\")?\s*[\])])?"
+_STOCK_PATTERNS = (
+    re.compile(r"\bt\s*=\s*" + _STOCK_VALUE + r"\s*(mm|in\.?|\")?"
+               + _STOCK_BRACKET, re.IGNORECASE),
+    re.compile(r"\b(?:stock\s+)?(?:thickness|thk\.?)\s*(?:=|:)?\s*"
+               + _STOCK_VALUE + r"\s*(mm|in\.?|\")?" + _STOCK_BRACKET,
+               re.IGNORECASE),
+    re.compile(r"(?<![\d.])" + _STOCK_VALUE + r"\s*(mm|in\.?|\")\s*"
+               r"(?:thick|thickness|thk)\b" + _STOCK_BRACKET,
+               re.IGNORECASE),
+)
+
+
+def _stock_number(text: str) -> float:
+    """Decimal / fraction / mixed-fraction stock value as float."""
+    t = re.sub(r"\s+", "", str(text))
+    m = re.fullmatch(r"(\d+)-(\d+)/(\d+)", t)
+    if m:
+        return int(m.group(1)) + int(m.group(2)) / int(m.group(3))
+    m = re.fullmatch(r"(\d+)/(\d+)", t)
+    if m:
+        return int(m.group(1)) / int(m.group(2))
+    return float(t)
+_DIAMETER_TEXT_RE = re.compile(
+    r"(?P<qty>\d+\s*[x×]\s*)?[Ø⌀∅ϕΦφ]\s*(?P<val>\d+(?:\.\d+)?)"
+    r"\s*(?P<unit>mm|in\.?|\")?", re.IGNORECASE)
+
+
+def _descriptor_evidence(
+    dims: List[Dict[str, Any]], geometry: Dict[str, Any], default_unit: str
+) -> Dict[str, Any]:
+    """Stock-thickness (t=) and diameter descriptor evidence with provenance.
+
+    Sources: dimension raw_texts and sheet texts (material/stock notes
+    like 'SUS316L t = 2.0 0.08"' rarely arrive as parsed dims). A unique
+    stock value is tagged; conflicting distinct values stay ambiguous.
+    Diameter descriptors exclude quantity-prefixed hole patterns and
+    parenthesized dual-unit restatements. Nothing here tags an envelope
+    role by itself -- callers cross-check against view extents.
+    """
+    stock: List[Dict[str, Any]] = []
+    diameters: List[Dict[str, Any]] = []
+    texts: List[str] = []
+    for d in dims:
+        raw = str(d.get("raw_text") or d.get("label") or "")
+        if raw:
+            texts.append(raw)
+        kind = d.get("kind")
+        if kind in _DIAMETER_KINDS and float(d.get("confidence", 0.8)) >= 0.45:
+            try:
+                v = _to_mm(float(d["value"]), d.get("unit", default_unit))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if v > 0.1 and not re.search(r"\d+\s*[x×]", raw):
+                diameters.append({"value_mm": round(v, 3), "raw_text": raw,
+                                  "provenance": "diameter_dimension"})
+    for t in geometry.get("texts") or []:
+        txt = str(t.get("text", "") if isinstance(t, dict) else t).strip()
+        if txt:
+            texts.append(txt)
+    for txt in texts:
+        for pat in _STOCK_PATTERNS:
+            m = pat.search(txt)
+            if not m:
+                continue
+            unit = "in" if (m.group(2) or "").lower().startswith(("in", '"')) \
+                else ("mm" if (m.group(2) or "").lower() == "mm"
+                      else default_unit)
+            try:
+                raw_v = _stock_number(m.group(1))
+            except (ValueError, ZeroDivisionError):
+                break
+            v = _to_mm(raw_v, unit)
+            # Bracketed dual-unit partner: if it validates at 25.4
+            # against the stated value, the mm side is known exactly
+            # regardless of the sheet default unit.
+            bracket = m.group(3) if m.lastindex and m.lastindex >= 3 else None
+            if bracket:
+                bv = float(bracket)
+                hi, lo = max(raw_v, bv), min(raw_v, bv)
+                if lo > 0 and abs(hi - lo * 25.4) <= max(0.15, 0.005 * hi):
+                    v = hi
+            if 0.05 < v <= 500.0:
+                stock.append({"value_mm": round(v, 3), "raw_text": txt,
+                              "provenance": "stock_thickness_descriptor"})
+            break
+        for m in _DIAMETER_TEXT_RE.finditer(txt):
+            if m.group("qty"):
+                continue  # hole pattern, not an outer diameter
+            if txt[:m.start()].rstrip().endswith("("):
+                continue  # parenthesized dual-unit restatement
+            if re.search(r"\b(?:thru|through|hole|bore|tap)\b", txt,
+                         re.IGNORECASE):
+                continue
+            unit = "in" if (m.group("unit") or "").lower().startswith(
+                ("in", '"')) else (
+                "mm" if (m.group("unit") or "").lower() == "mm"
+                else default_unit)
+            v = _to_mm(float(m.group("val")), unit)
+            if v > 0.1:
+                diameters.append({"value_mm": round(v, 3), "raw_text": txt,
+                                  "provenance": "diameter_descriptor"})
+    # Phase 15 round 2: word-diameter evidence from spec tables /
+    # titles ('54mm OD', '30mm bore', 'Outer Diameter (OD)' label
+    # followed by its '54 mm' value cell). Clearance/MAX diameters
+    # are excluded (a clearance envelope is not the part OD), as are
+    # quantity-prefixed hole patterns. This is the diameter evidence
+    # that locks section-view scale on catalog sheets whose views
+    # carry letter dims (B/OD/W/F) with values in a spec table.
+    _word_dia = re.compile(
+        r"(?P<val>\d+(?:\.\d+)?)\s*(?P<unit>mm|in\.?|\")?\s*"
+        r"(?:OD\b|outer\s+diameter\b|bore(?:\s+diameter)?\b(?!\s+depth))"
+        r"|(?:outer\s+diameter|bore(?:\s+diameter)?|diameter)\b"
+        r"(?:\s*\([A-Za-z]{1,3}\))?\s*[:=]?\s*"
+        r"(?P<val2>\d+(?:\.\d+)?)\s*(?P<unit2>mm|in\.?|\")?",
+        re.IGNORECASE)
+    _dia_label = re.compile(
+        r"^(?:outer\s+diameter|bore(?:\s+diameter)?|diameter)"
+        r"(?:\s*\([A-Za-z]{1,3}\))?\s*:?$", re.IGNORECASE)
+    _value_cell = re.compile(
+        r"^(\d+(?:\.\d+)?)\s*(mm|in\.?|\")?$", re.IGNORECASE)
+    for _i, txt in enumerate(texts):
+        if re.search(r"\bclearance\b|\bmax\b", txt, re.IGNORECASE) \
+                or re.search(r"\d+\s*[x×]", txt):
+            continue
+        for m in _word_dia.finditer(txt):
+            raw_v = m.group("val") or m.group("val2")
+            unit_s = (m.group("unit") or m.group("unit2") or "")
+            unit = "in" if unit_s.lower().startswith(("in", '"')) else (
+                "mm" if unit_s.lower() == "mm" else default_unit)
+            v = _to_mm(float(raw_v), unit)
+            if v > 0.1:
+                diameters.append({
+                    "value_mm": round(v, 3), "raw_text": txt,
+                    "provenance": "diameter_word_descriptor"})
+        if _dia_label.match(txt.strip()) and _i + 1 < len(texts):
+            vm = _value_cell.match(texts[_i + 1].strip())
+            if vm:
+                unit_s = vm.group(2) or ""
+                unit = "in" if unit_s.lower().startswith(
+                    ("in", '"')) else (
+                    "mm" if unit_s.lower() == "mm" else default_unit)
+                v = _to_mm(float(vm.group(1)), unit)
+                if v > 0.1:
+                    diameters.append({
+                        "value_mm": round(v, 3),
+                        "raw_text": f"{txt} {texts[_i + 1]}",
+                        "provenance": "diameter_table_label_value"})
+    # Cluster stock values: unique cluster tags, conflicts stay ambiguous.
+    stock_tag = None
+    stock_ambiguous: List[str] = []
+    if stock:
+        vals = sorted({s["value_mm"] for s in stock})
+        clusters: List[List[float]] = [[vals[0]]]
+        for v in vals[1:]:
+            if v - clusters[-1][-1] <= max(0.1, 0.01 * v):
+                clusters[-1].append(v)
+            else:
+                clusters.append([v])
+        if len(clusters) == 1:
+            stock_tag = {"value_mm": clusters[0][0],
+                         "provenance": "stock_thickness_descriptor",
+                         "raw_texts": sorted({s["raw_text"] for s in stock})[:4]}
+        else:
+            stock_ambiguous.append(
+                "stock thickness: conflicting descriptors "
+                + ", ".join(f"{c[0]:g} mm" for c in clusters)
+                + "; thickness ambiguous")
+    # Dedupe diameters by value (keep first provenance).
+    seen_d: Dict[float, Dict[str, Any]] = {}
+    for d in diameters:
+        seen_d.setdefault(round(d["value_mm"], 2), d)
+    return {"stock_thickness": stock_tag,
+            "stock_ambiguous": stock_ambiguous,
+            "diameters": sorted(seen_d.values(),
+                                key=lambda d: -d["value_mm"])}
 
 
 def _dim_span(d: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -226,7 +760,15 @@ def _linear_candidates(
     rejected: List[Dict[str, Any]] = []
     for d in dims:
         kind = d.get("kind", "unknown")
-        if kind not in _LINEAR_KINDS or d.get("unit") == "deg":
+        # Leader-sourced linear dims (kind unknown/linear/length/...)
+        # are candidates; feature leaders (diameter/thread/radius)
+        # keep their kinds and never enter here.
+        if kind not in _LINEAR_KINDS and kind not in _LINEAR_CALLOUT_KINDS:
+            continue
+        if d.get("unit") == "deg":
+            continue
+        if kind in _LINEAR_CALLOUT_KINDS and _NON_LINEAR_RAW_RE.search(
+                str(d.get("raw_text") or d.get("label") or "")):
             continue
         if float(d.get("confidence", 0.8)) < 0.45:
             continue
@@ -237,17 +779,22 @@ def _linear_candidates(
         if v <= 0.1 or v > 9000.0:
             continue
         raw_text = str(d.get("raw_text") or d.get("label") or "")
-        # Parsed value must agree with the number actually written: fraction
+        # Parsed value must agree with a number actually written: fraction
         # and decimal misparses (e.g. a fractional-inch callout read as whole
-        # inches) must never seed the envelope.
-        m_num = re.search(r"\d+(?:\.\d+)?|\.\d+", raw_text)
-        if m_num and not (d.get("tolerance") and "-" in raw_text):
-            written = float(m_num.group(0))
+        # inches) must never seed the envelope. Dual-unit labels state the
+        # value twice ('2.4"/61', '47/1.85"', '119.2 (4.69)'), so agreement
+        # with ANY written token -- as the parsed value or as its mm/inch
+        # conversion -- proves the parse; agreement with none rejects it.
+        written_nums = [float(t) for t in
+                        re.findall(r"\d+(?:\.\d+)?|\.\d+", raw_text)]
+        if written_nums and not (d.get("tolerance") and "-" in raw_text):
             try:
                 parsed = float(d["value"])
             except (TypeError, ValueError, KeyError):
-                parsed = written
-            if abs(written - parsed) > max(0.01, 0.01 * parsed):
+                parsed = written_nums[0]
+            targets = {parsed, v, v / 25.4, parsed * 25.4}
+            if not any(abs(w - t) <= max(0.02, 0.01 * t)
+                       for w in written_nums for t in targets):
                 rejected.append({"value_mm": round(v, 3), "raw_text": raw_text,
                                  "reason": "parsed value inconsistent with written number"})
                 continue
@@ -280,11 +827,17 @@ def _linear_candidates(
         # Canonical value: explicit-kind first, then mm-stated, then median.
         canon = explicit[0] if explicit else next(
             (c for c in cl if c["unit"] == "mm"), cl[len(cl) // 2])
+        dual_kind = any(c["kind"] == "dual_unit_dimension" for c in cl)
         candidates.append({
             "value_mm": round(float(canon["value_mm"]), 3),
             "kind": canon["kind"],
-            "corroborated": len(units) > 1 or len(cl) > 1 or bool(explicit),
-            "dual_unit": len(units) > 1,
+            # A dual-unit callout states one value in two units
+            # (validated upstream): corroborated even as a lone dim.
+            "corroborated": len(units) > 1 or len(cl) > 1 or bool(explicit)
+                            or dual_kind,
+            "dual_unit": len(units) > 1 or dual_kind,
+            "leader": any("leader" in str(c["dim"].get("source") or "")
+                          or c["kind"] == "leader_dimension" for c in cl),
             "occurrences": len(cl),
             "raw_texts": [c["raw_text"] for c in cl],
             "members": cl,
@@ -377,6 +930,351 @@ def _view_pairing(views: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return pairs
 
 
+# ---------------------------------------------------------------------------
+# Phase 14 round 2: dual-unit scale calibration + projection re-pairing.
+#
+# Catalog-crop sheets dimension with stacked/slash dual-unit labels and
+# tick/leader terminators instead of arrowhead pairs, so dimension-line
+# calibration finds no spans. The dual values themselves (mm primary,
+# validated against their inch restatement upstream) plus measured
+# geometry -- view extents, long-segment feature levels, opposing
+# arrowhead spans -- calibrate the scale by consensus voting: a ratio
+# is accepted only when >=3 distinct dual values match measured spans
+# at that ratio within the unchanged +-0.5% gate (printed-rounding
+# allowance for small values), uniquely beating any rival ratio.
+# Envelope matches (value == view extent x scale) are reported with
+# view/axis so callers can tag length/width/height. This is the
+# binding side for sheet_segmenter.dual_unit_dims; the dimension-line
+# parser (dim_line_parser.parse_vector_pdf_dimensions) is the hook
+# that should consume it to set mm_per_pt before builders run.
+# ---------------------------------------------------------------------------
+
+def _view_extents(view: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    b = view.get("bounds") or {}
+    try:
+        w = float(view.get("w") or b.get("w"))
+        h = float(view.get("h") or b.get("h"))
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return {"view_type": view.get("view_type"), "w": w, "h": h,
+            "segs": view.get("segs") or []}
+
+
+def _measured_spans(views: List[Dict[str, Any]],
+                    arrowheads: Optional[List[Dict[str, Any]]],
+                    thin_segs: Optional[List[Any]] = None,
+                    ) -> List[Dict[str, Any]]:
+    spans: List[Dict[str, Any]] = []
+    # Dimension-line lengths: catalog crops terminate dims with ticks,
+    # but the dimension line itself still spans the dimensioned extent.
+    for s in thin_segs or []:
+        try:
+            x1, y1, x2, y2 = (float(s[0]), float(s[1]),
+                              float(s[2]), float(s[3]))
+        except (TypeError, ValueError, IndexError):
+            continue
+        dx, dy = abs(x2 - x1), abs(y2 - y1)
+        if max(dx, dy) >= 8.0 and min(dx, dy) <= 0.6:
+            spans.append({"span": max(dx, dy), "kind": "dim_line",
+                          "view_type": None,
+                          "axis": "H" if dx >= dy else "V",
+                          "tip1": [x1, y1], "tip2": [x2, y2]})
+    for v in views:
+        ev = _view_extents(v)
+        if ev is None:
+            continue
+        for c in v.get("circles") or []:
+            try:
+                d = float(c.get("diameter"))
+            except (TypeError, ValueError, AttributeError):
+                continue
+            if d >= 3.0:
+                spans.append({"span": d, "kind": "circle_diameter",
+                              "view_type": ev["view_type"], "axis": None})
+        for s in ev["segs"]:
+            try:
+                x1, y1, x2, y2 = (float(s[0]), float(s[1]),
+                                  float(s[2]), float(s[3]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            length = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
+            if length >= 6.0:
+                spans.append({"span": length, "kind": "segment_length",
+                              "view_type": ev["view_type"],
+                              "axis": "H" if abs(x2 - x1) >= abs(y2 - y1)
+                              else "V"})
+        spans.append({"span": ev["w"], "kind": "view_extent",
+                      "view_type": ev["view_type"], "axis": "H"})
+        spans.append({"span": ev["h"], "kind": "view_extent",
+                      "view_type": ev["view_type"], "axis": "V"})
+        # Feature levels from long axis-aligned segments only (curve
+        # tessellation produces short segments at every coordinate).
+        for axis, levels in (("H", []), ("V", [])):
+            for s in ev["segs"]:
+                try:
+                    x1, y1, x2, y2 = (float(s[0]), float(s[1]),
+                                      float(s[2]), float(s[3]))
+                except (TypeError, ValueError, IndexError):
+                    continue
+                if axis == "H" and abs(y2 - y1) <= 0.6 \
+                        and abs(x2 - x1) >= 0.22 * ev["w"]:
+                    levels.append(0.5 * (y1 + y2))
+                if axis == "V" and abs(x2 - x1) <= 0.6 \
+                        and abs(y2 - y1) >= 0.22 * ev["h"]:
+                    levels.append(0.5 * (x1 + x2))
+            clustered: List[float] = []
+            for lv in sorted(levels):
+                if not clustered or lv - clustered[-1] > 0.9:
+                    clustered.append(lv)
+            for i, a in enumerate(clustered[:40]):
+                for b_ in clustered[i + 1:40]:
+                    if b_ - a >= 3.0:
+                        spans.append({
+                            "span": b_ - a, "kind": "feature_levels",
+                            "view_type": ev["view_type"],
+                            "axis": "V" if axis == "H" else "H",
+                            "levels": [round(a, 3), round(b_, 3)]})
+    arrows = [a for a in (arrowheads or [])
+              if isinstance(a, dict) and a.get("tip") and a.get("dir")]
+    for i, a in enumerate(arrows):
+        for b_ in arrows[i + 1:]:
+            try:
+                dot = (float(a["dir"][0]) * float(b_["dir"][0])
+                       + float(a["dir"][1]) * float(b_["dir"][1]))
+                dx = float(b_["tip"][0]) - float(a["tip"][0])
+                dy = float(b_["tip"][1]) - float(a["tip"][1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            span = (dx * dx + dy * dy) ** 0.5
+            if dot > -0.9 or span < 3.0:
+                continue
+            # Tips must lie on one dimension line (cross-track small).
+            cross = abs(dx * float(a["dir"][1]) - dy * float(a["dir"][0]))
+            if cross > 2.5:
+                continue
+            spans.append({"span": span, "kind": "arrowhead_pair",
+                          "view_type": None,
+                          "axis": "H" if abs(dx) >= abs(dy) else "V",
+                          "tip1": list(a["tip"]), "tip2": list(b_["tip"])})
+    return spans
+
+
+def calibrate_dual_unit_scale(
+        views: List[Dict[str, Any]],
+        dual_unit_dims: List[Dict[str, Any]],
+        arrowheads: Optional[List[Dict[str, Any]]] = None,
+        thin_segs: Optional[List[Any]] = None,
+) -> Dict[str, Any]:
+    """Consensus scale (mm per view-coordinate unit) from dual-unit dims.
+
+    `views` are segmenter views (w/h/segs in pt) or usable views
+    (w/h in px); the returned mm_per_unit is in the same coordinate
+    unit. Never guesses: ambiguous or <3-value consensus returns
+    calibrated=False with the reason."""
+    values: Dict[float, Dict[str, Any]] = {}
+    for d in dual_unit_dims or []:
+        if not isinstance(d, dict):
+            continue
+        v = d.get("mm", d.get("value_mm"))
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if v >= 1.0:
+            values.setdefault(round(v, 3), d)
+    spans = _measured_spans(views or [], arrowheads, thin_segs)
+    result: Dict[str, Any] = {"calibrated": False, "mm_per_unit": None,
+                              "residual_rel": None, "matches": [],
+                              "envelope": [], "basis": "dual_unit_dims"}
+    if len(values) < 3 or not spans:
+        result["reason"] = (f"only {len(values)} distinct dual-unit "
+                            f"value(s) / {len(spans)} measured span(s)")
+        return result
+
+    def _tol(v: float) -> float:
+        # +-0.5% scale gate, with printed-rounding allowance (dual
+        # values print to 0.1 mm / 0.01 in) for small values.
+        return max(_SCALE_GATE_REL, 0.06 / v)
+
+    seeds = sorted({round(v / s["span"], 6)
+                    for v in values for s in spans if s["span"] >= 3.0})
+    scored = []
+    for seed in seeds:
+        best_per_value: Dict[float, Dict[str, Any]] = {}
+        for v in values:
+            for s in spans:
+                err = abs(v - seed * s["span"]) / v
+                if err <= _tol(v):
+                    cur = best_per_value.get(v)
+                    cand = {**s, "value_mm": v, "rel_err": err,
+                            "span": round(s["span"], 3)}
+                    if cur is None or err < cur["rel_err"] or (
+                            err == cur["rel_err"]
+                            and s["kind"] == "view_extent"):
+                        best_per_value[v] = cand
+        if len(best_per_value) < 3:
+            continue
+        # Refined scale: median ratio of the matched values/spans.
+        # Dimension-line / envelope / arrowhead spans are drawn to the
+        # dimensioned extent; segment lengths, feature levels and
+        # tessellated circle diameters are stroke-inset/coincidence
+        # prone and bias the median, so they vote for consensus but
+        # do not refine the scale when >=3 direct spans matched.
+        _direct = [m for m in best_per_value.values()
+                   if m["kind"] in ("view_extent", "dim_line",
+                                    "arrowhead_pair")]
+        _refine = _direct if len(_direct) >= 3 else list(
+            best_per_value.values())
+        ratios = sorted(m["value_mm"] / m["span"] for m in _refine)
+        scale = ratios[len(ratios) // 2]
+        matches = []
+        for v, m in best_per_value.items():
+            err = abs(v - scale * m["span"]) / v
+            if err <= _tol(v):
+                matches.append({**m, "rel_err": round(err, 6)})
+        if len(matches) < 3:
+            continue
+        # Envelope extent evidence counts only values that can be a
+        # part extent: a tiny value matching a whole view extent at a
+        # tiny scale is a coincidence cluster, not calibration.
+        _max_v = max(values) if values else 0.0
+        extent_vals = {m["value_mm"] for m in matches
+                       if m["kind"] == "view_extent"
+                       and m["value_mm"] >= 0.25 * _max_v}
+        # Feature-level coincidences alone can fake a consensus at a
+        # wrong ratio; at least one envelope extent must match, and
+        # a 3-value consensus needs two extent matches.
+        if not extent_vals or (len(matches) < 4 and len(extent_vals) < 2):
+            continue
+        big = [m["rel_err"] for m in matches if m["value_mm"] >= 10.0]
+        resid = max(big) if big else max(m["rel_err"] for m in matches)
+        scored.append({"scale": scale, "matches": matches,
+                       "distinct": len(matches),
+                       "extent_distinct": len(extent_vals),
+                       "residual_rel": resid})
+    if not scored:
+        result["reason"] = ("no scale ratio matches >=3 dual-unit values "
+                            "within +-0.5%")
+        return result
+    scored.sort(key=lambda c: (-c["distinct"], -c["extent_distinct"],
+                               c["residual_rel"]))
+    best = scored[0]
+    rivals = [c for c in scored[1:]
+              if abs(c["scale"] - best["scale"]) / best["scale"] > 0.01]
+    if rivals and rivals[0]["distinct"] >= best["distinct"] and \
+            rivals[0]["extent_distinct"] >= best["extent_distinct"]:
+        result["reason"] = (
+            f"ambiguous dual-unit scale: {best['scale']:.4f} "
+            f"({best['distinct']} values) vs {rivals[0]['scale']:.4f} "
+            f"({rivals[0]['distinct']} values)")
+        return result
+    if best["residual_rel"] > _SCALE_GATE_REL:
+        result["reason"] = (
+            f"dual-unit scale residual {best['residual_rel'] * 100:.2f}% "
+            f"exceeds +-0.5% gate")
+        return result
+    envelope = []
+    seen_env = set()
+    matched_values = {m["value_mm"] for m in best["matches"]}
+    for s in spans:
+        if s["kind"] != "view_extent":
+            continue
+        for v in matched_values:
+            if abs(v - best["scale"] * s["span"]) / v <= _tol(v):
+                key = (s["view_type"], s["axis"], v)
+                if key not in seen_env:
+                    seen_env.add(key)
+                    envelope.append({"view_type": s["view_type"],
+                                     "axis": s["axis"], "value_mm": v,
+                                     "extent": round(s["span"], 3)})
+    result.update({
+        "calibrated": True, "mm_per_unit": round(best["scale"], 6),
+        "residual_rel": round(best["residual_rel"], 6),
+        "matches": sorted(best["matches"], key=lambda m: -m["value_mm"]),
+        "envelope": envelope, "n_values": best["distinct"],
+    })
+    return result
+
+
+def _repair_envelope_pairing(
+        views: List[Dict[str, Any]],
+        candidates: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Re-pair envelope values to views by projection when the first
+    pairing fails the scale gate (stale pairing: largest candidate is
+    the height, not the principal-view length).
+
+    Searches every (principal view, value pair) assignment whose
+    sx/sy agree within +-0.5%, requiring a companion view whose other
+    extent matches a third candidate at the same scale (or no
+    companion). Unique winner only; otherwise None."""
+    vals = [c["value_mm"] for c in candidates]
+    if len(vals) < 2 or not views:
+        return None
+    scored = []
+    for v in views:
+        if v["view_type"] not in ("top", "front", "side", "section"):
+            continue
+        for a in vals:
+            for b in vals:
+                if a == b:
+                    continue
+                sx, sy = a / v["w"], b / v["h"]
+                resid = abs(sx - sy) / max(sx, sy)
+                if resid > _SCALE_GATE_REL:
+                    continue
+                scale = 0.5 * (sx + sy)
+                # Companion consistency: another view sharing an extent
+                # must predict a candidate value on its other extent.
+                companion = None
+                consistent = True
+                for comp in views:
+                    if comp is v:
+                        continue
+                    for shared, other in ((comp["w"], comp["h"]),
+                                          (comp["h"], comp["w"])):
+                        if abs(shared * scale - a) <= max(0.1, 0.005 * a) \
+                                or abs(shared * scale - b) <= max(
+                                    0.1, 0.005 * b):
+                            pred = other * scale
+                            hit = next((c for c in vals
+                                        if abs(c - pred) <= max(
+                                            0.15, 0.005 * pred)), None)
+                            if hit is not None:
+                                companion = {"view_type": comp["view_type"],
+                                             "value_mm": hit}
+                            else:
+                                consistent = False
+                if not consistent:
+                    continue
+                scored.append({
+                    "view_type": v["view_type"], "w_value": a,
+                    "h_value": b, "scale": scale, "residual_rel": resid,
+                    "companion": companion,
+                    "score": (0 if companion else 1, resid),
+                })
+    # A companion view must corroborate the scale: a single view's
+    # exact aspect match can coincide with an ambiguous candidate
+    # (annotation-inflated bounds), so it never re-pairs alone.
+    scored = [s for s in scored if s["companion"]]
+    if not scored:
+        return None
+    scored.sort(key=lambda s: s["score"])
+    best = scored[0]
+    # Uniqueness: no rival assignment of different values to the same
+    # view at a different scale.
+    rivals = [s for s in scored[1:]
+              if (s["w_value"], s["h_value"]) != (best["w_value"],
+                                                  best["h_value"])
+              and abs(s["scale"] - best["scale"]) / best["scale"] > 0.01
+              and s["score"][0] == best["score"][0]]
+    if rivals:
+        return None
+    return best
+
+
 def _tag_envelope(
     detected_views: List[Dict[str, Any]],
     dims: List[Dict[str, Any]],
@@ -386,6 +1284,7 @@ def _tag_envelope(
     """Tag length/width/height with provenance; ambiguous roles stay untagged."""
     cand_info = _linear_candidates(dims, default_unit)
     candidates = cand_info["candidates"]
+    descriptors = _descriptor_evidence(dims, geometry, default_unit)
     views = _usable_views(detected_views, geometry)
     pairing = _view_pairing(views)
     tags: Dict[str, Optional[Dict[str, Any]]] = {"length": None, "width": None, "height": None}
@@ -418,7 +1317,9 @@ def _tag_envelope(
             si = m.get("span_info")
             if si and si["axis"]:
                 bound.append({"value_mm": c["value_mm"], "span": si["span"],
-                              "axis": si["axis"], "view_type": si["view_type"]})
+                              "axis": si["axis"], "view_type": si["view_type"],
+                              "tip1": m["dim"].get("tip1"),
+                              "tip2": m["dim"].get("tip2")})
     scale_info: Dict[str, Any] = {"calibrated": False, "residual_rel": None,
                                   "basis": None}
     if bound:
@@ -439,7 +1340,89 @@ def _tag_envelope(
             ("section", "H"): "length", ("section", "V"): "height",
         }
         by_view = {v["view_type"]: v for v in views}
+        # Bound dims without a view assignment resolve by tip midpoint:
+        # the uniquely nearest view (within a quarter of its size) owns
+        # the dimension line. Ambiguous proximity stays unassigned.
         for b in bound:
+            if b["view_type"] in by_view or not (b.get("tip1") and b.get("tip2")):
+                continue
+            try:
+                mx = 0.5 * (float(b["tip1"][0]) + float(b["tip2"][0]))
+                my = 0.5 * (float(b["tip1"][1]) + float(b["tip2"][1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            dists = []
+            for v in views:
+                dx = max(v["x"] - mx, 0.0, mx - (v["x"] + v["w"]))
+                dy = max(v["y"] - my, 0.0, my - (v["y"] + v["h"]))
+                dists.append(((dx * dx + dy * dy) ** 0.5, v))
+            dists.sort(key=lambda t: t[0])
+            if dists and dists[0][0] <= 0.25 * max(dists[0][1]["w"],
+                                                   dists[0][1]["h"]) and (
+                    len(dists) == 1 or dists[1][0] > dists[0][0] + 20.0):
+                b["view_type"] = dists[0][1]["view_type"]
+                b["view_resolved_by_tips"] = True
+        # Largest bound span per (view, axis): the envelope dim on that
+        # axis, used to cross-check annotation-inflated view extents.
+        max_span: Dict[Any, float] = {}
+        for b in bound:
+            key = (b["view_type"], b["axis"])
+            max_span[key] = max(max_span.get(key, 0.0), b["span"])
+        # End-view axial envelope (round part seen end-on): the front
+        # view is the circular face -- its H envelope bound dim equals
+        # a diameter descriptor (OD) and its V envelope bound dim is
+        # the other cross-section extent (e.g. across-flats), while a
+        # thin side companion row-aligned with it carries the axial
+        # width on its minor axis.  The generic role map would tag
+        # both front-V and side-H as "height" and the conflict would
+        # leave height untagged (placeholder downstream).  With all
+        # three bound envelope spans + diameter evidence + shared
+        # front/side height extent, the assignment is determined:
+        # length=OD, width=front-V cross-section, height=axial width.
+        # Any missing element leaves the generic conflict untouched.
+        _consumed_bound: set = set()
+        _front_v = by_view.get("front")
+        _side_v = by_view.get("side")
+        if _front_v is not None and _side_v is not None \
+                and _side_v["w"] < 0.35 * _side_v["h"] \
+                and abs(_side_v["h"] - _front_v["h"]) \
+                <= 0.15 * max(_front_v["h"], _side_v["h"]) \
+                and descriptors["diameters"] \
+                and all(tags[r] is None
+                        for r in ("length", "width", "height")):
+            def _env_bound(vt_: str, axis_: str):
+                view_ = by_view.get(vt_)
+                if view_ is None:
+                    return None
+                extent_ = view_["w"] if axis_ == "H" else view_["h"]
+                cands_ = [b for b in bound
+                          if b["view_type"] == vt_ and b["axis"] == axis_
+                          and b["span"] >= 0.82 * extent_]
+                return max(cands_, key=lambda b: b["span"]) \
+                    if cands_ else None
+            _fh = _env_bound("front", "H")
+            _fv = _env_bound("front", "V")
+            _sh = _env_bound("side", "H")
+            _od = descriptors["diameters"][0]["value_mm"]
+            if _fh is not None and _fv is not None and _sh is not None \
+                    and abs(_fh["value_mm"] - _od) \
+                    <= max(0.1, _SCALE_GATE_REL * _od) \
+                    and _fv["value_mm"] < _fh["value_mm"] \
+                    and _sh["value_mm"] < _fv["value_mm"]:
+                _set("length", _fh["value_mm"],
+                     "end_view_diameter_envelope",
+                     view_type="front", axis="H",
+                     diameter_mm=_od)
+                _set("width", _fv["value_mm"],
+                     "end_view_cross_section_envelope",
+                     view_type="front", axis="V")
+                _set("height", _sh["value_mm"],
+                     "end_view_axial_width_envelope",
+                     view_type="side", axis="H")
+                _consumed_bound = {id(_fh), id(_fv), id(_sh)}
+        for b in bound:
+            if id(b) in _consumed_bound:
+                continue
             vt = b["view_type"]
             view = by_view.get(vt) if vt else None
             if view is None or (vt, b["axis"]) not in role_by_view_axis:
@@ -453,15 +1436,153 @@ def _tag_envelope(
                     f"bound dim {b['value_mm']:g} mm in {vt} view rejected: implied scale "
                     f"disagrees with bound-dim scale by >0.5% (mismatched pairing)")
                 continue
-            if b["span"] >= 0.90 * extent:
-                # Span ~= view extent on this axis -> envelope dimension.
+            # Span ~= view extent on this axis -> envelope dimension.
+            # View bounds include annotations, so a scale-inlier span
+            # that is the largest bound span on this view/axis and
+            # reaches >=82% of the (inflated) extent is also envelope
+            # evidence; a non-largest span never tags by this route.
+            is_largest = b["span"] >= max_span.get((vt, b["axis"]), 0.0) - 1e-9
+            scale_inlier = scale_info["calibrated"] and abs(
+                b["value_mm"] / b["span"] - med) <= _SCALE_GATE_REL * med
+            if b["span"] >= 0.90 * extent or (
+                    is_largest and scale_inlier
+                    and 0.82 * extent <= b["span"] <= 1.05 * extent):
                 # A thin side profile's minor-axis envelope is thickness.
                 role = role_by_view_axis[(vt, b["axis"])]
                 if vt == "side" and b["axis"] == "H" and view["w"] < 0.35 * view["h"]:
                     role = "height"
                 _set(role, b["value_mm"],
                      "bound_span_vs_view_extent", view_type=vt, axis=b["axis"],
-                     span=round(b["span"], 2), view_extent=round(extent, 2))
+                     span=round(b["span"], 2), view_extent=round(extent, 2),
+                     largest_on_axis=is_largest)
+
+    # Tier 2c (Phase 14 round 2): dual-unit scale calibration +
+    # leader/dual envelope. When the caller supplies segmenter
+    # dual_unit_dims (mm-primary pairs), consensus-match them against
+    # view extents/levels; a calibrated scale tags envelope roles
+    # from extent matches, and leader-sourced candidates whose value
+    # equals a view extent x scale tag that axis's role (leader dims
+    # dimension the envelope without a dimension-line span).
+    dual_cal = None
+    if geometry.get("dual_unit_dims") and views:
+        # Section/detail regions from raster hatch detection are often
+        # annotation-inflated blobs; when true ortho views exist they
+        # must not vote in scale consensus.
+        ortho = [v for v in views
+                 if v["view_type"] in ("top", "front", "side")]
+        dual_cal = calibrate_dual_unit_scale(
+            ortho or views, geometry["dual_unit_dims"],
+            geometry.get("arrowheads"), geometry.get("thin_segs"))
+        if dual_cal["calibrated"]:
+            if not scale_info["calibrated"]:
+                scale_info = {
+                    "calibrated": True,
+                    "residual_rel": dual_cal["residual_rel"],
+                    "mm_per_span_unit": dual_cal["mm_per_unit"],
+                    "basis": "dual_unit_dims_consensus",
+                    "n_inliers": dual_cal["n_values"],
+                    "envelope": dual_cal["envelope"],
+                }
+            role_by_view_axis = {
+                ("top", "H"): "length", ("top", "V"): "width",
+                ("front", "H"): "length", ("front", "V"): "height",
+                ("side", "H"): "width", ("side", "V"): "height",
+                ("section", "H"): "length", ("section", "V"): "height",
+            }
+            for env in dual_cal["envelope"]:
+                role = role_by_view_axis.get((env["view_type"], env["axis"]))
+                if not role:
+                    continue
+                cur = tags[role]
+                if cur is not None and abs(
+                        cur["value_mm"] - env["value_mm"]) > max(
+                        0.1, _SCALE_GATE_REL * env["value_mm"]) and \
+                        cur["provenance"] == "bound_span_vs_view_extent":
+                    # A bound span whose implied scale disagrees with
+                    # the dual consensus was a mismatched label/line
+                    # pairing (e.g. inch secondary bound to a long
+                    # line); the consensus envelope wins, disclosed.
+                    ambiguous.append(
+                        f"{role}: bound-span tag {cur['value_mm']:g} mm "
+                        f"replaced by dual-unit envelope "
+                        f"{env['value_mm']:g} mm (span pairing "
+                        f"disagrees with consensus scale)")
+                    tags[role] = None
+                _set(role, env["value_mm"], "dual_unit_envelope_match",
+                     view_type=env["view_type"], axis=env["axis"],
+                     view_extent=round(env["extent"], 2))
+            scale_dual = dual_cal["mm_per_unit"]
+            for c in candidates:
+                if not (c.get("leader") or c.get("dual_unit")):
+                    continue
+                for v in views:
+                    for axis, extent in (("H", v["w"]), ("V", v["h"])):
+                        if abs(c["value_mm"] - extent * scale_dual) <= max(
+                                0.1, _SCALE_GATE_REL * c["value_mm"]):
+                            role = role_by_view_axis.get(
+                                (v["view_type"], axis))
+                            if role and tags[role] is None:
+                                _set(role, c["value_mm"],
+                                     "leader_dim_envelope_match",
+                                     view_type=v["view_type"], axis=axis,
+                                     view_extent=round(extent, 2))
+
+    # Tier 2b: round-part envelope from diameter descriptor + elevation
+    # extents. A square-ish end view (OD face) projection-aligned with a
+    # companion elevation sharing the OD extent: the elevation's other
+    # extent / OD extent ratio must match axial-length / diameter for
+    # the largest diameter and largest linear candidate, uniquely and
+    # within 5%. Hole diameters (quantity-prefixed, or smaller than the
+    # OD) and spacing dims can never satisfy all gates together.
+    diameters = descriptors["diameters"]
+    if diameters and candidates and tags["length"] is None:
+        od = diameters[0]["value_mm"]
+        axial = candidates[0]["value_mm"]
+        scored_od = []
+        for end in views:
+            if end["view_type"] not in ("top", "front", "side"):
+                continue
+            if not (0.88 <= end["w"] / end["h"] <= 1.14):
+                continue
+            end_extent = 0.5 * (end["w"] + end["h"])
+            for comp in views:
+                if comp is end or comp["view_type"] not in (
+                        "front", "side", "section"):
+                    continue
+                xo = min(end["x"] + end["w"], comp["x"] + comp["w"]) \
+                    - max(end["x"], comp["x"])
+                yo = min(end["y"] + end["h"], comp["y"] + comp["h"]) \
+                    - max(end["y"], comp["y"])
+                if not (xo >= 0.6 * min(end["w"], comp["w"])
+                        or yo >= 0.6 * min(end["h"], comp["h"])):
+                    continue
+                for shared, other in ((comp["h"], comp["w"]),
+                                      (comp["w"], comp["h"])):
+                    if abs(shared - end_extent) > 0.12 * end_extent:
+                        continue
+                    ratio = other / end_extent
+                    if ratio < 0.2 or ratio > 4.0 or 0.87 < ratio < 1.15:
+                        continue
+                    resid = abs(axial / od - ratio) / ratio
+                    scored_od.append((resid, end, comp, ratio))
+        scored_od.sort(key=lambda t: t[0])
+        if scored_od:
+            best_resid, end_v, comp_v, ratio = scored_od[0]
+            margin = (scored_od[1][0] - best_resid
+                      if len(scored_od) > 1 else 1.0)
+            conflicts = any(
+                tags[r] is not None
+                and abs(tags[r]["value_mm"] - v) > max(0.1, 0.005 * v)
+                for r, v in (("width", od), ("height", od)))
+            if best_resid <= 0.05 and margin >= 0.03 and not conflicts:
+                prov = "diameter_plus_elevation_extent_crosscheck"
+                _set("length", axial, prov, view_type=comp_v["view_type"],
+                     diameter_mm=od, extent_ratio=round(ratio, 4),
+                     residual_rel=round(best_resid, 4))
+                _set("width", od, prov, view_type=end_v["view_type"],
+                     diameter_mm=od)
+                _set("height", od, prov, view_type=end_v["view_type"],
+                     diameter_mm=od)
 
     # Tier 3: unbound cross-checks (unique winner required).
     principal = max(
@@ -541,6 +1662,128 @@ def _tag_envelope(
                 elif "height" not in rejected_roles:
                     rejected_roles.append("height")
 
+    # Tier 3b: stock-thickness descriptor (t= / THK / 'N mm thick').
+    # Stock thickness is NOT overall height on a bent/stepped part, so
+    # it tags height only with extent evidence: (a) a plate face
+    # (length+width tagged, no companion elevation, no bend evidence,
+    # stock thinner than the face), or (b) an aligned companion
+    # elevation whose minor extent predicts the stock value. Otherwise
+    # the stock tag is recorded separately and height stays untagged.
+    stock = descriptors["stock_thickness"]
+    ambiguous.extend(descriptors["stock_ambiguous"])
+    if stock is not None and tags["height"] is None and principal is not None:
+        stock_mm = stock["value_mm"]
+        companions = [v for v in views if v is not principal
+                      and v["view_type"] in ("front", "side", "section")]
+        bend_evidence = any(d.get("kind") == "angle" for d in dims) or any(
+            re.search(r"\bbend\b", str(t.get("text", "") if isinstance(t, dict)
+                                      else t), re.IGNORECASE)
+            for t in geometry.get("texts") or [])
+        tagged_height = False
+        # A larger unexplained linear candidate between stock and face
+        # size may be the overall height of a stepped part (hub pilot,
+        # boss): stock is then NOT overall height.  Keep the stock tag
+        # separate and leave height untagged for clarification.
+        _face_min = min(tags["length"]["value_mm"],
+                        tags["width"]["value_mm"]) if (
+            tags["length"] and tags["width"]) else None
+        _step_candidate = _face_min is not None and any(
+            stock_mm + max(0.1, 0.01 * stock_mm) < c["value_mm"]
+            < 0.5 * _face_min and c.get("corroborated")
+            for c in candidates)
+        if _step_candidate:
+            ambiguous.append(
+                f"stock thickness {stock_mm:g} mm is tagged, but a larger "
+                f"linear candidate may be the overall height of a stepped "
+                f"part; height not equated with stock")
+        if (principal["view_type"] == "top" and tags["length"]
+                and tags["width"] and not companions and not bend_evidence
+                and not _step_candidate
+                and stock_mm < min(tags["length"]["value_mm"],
+                                   tags["width"]["value_mm"])):
+            tagged_height = _set(
+                "height", stock_mm, "stock_thickness_descriptor_plate_face",
+                raw_texts=stock["raw_texts"])
+        elif tags["length"]:
+            scale_p = tags["length"]["value_mm"] / principal["w"]
+            for comp in companions:
+                xo = min(principal["x"] + principal["w"], comp["x"] + comp["w"]) \
+                    - max(principal["x"], comp["x"])
+                yo = min(principal["y"] + principal["h"], comp["y"] + comp["h"]) \
+                    - max(principal["y"], comp["y"])
+                if not (xo >= 0.6 * min(principal["w"], comp["w"])
+                        or yo >= 0.6 * min(principal["h"], comp["h"])):
+                    continue
+                pred = min(comp["w"], comp["h"]) * scale_p
+                if pred > 0 and abs(pred - stock_mm) <= 0.15 * stock_mm:
+                    tagged_height = _set(
+                        "height", stock_mm,
+                        "stock_thickness_descriptor_companion_extent",
+                        view_type=comp["view_type"],
+                        predicted_mm=round(pred, 2),
+                        raw_texts=stock["raw_texts"])
+                    break
+        if tagged_height and "height" in rejected_roles:
+            rejected_roles.remove("height")
+
+    # Phase 14 round 2: projection re-pairing. When the inferred
+    # pairing fails the scale gate (or width never tagged) the
+    # largest candidate may be the height while the principal view
+    # shows two smaller extents. Search all view/value assignments
+    # for a unique sx~=sy pairing with companion consistency; only
+    # inferred/untagged roles are re-paired, explicit tags stand.
+    _inferred_prov = ("largest_corroborated_candidate", "largest_candidate",
+                      "aspect_consistent_candidate",
+                      "companion_minor_extent")
+    _pairing_failed = principal is not None and candidates and (
+        tags["width"] is None or tags["length"] is None or (
+            tags["length"] and tags["width"]
+            and principal["view_type"] == "top"
+            and abs(tags["length"]["value_mm"] / principal["w"]
+                    - tags["width"]["value_mm"] / principal["h"])
+            / max(tags["length"]["value_mm"] / principal["w"],
+                  tags["width"]["value_mm"] / principal["h"])
+            > _SCALE_GATE_REL))
+    if _pairing_failed and all(
+            tags[r] is None
+            or tags[r]["provenance"].split("+")[0] in _inferred_prov
+            for r in ("length", "width", "height")):
+        repair = _repair_envelope_pairing(views, candidates)
+        if repair is not None:
+            role_pair = {"top": ("length", "width"),
+                         "front": ("length", "height"),
+                         "section": ("length", "height"),
+                         "side": ("width", "height")}[repair["view_type"]]
+            for role, value in zip(role_pair, (repair["w_value"],
+                                               repair["h_value"])):
+                tags[role] = {
+                    "value_mm": round(float(value), 3),
+                    "provenance": "repaired_projection_pairing",
+                    "view_type": repair["view_type"],
+                    "residual_rel": round(repair["residual_rel"], 6)}
+                if role in rejected_roles:
+                    rejected_roles.remove(role)
+            if repair.get("companion"):
+                rest = [r for r in ("length", "width", "height")
+                        if r not in role_pair]
+                if rest and tags[rest[0]] is None:
+                    tags[rest[0]] = {
+                        "value_mm": round(
+                            float(repair["companion"]["value_mm"]), 3),
+                        "provenance": "repaired_projection_pairing",
+                        "view_type": repair["companion"]["view_type"],
+                        "residual_rel": round(repair["residual_rel"], 6)}
+                    if rest[0] in rejected_roles:
+                        rejected_roles.remove(rest[0])
+            if not scale_info["calibrated"]:
+                scale_info = {
+                    "calibrated": True,
+                    "residual_rel": round(repair["residual_rel"], 6),
+                    "mm_per_span_unit": round(repair["scale"], 6),
+                    "basis": "repaired_projection_pairing",
+                    "view_type": repair["view_type"],
+                }
+
     # Scale consistency of the final pairing: try the swapped assignment and
     # reject (never calibrate) a grossly mismatched inferred pairing.
     if (tags["length"] and tags["width"] and principal is not None
@@ -583,6 +1826,9 @@ def _tag_envelope(
         "scale": scale_info,
         "ambiguous": ambiguous,
         "rejected_roles": rejected_roles,
+        "stock_thickness": descriptors["stock_thickness"],
+        "diameter_evidence": descriptors["diameters"],
+        "dual_unit_calibration": dual_cal,
     }
 
 
@@ -738,10 +1984,23 @@ def analyze_multiview(
             "No explicit dimension text was extracted. Verify all primary dimensions manually before generating the CAD solid."
         )
     else:
-        if env_tags["length"] is None and "diameter" not in dim_kinds:
+        if env_tags["length"] is None and "diameter" not in dim_kinds \
+                and not envelope.get("diameter_evidence"):
             missing_info.append("Primary length or outer diameter not explicitly tagged.")
         if env_tags["height"] is None and "hole_depth" not in dim_kinds:
-            missing_info.append("Part thickness / height not explicitly tagged.")
+            stock = envelope.get("stock_thickness")
+            if stock:
+                # Stock is tagged; overall height is the open question.
+                # Never report thickness as missing when t= evidence
+                # exists, and never equate stock with bent height.
+                missing_info.append(
+                    f"Part height not explicitly tagged — stock thickness "
+                    f"{stock['value_mm']:g} mm is tagged from descriptor "
+                    f"({'; '.join(stock['raw_texts'][:2])}), but no elevation "
+                    f"extent cross-check proves overall height equals stock "
+                    f"thickness.")
+            else:
+                missing_info.append("Part thickness / height not explicitly tagged.")
 
     # Cross-check DXF actual geometry bbox vs explicit dimensions when available
     if source_type in ("vector_dxf", "vector_svg") and bbox:
@@ -763,7 +2022,34 @@ def analyze_multiview(
 
     # Build a sensible initial ParametricModelSpec strictly prioritizing explicit dimensions
     suggested = _infer_parameters(geometry, extracted_dims, default_unit, projection, envelope)
+    # A seeded display value that matches real tagged evidence elsewhere
+    # (stock-thickness descriptor, diameter descriptor) is not an
+    # assumption: it must never block as 'seeded for display only'.
+    # Diameter evidence suppresses a seeded width/height only when the
+    # other cross-section role is already tagged with that diameter
+    # (round section proven on one axis); stock evidence suppresses a
+    # seeded height duplicate (the height-untagged blocker above still
+    # stands until an extent cross-check tags it).
+    _dia_values = [d["value_mm"]
+                   for d in envelope.get("diameter_evidence") or []]
+    def _tagged_dia(role: str) -> List[float]:
+        tag = env_tags.get(role)
+        if not tag:
+            return []
+        return [ev for ev in _dia_values
+                if abs(tag["value_mm"] - ev) <= max(0.1, 0.005 * ev)]
+    _evidence_by_role = {
+        "length": [],
+        "width": _tagged_dia("height"),
+        "height": _tagged_dia("width") + (
+            [envelope["stock_thickness"]["value_mm"]]
+            if envelope.get("stock_thickness") else []),
+    }
     for k_def in suggested.pop("_assumed_defaults_used", []):
+        if any(abs(float(suggested.get(k_def) or -1) - ev)
+               <= max(0.1, 0.005 * ev)
+               for ev in _evidence_by_role.get(k_def, [])):
+            continue
         if (k_def in ("length", "width", "height")
                 and suggested.get(k_def) in envelope["candidates_mm"]):
             missing_info.append(
@@ -805,10 +2091,43 @@ def analyze_multiview(
                 sec_bounds = views_map.get("side")
 
             if sec_bounds is not None:
+                # Diameter evidence from spec-table/title descriptors
+                # (letter-dim catalog sheets: values live in the
+                # table, not as Ø dims) joins the explicit dims so
+                # section scale can lock on the outer diameter.
+                _sec_dims = list(extracted_dims)
+                _have_dia = {
+                    round(_to_mm(float(d["value"]),
+                                 d.get("unit", default_unit)), 2)
+                    for d in extracted_dims
+                    if d.get("kind") in _DIAMETER_KINDS
+                    and isinstance(d.get("value"), (int, float))}
+                for _de in envelope.get("diameter_evidence") or []:
+                    if round(float(_de["value_mm"]), 2) not in _have_dia:
+                        _sec_dims.append({
+                            "kind": "diameter",
+                            "value": float(_de["value_mm"]),
+                            "unit": "mm",
+                            "raw_text": _de.get("raw_text") or "",
+                            "confidence": 0.8,
+                            "source": _de.get("provenance"),
+                        })
+                # A calibrated envelope scale in image px (bound-dim
+                # spans / dual consensus / repaired pairing) is a
+                # verified section scale; envelope-vs-bounds aspect
+                # scale is not (bounds include annotations).
+                _env_scale = envelope.get("scale") or {}
+                _sec_scale = None
+                if _env_scale.get("calibrated") and _env_scale.get(
+                        "basis") in ("bound_dim_spans",
+                                     "dual_unit_dims_consensus",
+                                     "repaired_projection_pairing"):
+                    _sec_scale = _env_scale.get("mm_per_span_unit")
                 section_profile = extract_section_profile(
                     img_p,
                     sec_bounds,
-                    extracted_dims,
+                    _sec_dims,
+                    scale_mm_per_px=_sec_scale,
                     has_circular_companion=has_circ_comp,
                 )
                 # Guard: never scale an outer envelope from a small internal hole/bore Ø when far larger
@@ -855,22 +2174,49 @@ def analyze_multiview(
                     suggested["length"] = round(max(10.0, max_od), 2)
                     suggested["height"] = round(max(10.0, max_od), 2)
 
-                    # Detect mounting base / feet if front view height exceeds revolved OD significantly
-                    if ortho_corr.get("h_over_w") and ortho_corr["h_over_w"] > 1.04:
+                    # Mounting base/feet are modeled only on evidence,
+                    # never from view proportions alone: annotation-
+                    # inflated or page-sized view bounds otherwise
+                    # invent a foot+ribs on plain collars/bushings.
+                    # Evidence = front height clearly exceeds the
+                    # revolved OD AND that height snaps to an explicit
+                    # linear dimension (within 5%), or the sheet text
+                    # names a base/foot/flange/rib. Otherwise the
+                    # excess height is a precise clarification and no
+                    # foot geometry is fabricated.
+                    _foot_text = " ".join(
+                        str(t.get("text", "") if isinstance(t, dict)
+                            else t) for t in texts).lower()
+                    _foot_named = bool(re.search(
+                        r"\b(mounting\s+(?:foot|base|flange)|base\s+plate"
+                        r"|foot|flange|rib)\b", _foot_text))
+                    if ortho_corr.get("h_over_w") and ortho_corr["h_over_w"] > 1.15:
                         est_h = round(max_od * min(1.5, float(ortho_corr["h_over_w"])), 1)
-                        # Snap overall height / width to explicit linear callouts when available
                         exp_lin = sorted({
                             _to_mm(float(d["value"]), d.get("unit", default_unit))
                             for d in extracted_dims
                             if d.get("unit") != "deg" and d.get("kind") != "diameter"
                             and float(d.get("confidence", 0.8)) >= 0.50
-                            and 10.0 <= float(d.get("value", 0)) <= 9000.0
+                            and 10.0 <= float(d.get("value", 0)) <= 2000.0
                         })
+                        _height_snapped = False
                         if exp_lin:
                             cand_h = min(exp_lin, key=lambda v: abs(v - est_h))
-                            if abs(cand_h - est_h) <= max(10.0, est_h * 0.14):
+                            if abs(cand_h - est_h) <= max(2.0, est_h * 0.05):
                                 est_h = cand_h
-                        if est_h > max_od + 6.0:
+                                _height_snapped = True
+                        if est_h > max_od + 6.0 and not (
+                                _height_snapped or _foot_named):
+                            missing_info.append(
+                                "Front-view height exceeds the revolved "
+                                "outer diameter (ratio "
+                                f"{float(ortho_corr['h_over_w']):.2f}) but "
+                                "no explicit overall-height dimension or "
+                                "mounting foot/base callout confirms a "
+                                "base — confirm foot existence, thickness "
+                                "& hole spacing; not modeled from "
+                                "proportions alone.")
+                        elif est_h > max_od + 6.0:
                             base_w = max_od
                             if exp_lin:
                                 cand_w = [v for v in exp_lin if max_od * 0.85 <= v <= max_od * 1.45 and abs(v - est_h) > 4.0]
@@ -939,7 +2285,9 @@ def analyze_multiview(
                     suggested.get("part_type") == "plate_with_holes"
                     and (suggested.get("holes") or (suggested.get("hole_pattern_type") not in (None, "none") and int(suggested.get("hole_pattern_count") or 0) > 0))
                 )
-                if has_complex_mv or not has_explicit_plate_holes:
+                if (has_complex_mv or not has_explicit_plate_holes) \
+                        and (suggested.get("feature_graph") or {}).get(
+                            "source") != "end_view_collar_flats":
                     suggested["part_type"] = "multiview_feature_graph"
                     suggested["feature_graph"] = fg
                     suggested["hole_pattern_type"] = "none"
@@ -951,6 +2299,13 @@ def analyze_multiview(
                         f"{' + bolt circle' if fg.get('bolt_patterns') else ''}). "
                         "Silhouette extrusion bypassed."
                     )
+                elif (suggested.get("feature_graph") or {}).get(
+                        "source") == "end_view_collar_flats":
+                    suggested["classification_note"] = (
+                        "End-view collar: disc with OD flats and "
+                        "through bore from spec-table envelope/"
+                        "diameter evidence; threaded holes and "
+                        "split geometry remain precise questions.")
                 else:
                     # Preserve explicit plate hole pattern on plain multi-view plates (never drop cut holes!)
                     suggested["feature_graph"] = fg
@@ -978,6 +2333,8 @@ def analyze_multiview(
 
     # Phase 13: one precise depth question when that is the sole blocker class.
     missing_info = consolidate_depth_clarifications(missing_info)
+    # Phase 14: thread-depth / chamfer-size echoes -> one precise question.
+    missing_info = consolidate_thread_chamfer_clarifications(missing_info)
 
     # Uncalibrated qualitative evidence completeness index (NOT a probability of CAD accuracy!).
     conf = 0.50
@@ -1262,6 +2619,16 @@ def _infer_parameters(
         hole_pattern_count = 1
         hole_pattern_diameter = round(min(diameters), 2)
 
+    # End-view axial envelope (round part end-on): circles in the
+    # raster/CV geometry are the bore/OD/flat outlines, not a plate
+    # hole pattern -- never invent corner holes there.  Only an
+    # explicit quantity-prefixed hole callout may pattern holes.
+    if explicit_hole_qty is None and str(
+            (env_tags.get("height") or {}).get("provenance")
+            or "").startswith("end_view_"):
+        hole_pattern_type = "none"
+        hole_pattern_count = 0
+
     # Explicit holes from vector DXF circles when few circles exist
     explicit_holes: List[Dict[str, Any]] = []
     if source_type == "vector_dxf" and 0 < len(circles) <= 12 and part_type == "plate_with_holes" and bbox:
@@ -1284,6 +2651,228 @@ def _infer_parameters(
             hole_pattern_type = "none"
             hole_pattern_count = 0
 
+    # End-view collar with OD flats: front circular face (OD +
+    # across-flats cross-section) + thin side companion (axial
+    # width) + a bore diameter descriptor determine a disc with
+    # two flats and a through bore.  Threaded mounting holes /
+    # split geometry stay precise questions (missing_info from
+    # the spec-table issues); nothing else is invented.
+    collar = None
+    _prov = {r: str((env_tags.get(r) or {}).get("provenance") or "")
+             for r in ("length", "width", "height")}
+    if _prov["length"] == "end_view_diameter_envelope" \
+            and _prov["width"] == "end_view_cross_section_envelope" \
+            and _prov["height"] == "end_view_axial_width_envelope" \
+            and 0 < width < length and 0 < height < length:
+        _bore = None
+        for _de in envelope.get("diameter_evidence") or []:
+            _v = float(_de.get("value_mm") or 0.0)
+            if 0 < _v < length - 5.0 and "bore" in str(
+                    _de.get("raw_text") or "").lower():
+                _bore = _v
+                break
+        if _bore is None:
+            # Diameter evidence is deduped by value, so a bare
+            # leader restatement can shadow the spec-table
+            # "Bore ... N" cell.  Search the raw dim/text stream
+            # for an explicit bore descriptor value.
+            _bore_vals = set()
+            _texts = [str(d.get("raw_text") or d.get("label") or "")
+                      for d in dims]
+            _texts += [str(t.get("text", "") if isinstance(t, dict)
+                           else t)
+                       for t in geometry.get("texts") or []]
+            for _txt in _texts:
+                for _m in re.finditer(
+                        r"bore(?:\s+diameter)?\b[^0-9]{0,24}"
+                        r"(\d+(?:\.\d+)?)\s*(mm|in\.?|\")?"
+                        r"|(\d+(?:\.\d+)?)\s*(mm|in\.?|\")?\s*"
+                        r"bore\b", _txt, re.IGNORECASE):
+                    _raw = _m.group(1) or _m.group(3)
+                    _unit_s = _m.group(2) or _m.group(4) or ""
+                    _unit = "in" if _unit_s.lower().startswith(
+                        ("in", '"')) else default_unit
+                    _v = _to_mm(float(_raw), _unit)
+                    if 0 < _v < length - 5.0:
+                        _bore_vals.add(round(_v, 3))
+            if len(_bore_vals) == 1:
+                _bore = next(iter(_bore_vals))
+        if _bore is None:
+            # A through bore in a flatted collar must clear the
+            # flats' half-width scale and sit well inside the OD;
+            # thread-size diameters (M6 etc.) cannot be the bore.
+            # Unique candidate only -- never guessed.
+            _bore_cands = sorted({round(d, 3) for d in diameters
+                                  if width / 2.0 < d < length - 5.0})
+            if not _bore_cands:
+                # Spec-table bore value may arrive only as a
+                # corroborated linear candidate (label/value cells
+                # split across texts).  With OD/flats/axial already
+                # tagged from end-view evidence, a unique candidate
+                # in bore range (clearing flats half-width, inside
+                # OD, distinct from axial/flats) is the bore.
+                _bore_cands = sorted({
+                    round(float(c), 3)
+                    for c in envelope.get("candidates_mm") or []
+                    if width / 2.0 < float(c) < length - 5.0
+                    and abs(float(c) - height) > 0.1
+                    and abs(float(c) - width) > 0.1})
+            if len(_bore_cands) == 1:
+                _bore = _bore_cands[0]
+        if _bore is not None:
+            collar = {"od_mm": length, "flats_mm": width,
+                      "axial_mm": height, "bore_mm": round(_bore, 3)}
+    if collar is not None:
+        _od, _flats = collar["od_mm"], collar["flats_mm"]
+        _axial, _bore = collar["axial_mm"], collar["bore_mm"]
+        _flat_ops = []
+        for _i, _sign in enumerate((1.0, -1.0)):
+            _flat_ops.append({
+                "id": f"od_flat_{_i + 1}",
+                "name": f"OD flat (across flats {_flats:g} mm)",
+                "op_type": "extrude_cut",
+                "sketch_plane": {
+                    "kind": "face", "plane": "XY", "offset": 0.0,
+                    "origin": [0.0, 0.0, _sign * _flats / 2.0],
+                    "normal": [0.0, 0.0, _sign],
+                    "x_dir": [1.0, 0.0, 0.0]},
+                "entities": [{
+                    "id": f"od_flat_{_i + 1}_e", "kind": "rect",
+                    "cx": 0.0, "cy": 0.0,
+                    "w": round(_od + 6.0, 3),
+                    "h": round(_axial + 6.0, 3)}],
+                "constraints": [],
+                "params": {"depth": round(_od / 2.0 - _flats / 2.0
+                                         + 2.0, 3),
+                           "direction": "+", "both": False}})
+        # Spec-table evidence for the split / clamp / mounting
+        # geometry.  A two-piece collar's split plane is parallel
+        # to the flats through the centre (end view), clamp screws
+        # sit at +/-R from the centreline normal to the split, and
+        # plural tapped mounting holes on two flats are one centred
+        # hole per flat.  What the table does NOT determine --
+        # split gap, clearance-vs-tapped diameters/depths, mounting
+        # hole tapped depth -- stays a precise question (blind
+        # path); the modeled holes are disclosed placeholders at
+        # the thread major diameter.
+        _texts = [str(d.get("raw_text") or d.get("label") or "")
+                  for d in dims]
+        _texts += [str(t.get("text", "") if isinstance(t, dict)
+                       else t)
+                   for t in geometry.get("texts") or []]
+        _joined = " ".join(_texts)
+        _ev: Dict[str, Any] = {}
+        _m = re.search(r"screw location\s*\(?r\)?\s*[:\-]?\s*"
+                       r"(\d+(?:\.\d+)?)\s*mm", _joined, re.I)
+        if _m:
+            _ev["screw_location_r_mm"] = float(_m.group(1))
+        _m = re.search(r"number of screws\s*[:\-]?\s*(\d+)",
+                       _joined, re.I)
+        if _m:
+            _ev["screw_count"] = int(_m.group(1))
+        _m = re.search(r"clamp screw\s*[:\-]?\s*m(\d+(?:\.\d+)?)"
+                       r"\s*[x×]\s*(\d+(?:\.\d+)?)", _joined, re.I)
+        if _m:
+            _ev["clamp_screw"] = {
+                "major_mm": float(_m.group(1)),
+                "length_mm": float(_m.group(2))}
+        _m = re.search(r"threaded mounting hole\s*[:\-]?\s*"
+                       r"m(\d+(?:\.\d+)?)", _joined, re.I)
+        if _m:
+            _ev["mounting_thread_major_mm"] = float(_m.group(1))
+        _ev["two_piece"] = bool(re.search(
+            r"two[-\s]piece|split[-\s](?:collar|clamp)", _joined, re.I))
+        _ev["tapped_holes_plural"] = bool(re.search(
+            r"tapped holes|mounting holes", _joined, re.I))
+        _m = re.search(r"recommended gap\s*[:\-]?\s*"
+                       r"(\d+(?:\.\d+)?)\s*(mm|in\.?|\")",
+                       _joined, re.I)
+        if _m:
+            _ev["gap_text"] = f"{_m.group(1)} {_m.group(2)}"
+            _ev["gap_mm"] = round(_to_mm(
+                float(_m.group(1)),
+                "in" if _m.group(2).lower().startswith(("in", '"'))
+                else "mm"), 3)
+        _hole_ops = []
+        _r = _ev.get("screw_location_r_mm")
+        _clamp = _ev.get("clamp_screw") or {}
+        if _ev["two_piece"] and _r and _bore / 2.0 < _r < _od / 2.0 \
+                and _clamp.get("major_mm"):
+            for _i, _sign in enumerate((1.0, -1.0)):
+                _hole_ops.append({
+                    "id": f"clamp_hole_{_i + 1}",
+                    "name": (f"Clamp screw hole "
+                             f"M{_clamp['major_mm']:g} at "
+                             f"x={_sign * _r:g} mm"),
+                    "op_type": "extrude_cut",
+                    "sketch_plane": {
+                        "kind": "face", "plane": "XY", "offset": 0.0,
+                        "origin": [0.0, 0.0, _flats / 2.0 + 2.0],
+                        "normal": [0.0, 0.0, 1.0],
+                        "x_dir": [1.0, 0.0, 0.0]},
+                    "entities": [{
+                        "id": f"clamp_hole_{_i + 1}_e",
+                        "kind": "circle",
+                        "cx": round(_sign * _r, 3), "cy": 0.0,
+                        "r": round(_clamp["major_mm"] / 2.0, 3)}],
+                    "constraints": [],
+                    "params": {"depth": round(_flats + 4.0, 3),
+                               "direction": "+", "both": False}})
+        _mount = _ev.get("mounting_thread_major_mm")
+        if _mount and _ev["tapped_holes_plural"]:
+            _wall = (_flats - _bore) / 2.0
+            for _i, _sign in enumerate((1.0, -1.0)):
+                _hole_ops.append({
+                    "id": f"mounting_hole_{_i + 1}",
+                    "name": (f"Threaded mounting hole "
+                             f"M{_mount:g} (flat {_i + 1})"),
+                    "op_type": "extrude_cut",
+                    "sketch_plane": {
+                        "kind": "face", "plane": "XY", "offset": 0.0,
+                        "origin": [0.0, 0.0,
+                                   _sign * (_flats / 2.0 + 2.0)],
+                        "normal": [0.0, 0.0, _sign],
+                        "x_dir": [1.0, 0.0, 0.0]},
+                    "entities": [{
+                        "id": f"mounting_hole_{_i + 1}_e",
+                        "kind": "circle", "cx": 0.0, "cy": 0.0,
+                        "r": round(_mount / 2.0, 3)}],
+                    "constraints": [],
+                    "params": {"depth": round(_wall + 4.0, 3),
+                               "direction": "+", "both": False}})
+        collar = {**collar, "spec_evidence": _ev}
+        return {
+            "part_type": "multiview_feature_graph",
+            "part_name": (f"Collar Ø{_od:g}×{_axial:g} mm, flats "
+                          f"{_flats:g} mm, bore Ø{_bore:g} mm"),
+            "units": default_unit,
+            "projection": projection,
+            "length": length,
+            "width": width,
+            "height": height,
+            "outer_diameter": _od,
+            "inner_diameter": _bore,
+            "hole_pattern_type": "none",
+            "hole_pattern_count": 0,
+            "holes": [],
+            "slots": [],
+            "operations": _flat_ops + _hole_ops,
+            "feature_graph": {
+                "source": "end_view_collar_flats",
+                "profile_plane": "XZ",
+                "revolve_axis": "Y",
+                "revolve_segments": [{
+                    "x0": 0.0, "x1": _axial,
+                    "r_out": round(_od / 2.0, 3),
+                    "r_in": round(_bore / 2.0, 3)}],
+                "collar": collar,
+            },
+            "_envelope_tags": {
+                r: (env_tags[r] or {}).get("provenance")
+                for r in env_tags},
+            "_assumed_defaults_used": assumed_defaults,
+        }
+
     return {
         "part_type": part_type,
         "part_name": "Reconstructed Part",
@@ -1296,7 +2885,15 @@ def _infer_parameters(
         "inner_diameter": inner_d,
         "boss_diameter": round(outer_d * 0.55, 2),
         "boss_height": round(max(10.0, height * 1.4), 2),
-        "wall_thickness": round(thicks[0], 2) if thicks else 4.0,
+        # Stock descriptor (t=) is real thickness evidence; never
+        # substitute an invented wall thickness when it exists.
+        "wall_thickness": round(
+            thicks[0] if thicks else (
+                envelope["stock_thickness"]["value_mm"]
+                if envelope.get("stock_thickness") else 4.0), 2),
+        "_stock_thickness_mm": (
+            envelope["stock_thickness"]["value_mm"]
+            if envelope.get("stock_thickness") else None),
         "step_height": round(max(8.0, height * 0.8), 2),
         "step_length": round(length * 0.45, 2),
         "fillet_radius": round(fillets[0], 2) if fillets else 0.0,

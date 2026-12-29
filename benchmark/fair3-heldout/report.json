@@ -1,0 +1,448 @@
+{
+  "summary": {
+    "n": 18,
+    "elapsed_s": 462.1,
+    "automatic": {
+      "NEEDS CLARIFICATION": 13,
+      "VERIFIED": 5
+    },
+    "confirmed": {
+      "NEEDS CLARIFICATION": 11,
+      "VERIFIED": 7
+    },
+    "failed_auto": 0,
+    "failed_confirmed": 0
+  },
+  "results": [
+    {
+      "id": "FAIR3_01",
+      "file": "drawings/FAIR3_A03.pdf",
+      "format": "vector PDF",
+      "part_type": "RS Components mounting bracket for dovetail case (RS PRO 195-1535, aluminium extrusion)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
+          "One clarification needed \u2014 groove/hidden feature seen in the top (face 4.276\u201317.861 mm) and front (face 4.424\u201312.287 mm) companion elevations: symmetric line pair spacing 0.73 / 0.742 mm about the profile face centre in each view (same feature, spacings agree within 0.05 mm) \u2014 groove depth/profile is not dimensioned in any view. What is the groove depth and profile? VERIFIED is blocked until confirmed; no depth has been guessed."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "One clarification needed \u2014 groove/hidden feature seen in the top (face 4.276\u201317.861 mm) and front (face 4.424\u201312.287 mm) companion elevations: symmetric line pair spacing 0.73 / 0.742 mm about the profile face centre in each view (same feature, spacings agree within 0.05 mm) \u2014 groove depth/profile is not dimensioned in any view. What is the groove depth and profile? VERIFIED is blocked until confirmed; no depth has been guessed."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_02",
+      "file": "drawings/FAIR3_A07.pdf",
+      "format": "vector PDF",
+      "part_type": "McMaster-Carr ball bracket (9512K91, zinc-plated steel)",
+      "auto": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_03",
+      "file": "drawings/FAIR3_B01.pdf",
+      "format": "vector PDF",
+      "part_type": "Item (item24) Angle bracket 8 160x160 Al M8",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
+          "Isometric view only (no orthogonal companion): vertical dimension(s) 7.5 mm at the horizontal leg end dimension the leg thickness (or its channel lip); width-axis dimension(s) 24 mm at the gusset dimension the rib thickness or rib offset from the leg face \u2014 confirm that assignment, the gusset extent, and the second leg's hole pattern before VERIFIED; envelope 160x160x80 mm and one leg's hole rows (\u00d89 at [20.0, 60.0, 100.0, 140.0] mm) are determined.",
+          "Leg thickness modeled at the 7.5 mm candidate as a disclosed placeholder only \u2014 confirm leg thickness assignment before VERIFIED.",
+          "Scale-outlier dimension(s) with no modeled feature: '7.5' (front) label 7.5 mm vs drawn 6.006 mm; '24' (front) label 24 mm vs drawn 25.309 mm \u2014 confirm which feature each label dimensions or that the labelled value governs before VERIFIED; outliers stay excluded from scale calibration. Scale-outlier label(s) [20.0, 80.0, 160.0] mm are modeled at their labelled values (labels govern over drawn geometry)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "Isometric view only (no orthogonal companion): vertical dimension(s) 7.5 mm at the horizontal leg end dimension the leg thickness (or its channel lip); width-axis dimension(s) 24 mm at the gusset dimension the rib thickness or rib offset from the leg face \u2014 confirm that assignment, the gusset extent, and the second leg's hole pattern before VERIFIED; envelope 160x160x80 mm and one leg's hole rows (\u00d89 at [20.0, 60.0, 100.0, 140.0] mm) are determined.",
+          "Leg thickness modeled at the 7.5 mm candidate as a disclosed placeholder only \u2014 confirm leg thickness assignment before VERIFIED.",
+          "Scale-outlier dimension(s) with no modeled feature: '7.5' (front) label 7.5 mm vs drawn 6.006 mm; '24' (front) label 24 mm vs drawn 25.309 mm \u2014 confirm which feature each label dimensions or that the labelled value governs before VERIFIED; outliers stay excluded from scale calibration. Scale-outlier label(s) [20.0, 80.0, 160.0] mm are modeled at their labelled values (labels govern over drawn geometry)."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_04",
+      "file": "drawings/FAIR3_B02.pdf",
+      "format": "vector PDF",
+      "part_type": "Item (item24) Aluminium extrusion profile 8 40x40 1N light",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (mm evidence 0.9 vs in 0; engineer confirmation required for VERIFIED.)",
+          "One clarification needed \u2014 confirm the cut part length: the extrusion profile is modeled at the stock/delivery length 6000 mm ('1 pce., length 6000 mm'), which comes from delivery text, not a dimensioned view. Is 6000 mm the required part length, or what length should the profile be cut to? VERIFIED is blocked until confirmed; no cut length has been guessed."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "One clarification needed \u2014 confirm the cut part length: the extrusion profile is modeled at the stock/delivery length 6000 mm ('1 pce., length 6000 mm'), which comes from delivery text, not a dimensioned view. Is 6000 mm the required part length, or what length should the profile be cut to? VERIFIED is blocked until confirmed; no cut length has been guessed."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_05",
+      "file": "drawings/FAIR3_C01.pdf",
+      "format": "vector PDF",
+      "part_type": "VEX Robotics (VEXpro) 30-degree gusset plate (217-3555)",
+      "auto": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_06",
+      "file": "drawings/FAIR3_C02.pdf",
+      "format": "vector PDF",
+      "part_type": "VEX Robotics (VEXpro) VersaHub 1.125in bearing pilot / plate sprocket mount hub, 1/4in thick (217-3234)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Concentric circles \u00d831.954 mm, \u00d832.958 mm in the top end view are not assigned to a modeled bore/step/thread diameter: no companion elevation step line at either diameter (nearest drawn step \u00d830.424 mm); axial shoulder levels 0.032, 0.279, 3.175, 3.493, 6.35, 9.243, 9.525, 12.474, 12.7 mm do not assign its depth; searched companion-elevation evidence: drawn step diameters [7.479, 9.94, 11.107, 12.402, 29.53, 30.424, 33.615, 37.827, 38.361, 41.557, 45.955, 48.486, 55.786] mm, axial shoulder levels [0.032, 0.279, 3.175, 3.493, 6.35, 9.243, 9.525, 12.474, 12.7] mm, bore \u00d828.6 mm \u2014 no step line at either diameter assigns a depth or face side \u2014 confirm whether they are counterbore/step/pilot-ring diameters and their depth and face side before VERIFIED."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Concentric circles \u00d831.954 mm, \u00d832.958 mm in the top end view are not assigned to a modeled bore/step/thread diameter: no companion elevation step line at either diameter (nearest drawn step \u00d830.424 mm); axial shoulder levels 0.032, 0.279, 3.175, 3.493, 6.35, 9.243, 9.525, 12.474, 12.7 mm do not assign its depth; searched companion-elevation evidence: drawn step diameters [7.479, 9.94, 11.107, 12.402, 29.53, 30.424, 33.615, 37.827, 38.361, 41.557, 45.955, 48.486, 55.786] mm, axial shoulder levels [0.032, 0.279, 3.175, 3.493, 6.35, 9.243, 9.525, 12.474, 12.7] mm, bore \u00d828.6 mm \u2014 no step line at either diameter assigns a depth or face side \u2014 confirm whether they are counterbore/step/pilot-ring diameters and their depth and face side before VERIFIED."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_07",
+      "file": "drawings/FAIR3_C03.pdf",
+      "format": "vector PDF",
+      "part_type": "VEX Robotics (VEXpro) VersaFrame VersaPlanetary side mount bracket (217-4239)",
+      "auto": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_08",
+      "file": "drawings/FAIR3_C04.pdf",
+      "format": "vector PDF",
+      "part_type": "VEX Robotics (VEXpro) VersaRoller hub insert, 0.375 hex shaft (217-5900)",
+      "auto": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_09",
+      "file": "drawings/FAIR3_C05.pdf",
+      "format": "vector PDF",
+      "part_type": "E3D (E3D-Online) E3D-v6 1.75mm universal heatsink (V6-175-SINK)",
+      "auto": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_10",
+      "file": "drawings/FAIR3_C06.pdf",
+      "format": "vector PDF",
+      "part_type": "Gates Timing pulley P112-8MGT-20 (drawing 112-8P20-2517)",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed in \u2014 confirm? (in evidence 3.2 vs mm 0.9; engineer confirmation required for VERIFIED.)",
+          "Outer groove/tooth profile in the front elevation (root \u00d8266.272 mm below the \u00d8283.828 mm rim) is not modeled as a groove/teeth form; the rim is modeled at its \u00d8283.828 mm outer envelope only \u2014 confirm groove/tooth geometry before VERIFIED.",
+          "Tapered bore modeled from the front section profile (\u00d879.52\u2013\u00d884.602 mm over 44.45 mm); no plain bore diameter / bushing fit is dimensioned \u2014 confirm bore taper and fit before VERIFIED.",
+          "Bound dimension '.005\"' (explicit_unit_dimension, 0.127 mm) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "Outer groove/tooth profile in the front elevation (root \u00d8266.272 mm below the \u00d8283.828 mm rim) is not modeled as a groove/teeth form; the rim is modeled at its \u00d8283.828 mm outer envelope only \u2014 confirm groove/tooth geometry before VERIFIED.",
+          "Tapered bore modeled from the front section profile (\u00d879.52\u2013\u00d884.602 mm over 44.45 mm); no plain bore diameter / bushing fit is dimensioned \u2014 confirm bore taper and fit before VERIFIED.",
+          "Bound dimension '.005\"' (explicit_unit_dimension, 0.127 mm) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_11",
+      "file": "drawings/FAIR3_D01.pdf",
+      "format": "vector PDF",
+      "part_type": "Stafford Manufacturing rotary encoder collar E202B2500B24",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Pin/target hole \u00d86 mm, depth 7.9375 mm is determined by '6 MM DIA. X 5/16 LG.', but pin-hole count, position and axis are not dimensioned \u2014 confirm before modeling the pin hole(s).",
+          "Clamp screw '3/8-24UNF-2B' (major \u00d89.525 mm, pitch 1.0583 mm, internal thread): thread depth/axial extent, screw count, position and axis are not dimensioned \u2014 confirm depth (or THRU), screw length and clamp geometry before VERIFIED.",
+          "Split/clamp construction: split line/gap width and clamp-screw geometry beyond the callouts above are not dimensioned \u2014 ring envelope/bore only are modeled; confirm split geometry before VERIFIED."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Pin/target hole \u00d86 mm, depth 7.9375 mm is determined by '6 MM DIA. X 5/16 LG.', but pin-hole count, position and axis are not dimensioned \u2014 confirm before modeling the pin hole(s).",
+          "Clamp screw '3/8-24UNF-2B' (major \u00d89.525 mm, pitch 1.0583 mm, internal thread): thread depth/axial extent, screw count, position and axis are not dimensioned \u2014 confirm depth (or THRU), screw length and clamp geometry before VERIFIED.",
+          "Split/clamp construction: split line/gap width and clamp-screw geometry beyond the callouts above are not dimensioned \u2014 ring envelope/bore only are modeled; confirm split geometry before VERIFIED."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_12",
+      "file": "drawings/FAIR3_D02.pdf",
+      "format": "vector PDF",
+      "part_type": "Fixtureworks mounting plate QZSD-C6-P",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 0.6); engineer confirmation required for VERIFIED.)",
+          "4x M10 counterbored clearance hole(s) modeled with counterbore depth 11 mm from callout '4-For M10 Hex.Socket-Head Cap Screws (Counterbore Depth 11)'; the M10 thread depth/engagement is not dimensioned; searched companion front elevation: no paired thread wall lines at radius 5 mm about centre offset(s) [-70.0, 0.002, 70.0] in the elevation/section (10 segments, axial span 25 mm; drawn axial wall-line radii [45.159, 45.161, 115.159, 115.161, 185.159, 185.161] mm); thread extent is not depicted \u2014 confirm thread depth before VERIFIED; no standard depth has been guessed.",
+          "4x M12 counterbored clearance hole(s) modeled with counterbore depth 13 mm from callout '4-For M12 Hex.Socket-Head Cap Screws (Counterbore Depth 13)'; the M12 thread depth/engagement is not dimensioned; searched companion front elevation: no paired thread wall lines at radius 6 mm about centre offset(s) [-100.0, 0.002, 100.0] in the elevation/section (10 segments, axial span 25 mm; drawn axial wall-line radii [15.159, 15.161, 115.159, 115.161, 215.159, 215.161] mm); thread extent is not depicted \u2014 confirm thread depth before VERIFIED; no standard depth has been guessed."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "4x M10 counterbored clearance hole(s) modeled with counterbore depth 11 mm from callout '4-For M10 Hex.Socket-Head Cap Screws (Counterbore Depth 11)'; the M10 thread depth/engagement is not dimensioned; searched companion front elevation: no paired thread wall lines at radius 5 mm about centre offset(s) [-70.0, 0.002, 70.0] in the elevation/section (10 segments, axial span 25 mm; drawn axial wall-line radii [45.159, 45.161, 115.159, 115.161, 185.159, 185.161] mm); thread extent is not depicted \u2014 confirm thread depth before VERIFIED; no standard depth has been guessed.",
+          "4x M12 counterbored clearance hole(s) modeled with counterbore depth 13 mm from callout '4-For M12 Hex.Socket-Head Cap Screws (Counterbore Depth 13)'; the M12 thread depth/engagement is not dimensioned; searched companion front elevation: no paired thread wall lines at radius 6 mm about centre offset(s) [-100.0, 0.002, 100.0] in the elevation/section (10 segments, axial span 25 mm; drawn axial wall-line radii [15.159, 15.161, 115.159, 115.161, 215.159, 215.161] mm); thread extent is not depicted \u2014 confirm thread depth before VERIFIED; no standard depth has been guessed."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_13",
+      "file": "drawings/FAIR3_D03.pdf",
+      "format": "vector PDF",
+      "part_type": "Imao horizontal V-block mount BJ440-08032 / BJ440-08040",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)",
+          "Two V-block sizes are drawn on this sheet (45\u00d745\u00d740 mm; 25\u00d745\u00d732.001 mm); the 45\u00d745\u00d740 mm size is modeled as a disclosed placeholder \u2014 select the variant/size before VERIFIED. The symbolic workpiece diameter (capacity range) is not part geometry: the 90\u00b0 V profile, apex at 20 mm and relief slot are dimensioned.",
+          "Bottom locating recess depiction \u00d812/\u00d815.961 mm at a diagonal hole pair is not modeled \u2014 confirm recess diameter/depth and whether the separate locating bushing is part of the solid before VERIFIED.",
+          "Scale-outlier dimension(s) with no modeled feature: '13' (section) label 13 mm vs drawn 11.199 mm; '8.5' (front) label 8.5 mm vs drawn 6.501 mm; '8.5' (section) label 8.5 mm vs drawn 6.501 mm \u2014 confirm which feature each label dimensions or that the labelled value governs before VERIFIED; outliers stay excluded from scale calibration. Scale-outlier label(s) [15.0] mm are modeled at their labelled values (labels govern over drawn geometry)."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": [
+          "Two V-block sizes are drawn on this sheet (45\u00d745\u00d740 mm; 25\u00d745\u00d732.001 mm); the 45\u00d745\u00d740 mm size is modeled as a disclosed placeholder \u2014 select the variant/size before VERIFIED. The symbolic workpiece diameter (capacity range) is not part geometry: the 90\u00b0 V profile, apex at 20 mm and relief slot are dimensioned.",
+          "Bottom locating recess depiction \u00d812/\u00d815.961 mm at a diagonal hole pair is not modeled \u2014 confirm recess diameter/depth and whether the separate locating bushing is part of the solid before VERIFIED.",
+          "Scale-outlier dimension(s) with no modeled feature: '13' (section) label 13 mm vs drawn 11.199 mm; '8.5' (front) label 8.5 mm vs drawn 6.501 mm; '8.5' (section) label 8.5 mm vs drawn 6.501 mm \u2014 confirm which feature each label dimensions or that the labelled value governs before VERIFIED; outliers stay excluded from scale calibration. Scale-outlier label(s) [15.0] mm are modeled at their labelled values (labels govern over drawn geometry)."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_14",
+      "file": "drawings/FAIR3_D04.pdf",
+      "format": "vector PDF",
+      "part_type": "Fixtureworks slotted receptacle bushing QCMA0612A-SH",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 0.6); engineer confirmation required for VERIFIED.)"
+        ]
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_15",
+      "file": "drawings/FAIR3_D05.pdf",
+      "format": "vector PDF",
+      "part_type": "Lyndex-Nikken collet chuck holder / mount HSK63A-ER32S-100",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "One clarification needed \u2014 (1) confirm the single front elevation is a half-section (outer radii from the full silhouette side, bore/step radii from the section side); (2) confirm the depth and handedness of thread M24x1.5 assigned to the internal \u00d824.314 mm band at axial 41.933\u201346.625 mm (major \u00d824 mm, tap \u00d822.5 mm; no depth has been guessed); (3) confirm the datum faces of reference dimension '(43-50)' (reference range (43-50) contains governing [45.0, 47.0, 50.0] mm but no modeled span matches it within \u00b10.1 mm (nearest 46.625 mm)). VERIFIED is blocked until each is confirmed; none has been guessed or dropped."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "One clarification needed \u2014 (1) confirm the single front elevation is a half-section (outer radii from the full silhouette side, bore/step radii from the section side); (2) confirm the depth and handedness of thread M24x1.5 assigned to the internal \u00d824.314 mm band at axial 41.933\u201346.625 mm (major \u00d824 mm, tap \u00d822.5 mm; no depth has been guessed); (3) confirm the datum faces of reference dimension '(43-50)' (reference range (43-50) contains governing [45.0, 47.0, 50.0] mm but no modeled span matches it within \u00b10.1 mm (nearest 46.625 mm)). VERIFIED is blocked until each is confirmed; none has been guessed or dropped."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_16",
+      "file": "drawings/FAIR3_D06.pdf",
+      "format": "vector PDF",
+      "part_type": "Ruland two-piece shaft collar with OD flats/holes OF-MSP-30-SS",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Two-piece split plane is parallel to the flats through the centre; 2 clamp screw(s) M6\u00d718 at \u00b121.49 mm from the centreline are modeled at the thread major diameter \u2014 confirm clearance-hole diameter/side, tapped depth, and split gap before modeling as two solids or VERIFIED. The stated recommended gap '1.590 in' (= 40.386 mm, larger than the collar OD allows) is unit-inconsistent \u2014 confirm the gap value/unit.",
+          "Threaded mounting holes M6: one centred on each flat (plural tapped holes, two flats) modeled through the 10 mm flat-to-bore wall \u2014 confirm count, axial position and tapped depth before VERIFIED.",
+          "Raster view silhouette(s) section, front, side are not projection-verifiable (low-contrast outer lines; thresholded ink is interior features only) \u2014 projection check reports WARN, not PASS/FAIL, on this evidence."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "confirmations": [
+          "variant"
+        ],
+        "missing": [
+          "Two-piece split plane is parallel to the flats through the centre; 2 clamp screw(s) M6\u00d718 at \u00b121.49 mm from the centreline are modeled at the thread major diameter \u2014 confirm clearance-hole diameter/side, tapped depth, and split gap before modeling as two solids or VERIFIED. The stated recommended gap '1.590 in' (= 40.386 mm, larger than the collar OD allows) is unit-inconsistent \u2014 confirm the gap value/unit.",
+          "Threaded mounting holes M6: one centred on each flat (plural tapped holes, two flats) modeled through the 10 mm flat-to-bore wall \u2014 confirm count, axial position and tapped depth before VERIFIED.",
+          "Raster view silhouette(s) section, front, side are not projection-verifiable (low-contrast outer lines; thresholded ink is interior features only) \u2014 projection check reports WARN, not PASS/FAIL, on this evidence."
+        ]
+      }
+    },
+    {
+      "id": "FAIR3_17",
+      "file": "drawings/FAIR3_D07.pdf",
+      "format": "vector PDF",
+      "part_type": "Imao locating bushing BJ724-08001",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "missing": [
+          "Units assumed mm \u2014 confirm? (no unit evidence found; engineer confirmation required for VERIFIED.)"
+        ]
+      },
+      "confirmed": {
+        "verdict": "VERIFIED",
+        "check_a": "PASS",
+        "unclassified": 0,
+        "confirmations": [
+          "units"
+        ],
+        "missing": []
+      }
+    },
+    {
+      "id": "FAIR3_18",
+      "file": "drawings/FAIR3_D08.pdf",
+      "format": "vector PDF",
+      "part_type": "Te-Co single-station conversion plate RCP4002/RCP6002/RCP8002",
+      "auto": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "missing": [
+          "Variant table keyed to raster isometric dimension letters A/B/C: RCP4002 (4\u201d): A=4.163 x B=4 x C=0.72 in (envelope 105.74 x 101.6 x 18.288 mm); RCP6002 (6\u201d): A=5.538 x B=6 x C=0.72 in (envelope 140.665 x 152.4 x 18.288 mm); RCP8002 (8\u201d): A=7.093 x B=8 x C=0.97 in (envelope 180.162 x 203.2 x 24.638 mm). Select a variant to bind the envelope. Hole pattern visible in the raster isometric view (4 hole-ink candidate(s) inside the body outline) is undimensioned: no hole diameter, count confirmation, or position dimensions on the sheet \u2014 envelope only is determined per variant."
+        ]
+      },
+      "confirmed": {
+        "verdict": "NEEDS CLARIFICATION",
+        "check_a": "WARN",
+        "unclassified": 0,
+        "confirmations": [
+          "variant"
+        ],
+        "missing": [
+          "Variant envelope bound from raster isometric dimension letters A/B/C: RCP4002 (4\u201d): A=4.163 x B=4 x C=0.72 in (envelope 105.74 x 101.6 x 18.288 mm); RCP6002 (6\u201d): A=5.538 x B=6 x C=0.72 in (envelope 140.665 x 152.4 x 18.288 mm); RCP8002 (8\u201d): A=7.093 x B=8 x C=0.97 in (envelope 180.162 x 203.2 x 24.638 mm). Hole pattern visible in the raster isometric view (4 hole-ink candidate(s) inside the body outline) is undimensioned: no hole diameter, count confirmation, or position dimensions on the sheet \u2014 envelope only is determined per variant."
+        ]
+      }
+    }
+  ]
+}

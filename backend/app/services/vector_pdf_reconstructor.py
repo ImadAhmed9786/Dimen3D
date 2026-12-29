@@ -18,18 +18,123 @@ Never invents unextracted dimensions or masks assemblies / unmodeled keyways / u
 """
 from __future__ import annotations
 
+import copy
 import logging
 import math
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.schemas import ParametricModelSpec
+from app.services.cad_verifier import (
+    classify_companion_interior_lines,
+    classify_concentric_circles,
+    classify_interior_segment,
+    interior_segment_diagnosis,
+    match_diameter_leader,
+    match_taper_angle,
+    thread_band_candidates,
+)
+from app.services.profile_extractor import recover_profile_circles
 from app.services.callout_classifier import classify_remaining_callouts
 from app.services.dim_line_parser import parse_vector_pdf_dimensions
 from app.services.feature_dim_graph import build_feature_dim_graph
-from app.services.sheet_segmenter import segment_pdf_sheet
+from app.services.sheet_segmenter import segment_pdf_sheet as _segment_pdf_sheet_uncached
 
 logger = logging.getLogger(__name__)
+
+# Sheet segmentation is deterministic for a given file/page and can
+# dominate runtime on dense tessellated sheets (profile-gap bridging
+# over thousands of tiny segments).  Analyze -> confirm -> reconstruct
+# re-segments the same upload repeatedly in one server process, so
+# cache the segmented sheet keyed by file identity; callers always
+# receive a deep copy they may mutate.  This does not change any
+# segmentation result or gate.
+_SEGMENT_CACHE: Dict[Tuple[str, int, int, int], Dict[str, Any]] = {}
+_SEGMENT_CACHE_LOCK = threading.Lock()
+_SEGMENT_CACHE_MAX = 4
+
+
+def _segment_pdf_sheet_cached(pdf_path: Path,
+                              page_index: int = 0) -> Dict[str, Any]:
+    try:
+        st = Path(pdf_path).stat()
+        key = (str(Path(pdf_path).resolve()), int(page_index),
+               int(st.st_mtime_ns), int(st.st_size))
+    except Exception:
+        return _segment_pdf_sheet_uncached(pdf_path, page_index=page_index)
+    with _SEGMENT_CACHE_LOCK:
+        hit = _SEGMENT_CACHE.get(key)
+        if hit is not None:
+            return copy.deepcopy(hit)
+    sheet = _segment_pdf_sheet_uncached(pdf_path, page_index=page_index)
+    with _SEGMENT_CACHE_LOCK:
+        _SEGMENT_CACHE[key] = copy.deepcopy(sheet)
+        while len(_SEGMENT_CACHE) > _SEGMENT_CACHE_MAX:
+            _SEGMENT_CACHE.pop(next(iter(_SEGMENT_CACHE)))
+    return sheet
+
+
+
+def _bound_pcd_values(parsed: Dict[str, Any]) -> Tuple[float, ...]:
+    """Pitch-circle diameters from bound P.C.D. callouts (mm only).
+
+    Fallback: explicit ``P.C.D.<value>`` remaining-callout text that
+    the classifier did not bind (no-space form) is read with the
+    classifier's own unit rules -- explicit suffix, else >40 is mm,
+    else the sheet unit; unresolved small values are skipped.
+    """
+    vals = [float(b["value_mm"])
+            for b in (parsed.get("_bound_callouts") or [])
+            if b.get("kind") == "pcd_dimension"
+            and isinstance(b.get("value_mm"), (int, float))
+            and float(b["value_mm"]) > 0]
+    import re as _re_pcd
+    for rec in parsed.get("remaining_callouts") or []:
+        txt = str(rec.get("text") if isinstance(rec, dict) else rec)
+        m = _re_pcd.fullmatch(
+            r"\s*P\.?\s?C\.?\s?D\.?\s*[Ø⌀∅φϕ]?\s*"
+            r"(\d+(?:\.\d+)?)\s*(mm|in\.?|inch(?:es)?|\")?\s*",
+            txt, _re_pcd.IGNORECASE)
+        if not m:
+            continue
+        val = float(m.group(1))
+        suffix = (m.group(2) or "").lower()
+        if suffix == "mm":
+            mm = val
+        elif suffix:
+            mm = val * 25.4
+        elif val > 40:
+            mm = val
+        elif parsed.get("unit_used") == "in":
+            mm = val * 25.4
+        elif parsed.get("unit_used") == "mm":
+            mm = val
+        else:
+            continue
+        if mm > 0 and not any(abs(mm - v) <= 0.01 for v in vals):
+            vals.append(round(mm, 4))
+    return tuple(vals)
+
+
+def _blocking_concentric_dias(hole: Dict[str, Any]) -> List[float]:
+    """Concentric dias beyond the modeled hole that still block.
+
+    Uses the worker-E classification stored by _assign_profile_circles
+    (pitch circle / outer diameter / modeled do not block); without a
+    stored classification every larger circle blocks (conservative).
+    """
+    dias = list(hole.get("dias") or [])
+    if len(dias) <= 1:
+        return []
+    cls = hole.get("concentric_classification") or []
+    if not cls:
+        return dias[1:]
+    blocking = [float(c["diameter_mm"]) for c in cls
+                if c.get("blocks_verified")]
+    # Map back to the drawn dias (classification rounds to 3 dp).
+    return [d for d in dias[1:]
+            if any(abs(d - b) <= 0.01 for b in blocking)]
 
 
 def _cluster_vals(vals: List[float], tol: float = 0.25) -> List[float]:
@@ -158,10 +263,41 @@ def _build_pdf_view_bounds_map(
             _top["view_type"] = "front"
             _views = [_top if v.get("view_type") == "top" else v
                       for v in _views]
+    # Ortho alignment: front/top share the x-extent, front/side share
+    # the y-extent.  A segmented bbox that is a sub-range of its
+    # aligned partner sharing one edge is a truncated segmentation;
+    # expand its crop to the partner extent so CHECK_A/B/C compare
+    # the full drawn view, not the truncated piece.
+    def _expand_aligned(a_type: str, b_type: str, axis: int) -> None:
+        nonlocal _views
+        a = next((v for v in _views if v.get("view_type") == a_type), None)
+        b = next((v for v in _views if v.get("view_type") == b_type), None)
+        if a is None or b is None:
+            return
+        lo, hi = axis, axis + 2
+        tol = 2.0
+        for narrow, wide in ((a, b), (b, a)):
+            n_lo, n_hi = narrow["bbox"][lo], narrow["bbox"][hi]
+            w_lo, w_hi = wide["bbox"][lo], wide["bbox"][hi]
+            if n_hi - n_lo < w_hi - w_lo - tol \
+                    and n_lo >= w_lo - tol and n_hi <= w_hi + tol \
+                    and (abs(n_lo - w_lo) <= tol
+                         or abs(n_hi - w_hi) <= tol):
+                fixed = dict(narrow)
+                bbox = list(narrow["bbox"])
+                bbox[lo], bbox[hi] = w_lo, w_hi
+                fixed["bbox"] = bbox
+                _views = [fixed if v is narrow else v for v in _views]
+                return
+    _expand_aligned("front", "top", 0)
+    _expand_aligned("front", "side", 1)
     vb: Dict[str, Dict[str, Any]] = {}
     for v in _views:
         vt = v.get("view_type")
-        if vt == "section" and "front" not in vb:
+        # A section stands in for the front crop only when the sheet
+        # has no real front view; otherwise it would hijack CHECK_A
+        # from the actual front elevation (section listed first).
+        if vt == "section" and "front" not in _types:
             vt = "front"
         if vt not in ("front", "top", "side") or vt in vb:
             continue
@@ -375,9 +511,20 @@ def _try_build_revolved_bushing(
                                  if 0.4 < abs(y - end_profile["width"] / 2.0)
                                  < flats * 0.62})
         elev_offsets = sorted({round(abs(v - f_cx_mm), 2) for v in v_lvls})
-        edge_lines_ok = bool(vertex_offsets) and all(
-            any(abs(vo - eo) <= 0.2 for eo in elev_offsets)
-            for vo in vertex_offsets)
+        # Elevation edge lines at the principal vertex offsets: the
+        # silhouette offset (largest) plus at least one interior
+        # vertex offset must match, covering >= 2/3 of the distinct
+        # offsets.  Truncation-chord vertices (hex face meeting the
+        # corner-truncation cylinder) project as a curve inside the
+        # silhouette and carry no straight elevation edge line, so
+        # requiring every offset rejects a genuine truncated hex.
+        matched_offsets = [
+            vo for vo in vertex_offsets
+            if any(abs(vo - eo) <= 0.2 for eo in elev_offsets)]
+        edge_lines_ok = bool(vertex_offsets) \
+            and len(matched_offsets) >= 2 \
+            and matched_offsets[-1] == vertex_offsets[-1] \
+            and len(matched_offsets) >= math.ceil(2.0 * len(vertex_offsets) / 3.0)
         if diag_edges >= 4 and len(ep_poly) >= 8 \
                 and flats < max_od - 1.0 and flats_dim is not None \
                 and hex_bands and edge_lines_ok:
@@ -440,6 +587,108 @@ def _try_build_revolved_bushing(
                 "a hex prism segment — axial extent/silhouette not "
                 "determined from the elevation; confirm hex segment "
                 "before VERIFIED.")
+
+    # Angled face: an angle callout plus collinear diagonal segments
+    # in an elevation/section view at that angle, touching two
+    # distinct view-boundary edges (outer silhouette), determine a
+    # cutting plane through the revolved body.  Modeled as a
+    # half-space extrude cut; the revolve bands above the last
+    # vertical-edge level are the angled-face region, so the top
+    # segment extends to the full elevation height before trimming.
+    angled_face = None
+    _angle_leaders = [lc for lc in leaders if lc.get("kind") == "angle"
+                      and isinstance(lc.get("angle_deg"), (int, float))]
+    for _alc in _angle_leaders:
+        _ang = float(_alc["angle_deg"])
+        if not (20.0 <= _ang <= 70.0):
+            continue
+        for _vt in ("section", "front", "side"):
+            _view = views_by_type.get(_vt)
+            if _view is None:
+                continue
+            _vw, _vh = _view["w"] * mm_per_pt, _view["h"] * mm_per_pt
+            if abs(_vh - fh_mm) > max(1.0, fh_mm * 0.05):
+                continue
+            # Group diagonal segs by line (slope sign + intercept).
+            _groups: Dict[Tuple[int, float], Dict[str, Any]] = {}
+            for _x1, _y1, _x2, _y2 in _view_segs_mm(_view, mm_per_pt):
+                _dx, _dy = _x2 - _x1, _y2 - _y1
+                if abs(_dx) < 1.0 or abs(_dy) < 1.0:
+                    continue
+                _seg_ang = math.degrees(math.atan2(abs(_dy), abs(_dx)))
+                if abs(_seg_ang - _ang) > 2.0:
+                    continue
+                _slope = 1 if _dx * _dy > 0 else -1
+                _intercept = (_y1 - _x1) if _slope > 0 else (_y1 + _x1)
+                _key = (_slope, round(_intercept / 0.25))
+                _g = _groups.setdefault(_key, {"slope": _slope,
+                                               "intercepts": [],
+                                               "length": 0.0, "edges": set()})
+                _g["intercepts"].append(_intercept)
+                _g["length"] += math.hypot(_dx, _dy)
+                for _px, _py in ((_x1, _y1), (_x2, _y2)):
+                    if _px <= 0.35:
+                        _g["edges"].add("left")
+                    if _px >= _vw - 0.35:
+                        _g["edges"].add("right")
+                    if _py >= _vh - 0.35:
+                        _g["edges"].add("top")
+                    if _py <= 0.35:
+                        _g["edges"].add("bottom")
+            _cands = [g for g in _groups.values()
+                      if len(g["edges"]) >= 2 and g["length"] >= 0.5 * tw_mm]
+            if not _cands:
+                continue
+            _g = max(_cands, key=lambda g: g["length"])
+            _b = sorted(_g["intercepts"])[len(_g["intercepts"]) // 2]
+            # Plane in centred solid coords: view x = depth axis
+            # (Y for section/side, X for front), view y = Z.
+            # slope+1: Z = axis + (vw/2 + b - vh/2); slope-1 mirrored.
+            _offset = _vw / 2.0 + _b - _vh / 2.0 if _g["slope"] > 0 \
+                else _b - _vw / 2.0 - _vh / 2.0
+            _axis = 0 if _vt == "front" else 1
+            _normal = [0.0, 0.0, 0.0]
+            _normal[_axis] = -_g["slope"] / math.sqrt(2.0)
+            _normal[2] = 1.0 / math.sqrt(2.0)
+            _x_dir = [0.0, 0.0, 0.0]
+            _x_dir[1 - _axis] = 1.0
+            _origin = [0.0, 0.0, round(_offset, 3)]
+            ops.append({
+                "id": "angled_face_cut",
+                "name": f"Angled face {_ang:g}°",
+                "op_type": "extrude_cut",
+                "sketch_plane": {"kind": "face", "plane": "XY", "offset": 0.0,
+                                 "origin": _origin, "normal": _normal,
+                                 "x_dir": _x_dir},
+                "entities": [{"id": "angled_face_cut_e", "kind": "rect",
+                              "cx": 0.0, "cy": 0.0,
+                              "w": round(3.0 * tw_mm, 3),
+                              "h": round(3.0 * fh_mm, 3),
+                              "angle_deg": 0.0}],
+                "constraints": [],
+                "params": {"depth": round(2.0 * fh_mm, 3),
+                           "direction": "+", "both": False},
+            })
+            if segs and segs[-1]["x1"] < fh_mm - 0.1:
+                segs[-1]["x1"] = round(fh_mm, 3)
+            angled_face = {
+                "angle_deg": _ang, "source_view": _vt,
+                "plane_offset_mm": round(_offset, 3),
+                "evidence": (f"angle callout '{_alc.get('raw_text')}' + "
+                             f"collinear {_ang:g}° diagonal segments in "
+                             f"{_vt} view touching "
+                             f"{'/'.join(sorted(_g['edges']))} edges"),
+            }
+            features_meta.append({
+                "id": "angled_face", "feature_type": "angled_face",
+                "position_mm": _origin, "orientation": _normal,
+                "source_view": _vt, "explicit_or_inferred": "explicit",
+                "params": {"angle_deg": _ang,
+                           "plane_offset_mm": round(_offset, 3)},
+            })
+            break
+        if angled_face is not None:
+            break
 
     # Concentric circles not assigned to a modeled diameter are
     # assigned only with evidence, else block — never silently dropped:
@@ -505,19 +754,107 @@ def _try_build_revolved_bushing(
                 and not _elevation_has_dia(dm):
             edge_dias.append(dm)
             continue
+        # Chamfer face diameter: elevation end-face line (near an
+        # axial end) whose span equals the circle diameter, offset
+        # from the modeled OD by the chamfer inset on both sides.
+        end_face = any(
+            abs(abs(x2 - x1) - dm) <= 0.2
+            and min(abs(0.5 * (y1 + y2) - segs[0]["x0"]),
+                    abs(0.5 * (y1 + y2) - segs[-1]["x1"])) <= 1.0
+            for x1, y1, x2, y2 in _view_segs_mm(front_v, mm_per_pt)
+            if abs(y1 - y2) < 0.25 and abs(x2 - x1) > 0.3)
+        if off <= 1.2 and end_face \
+                and not any(abs(dm - dv) <= 0.1 for dv in dim_values):
+            edge_dias.append(dm)
+            continue
+        # Chamfer circle: diameter inset from the OD by twice a
+        # 45° chamfer segment drawn at an axial end of the elevation
+        # (inset ~= axial height ~= (OD-dia)/2), no dim at that dia.
+        _inset = off / 2.0
+        _chamfer_seg = any(
+            abs(abs(x2 - x1) - _inset) <= 0.15
+            and abs(abs(y2 - y1) - _inset) <= 0.15
+            and min(y1, y2) <= segs[0]["x0"] + _inset + 0.35
+            for x1, y1, x2, y2 in _view_segs_mm(front_v, mm_per_pt)
+            if abs(x2 - x1) > 0.2 and abs(y2 - y1) > 0.2)
+        if 0.15 <= off <= 1.2 and _chamfer_seg \
+                and not any(abs(dm - dv) <= 0.1 for dv in dim_values):
+            edge_dias.append(dm)
+            features_meta.append({
+                "id": "end_chamfer", "feature_type": "chamfer",
+                "position_mm": [0.0, 0.0, round(-fh_mm / 2.0, 3)],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "front", "explicit_or_inferred": "explicit",
+                "params": {"size_mm": round(_inset, 3),
+                           "chamfer_circle_diameter_mm": round(dm, 3)},
+            })
+            continue
         if not any(abs(dm - u) <= 0.15 for u in unassigned_dias):
             unassigned_dias.append(dm)
+    thread_depth = None
     if thread_dias:
-        # Depiction circles assigned, but the tapped bore itself has
-        # no modeled axial extent: thread depth is not dimensioned in
-        # the elevation, so it blocks specifically (bound thread
-        # callout reconciliation also remains unmatched).
-        missing_info.append(
-            f"Thread {'/'.join(thread_names)} depiction circle(s) "
-            f"Ø{', Ø'.join(f'{d:g}' for d in sorted(thread_dias))} mm in "
-            "the end view assigned as tap/minor depiction — tapped bore "
-            "depth/axial extent not dimensioned in the elevation; "
-            "confirm thread depth before VERIFIED.")
+        # Explicit thread depth in the callout text (e.g.
+        # "1/4-20 UNC 5.00" / depth symbol) models a blind tapped
+        # bore; without it the depth blocks specifically.
+        import re as _re_td
+        for rec in (parsed.get("_bound_callouts") or []):
+            if rec.get("kind") != "thread_callout":
+                continue
+            pt = _parse_thread_callout(rec)
+            if not pt:
+                continue
+            txt = str(rec.get("text") or "")
+            m = _re_td.search(
+                r"(?:[\u21a7\u25bc]|DEEP|DEPTH)\s*(\d+(?:\.\d+)?)"
+                r"|(?:UNC|UNF)\s+(\d+(?:\.\d+)?)\s*$", txt, _re_td.I)
+            if m:
+                val = float(m.group(1) or m.group(2))
+                if 0.5 < val < fh_mm and abs(val - (pt.get("pitch_mm") or -1)) > 0.01:
+                    thread_depth = round(val, 3)
+                    break
+        if thread_depth is not None and segs:
+            # Blind bore from the segment-start end to the called-out
+            # depth; solid above it (never guess a through bore).
+            split_segs: List[Dict[str, float]] = []
+            for sg in segs:
+                if sg["x1"] <= thread_depth:
+                    split_segs.append(sg)
+                elif sg["x0"] >= thread_depth:
+                    split_segs.append({**sg, "r_in": 0.0})
+                else:
+                    split_segs.append({**sg, "x1": thread_depth})
+                    split_segs.append({**sg, "x0": thread_depth,
+                                       "r_in": 0.0})
+            segs = split_segs
+            features_meta.append({
+                "id": "threaded_blind_bore", "feature_type": "blind_hole",
+                "position_mm": [0.0, 0.0, round(thread_depth / 2.0 - fh_mm / 2.0, 3)],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "top", "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": round(bore_d, 3),
+                           "depth_mm": thread_depth,
+                           "blind_depth_mm": thread_depth},
+            })
+        else:
+            missing_info.append(
+                f"Thread {'/'.join(thread_names)} depiction circle(s) "
+                f"Ø{', Ø'.join(f'{d:g}' for d in sorted(thread_dias))} mm in "
+                "the end view assigned as tap/minor depiction — tapped bore "
+                "depth/axial extent not dimensioned in the elevation; "
+                "confirm thread depth before VERIFIED.")
+    # Angle callouts with no matching taper diagonal in the elevation
+    # are angled faces/features the axisymmetric builder cannot model.
+    for lc in leaders:
+        if lc.get("kind") == "angle" and isinstance(lc.get("angle_deg"), (int, float)):
+            if angled_face is not None and abs(
+                    float(lc["angle_deg"]) - angled_face["angle_deg"]) <= 0.5:
+                continue
+            missing_info.append(
+                f"Angle callout '{lc.get('raw_text')}' "
+                f"({float(lc['angle_deg']):g}°) not modeled by the "
+                "axisymmetric builder — confirm angled face/feature "
+                "geometry before VERIFIED.")
+            break
     if unassigned_dias:
         missing_info.append(
             "Concentric circle(s) Ø"
@@ -589,13 +926,14 @@ def _try_build_revolved_bushing(
             "revolve_axis": "Z",
             "revolve_segments": segs,
             **({"hex_prism": hex_info} if hex_info else {}),
+            **({"angled_face": angled_face} if angled_face else {}),
             **({"radial_hole": radial_info} if radial_info else {}),
             **({"concentric_edge_circles_assigned_mm": sorted(edge_dias),
                 "concentric_edge_circle_evidence": (
-                    "diameter offset <=0.6 mm from modeled bore/step "
-                    "diameters with consistent offset or elevation "
-                    "chamfer inset, no dimension or elevation step at "
-                    "those diameters")}
+                    "chamfer/edge-break depiction: small offset from a "
+                    "modeled bore/step diameter with consistent offset, "
+                    "elevation chamfer inset, or elevation end-face "
+                    "span equal to the circle diameter")}
                if edge_dias else {}),
             **({"thread_depiction_circles_assigned_mm": sorted(thread_dias),
                 "thread_depiction_evidence": (
@@ -2093,6 +2431,1965 @@ def _try_build_flanged_hub(
     return spec, features_meta
 
 
+def _polygonal_face_evidence(
+    view: Dict[str, Any], mm_per_pt: float, face_extent: float,
+) -> bool:
+    """True when the end-view face is a polygon (hex/octagon plate or
+    hex prism), not a circular/square turned face.
+
+    Evidence: extracted outer profile with few vertices, at least
+    four long diagonal edges, filling most of the face extent.
+    Rounded-corner square flanges (many small arc-chain vertices)
+    and plain rectangles do not qualify; a tessellated circle
+    extracts as no profile or a many-vertex chain.
+    """
+    profile = _extract_view_profile(view, mm_per_pt)
+    if profile is None:
+        return False
+    poly = profile["polygon"]
+    if not (5 <= len(poly) <= 16):
+        return False
+    if min(profile["length"], profile["width"]) < 0.55 * face_extent:
+        return False
+    if profile["area"] < 0.6 * profile["length"] * profile["width"]:
+        return False
+    diag_min = max(0.6, 0.015 * face_extent)
+    diag = sum(
+        1 for i in range(len(poly))
+        if min(abs(poly[(i + 1) % len(poly)][0] - poly[i][0]),
+               abs(poly[(i + 1) % len(poly)][1] - poly[i][1])) >= diag_min)
+    return diag >= 4
+
+
+def _contradicting_axial_view(
+    views_by_type: Dict[str, Dict[str, Any]],
+    face_v: Dict[str, Any], elev_v: Dict[str, Any],
+    face_extent: float, axial_len: float, mm_per_pt: float,
+) -> bool:
+    """True when another view is a much longer axial elevation of the
+    same face diameter: the chosen elevation is then a truncated /
+    end-view pairing, and building the short revolve would silently
+    drop the long body the other elevation dimensions."""
+    for other in views_by_type.values():
+        if other is face_v or other is elev_v:
+            continue
+        ow, oh = other["w"] * mm_per_pt, other["h"] * mm_per_pt
+        for radial, axial in ((ow, oh), (oh, ow)):
+            if abs(radial - face_extent) <= max(1.2, face_extent * 0.04) \
+                    and axial > 1.5 * axial_len and axial > axial_len + 5.0:
+                return True
+    return False
+
+
+def _hexagon_flats_in_view(view: Dict[str, Any], mm_per_pt: float,
+                           centre: Tuple[float, float],
+                           face_extent: float) -> Optional[float]:
+    """Across-flats of a centred hexagon drawn in an end view."""
+    found = _hexagon_in_view(view, mm_per_pt, centre, face_extent)
+    return found[0] if found else None
+
+
+def _hexagon_in_view(view: Dict[str, Any], mm_per_pt: float,
+                     centre: Tuple[float, float],
+                     face_extent: float) -> Optional[Tuple[float, float]]:
+    """(across_flats_mm, flat_normal_angle_deg) of a centred hexagon.
+
+    Six long edges at a common apothem around the view centre: a
+    hex bore/socket (or hex outer profile when the apothem
+    approaches the face extent).  The angle is one flat-normal
+    direction in view coordinates (y up), modulo 60 degrees.
+    Returns None otherwise.
+    """
+    cx, cy = centre
+    edges = []
+    for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < 0.10 * face_extent:
+            continue
+        if abs(x2 - x1) < 0.25 or abs(y2 - y1) < 0.25:
+            # Two flats of a pointy-top hex are horizontal/vertical
+            # only in one orientation; keep H/V edges too, the
+            # apothem/angle tests below decide.
+            pass
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        apothem = math.hypot(mx - cx, my - cy)
+        if not (0.08 * face_extent < apothem < 0.52 * face_extent):
+            continue
+        # Edge must be tangent: radius to midpoint ⟂ edge.
+        dot = abs((mx - cx) * (x2 - x1) + (my - cy) * (y2 - y1)) \
+            / max(apothem * length, 1e-9)
+        if dot > 0.08:
+            continue
+        edges.append((apothem, length,
+                      math.degrees(math.atan2(my - cy, mx - cx)) % 360.0))
+    if len(edges) < 6:
+        return None
+    # Densest apothem cluster with six distinct directions.
+    best = None
+    for apo, _ln, _ang in edges:
+        grp = [e for e in edges if abs(e[0] - apo) <= 0.35]
+        angs = sorted(e[2] for e in grp)
+        distinct = []
+        for a in angs:
+            if not distinct or a - distinct[-1] > 20.0:
+                distinct.append(a)
+        if len(distinct) >= 6 and (best is None or len(grp) > len(best)):
+            best = grp
+    if best is None:
+        return None
+    flats = round(2.0 * sum(e[0] for e in best) / len(best), 3)
+    # Flat-normal direction modulo 60 deg (circular mean of the
+    # six normal directions folded into one 60-degree sector).
+    sx = sum(math.cos(math.radians(6.0 * e[2])) for e in best)
+    sy = sum(math.sin(math.radians(6.0 * e[2])) for e in best)
+    base_ang = (math.degrees(math.atan2(sy, sx)) / 6.0) % 60.0
+    return flats, round(base_ang, 3)
+
+
+def _try_build_split_collar_ring(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Turned ring/collar from a circular front face + axial side view.
+
+    Evidence: square front view whose extent matches an
+    outside-diameter leader, an ID/bore leader inside it, and a
+    side companion sharing the front height whose width matches a
+    linear axial dimension.  The ring (OD/ID/axial width) is then
+    determined even when the face circles are tessellated into
+    thousands of tiny segments and no circle entities survive.
+    Pin/clamp-screw specs are recorded with their determined
+    diameter/depth, but count/position/axis and thread depth stay
+    precise questions when the sheet does not dimension them --
+    never guessed.
+    """
+    front = views_by_type.get("front")
+    side = views_by_type.get("side")
+    if not front or not side:
+        return None
+    fw, fh = front["w"] * mm_per_pt, front["h"] * mm_per_pt
+    sw, sh = side["w"] * mm_per_pt, side["h"] * mm_per_pt
+    if min(fw, fh, sw, sh) < 8.0:
+        return None
+    if abs(fw - fh) > max(1.5, fw * 0.08):
+        return None
+    if abs(sh - fh) > max(1.5, fh * 0.08) or sw >= fw:
+        return None
+    leaders = [lc for lc in (parsed.get("leader_callouts") or [])
+               if lc.get("kind") == "diameter"
+               and isinstance(lc.get("value_mm"), (int, float))]
+    od = bore = None
+    for lc in leaders:
+        desc = str(lc.get("descriptor") or "").lower()
+        v = float(lc["value_mm"])
+        if any(k in desc for k in ("outside", "outer", "od")):
+            od = v
+        elif any(k in desc for k in ("id", "bore", "inner")):
+            bore = v
+    if od is None or bore is None:
+        return None
+    if abs(od - 0.5 * (fw + fh)) > max(0.35, od * 0.01):
+        return None
+    if not (0 < bore < od - 5.0):
+        return None
+    axial = None
+    for d in parsed.get("linear_dims") or []:
+        if d.get("view_type") == "side" and d.get("axis") == "H" \
+                and isinstance(d.get("value_mm"), (int, float)) \
+                and abs(float(d["value_mm"]) - sw) <= 0.35:
+            axial = float(d["value_mm"])
+            break
+    if axial is None or axial <= 0:
+        return None
+    pin_specs = list(parsed.get("pin_specs") or [])
+    screw_specs = list(parsed.get("screw_thread_specs") or [])
+    notes: List[str] = []
+    bound_texts: List[str] = []
+    for pin in pin_specs:
+        bound_texts.append(str(pin.get("text") or ""))
+        if pin.get("depth_determined") and pin.get("length_mm"):
+            notes.append(
+                f"Pin/target hole Ø{float(pin['diameter_mm']):g} mm, "
+                f"depth {float(pin['length_mm']):g} mm is determined "
+                f"by '{pin.get('text')}', but pin-hole count, "
+                "position and axis are not dimensioned — confirm "
+                "before modeling the pin hole(s).")
+        else:
+            notes.append(
+                f"Pin/target spec '{pin.get('text')}': diameter "
+                f"Ø{float(pin.get('diameter_mm') or 0):g} mm; pin "
+                "length/depth, count, position and axis are not "
+                "determined — confirm before modeling.")
+    for screw in screw_specs:
+        bound_texts.append(str(screw.get("text") or ""))
+        notes.append(
+            f"Clamp screw '{screw.get('designation')}' "
+            f"(major Ø{float(screw.get('major_mm') or 0):g} mm, "
+            f"pitch {float(screw.get('pitch_mm') or 0):g} mm, "
+            f"{'internal' if screw.get('internal') else 'external'}"
+            " thread): thread depth/axial extent, screw count, "
+            "position and axis are not dimensioned — confirm depth "
+            "(or THRU), screw length and clamp geometry before "
+            "VERIFIED.")
+    if pin_specs or screw_specs:
+        notes.append(
+            "Split/clamp construction: split line/gap width and "
+            "clamp-screw geometry beyond the callouts above are not "
+            "dimensioned — ring envelope/bore only are modeled; "
+            "confirm split geometry before VERIFIED.")
+    feats: List[Dict[str, Any]] = [
+        {"id": "outer_envelope", "feature_type": "outer_envelope",
+         "source_view": "front",
+         "explicit_or_inferred": "explicit",
+         "params": {"length_mm": round(od, 3),
+                    "width_mm": round(axial, 3),
+                    "height_mm": round(od, 3),
+                    "outer_diameter_mm": round(od, 3),
+                    "axial_width_mm": round(axial, 3)}},
+        {"id": "central_bore", "feature_type": "central_bore",
+         "source_view": "front",
+         "explicit_or_inferred": "explicit",
+         "params": {"diameter_mm": round(bore, 3),
+                    "depth_mm": round(axial, 3)}},
+    ]
+    for i, pin in enumerate(pin_specs):
+        feats.append({
+            "id": f"pin_spec_{i + 1}", "feature_type": "pin_hole_spec",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": pin.get("diameter_mm"),
+                       "depth_mm": pin.get("length_mm"),
+                       "depth_determined": bool(
+                           pin.get("depth_determined")),
+                       "position_determined": False}})
+    for i, screw in enumerate(screw_specs):
+        feats.append({
+            "id": f"clamp_screw_spec_{i + 1}",
+            "feature_type": "clamp_screw_spec",
+            "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"designation": screw.get("designation"),
+                       "major_diameter_mm": screw.get("major_mm"),
+                       "pitch_mm": screw.get("pitch_mm"),
+                       "internal": bool(screw.get("internal")),
+                       "depth_mm": screw.get("depth_mm"),
+                       "position_determined": False}})
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=(f"Split Collar Ring (Ø{od:g} x {axial:g} mm, "
+                   f"bore Ø{bore:g} mm)"),
+        units="mm", projection=projection,
+        length=round(od, 3), width=round(axial, 3),
+        height=round(od, 3),
+        outer_diameter=round(od, 3), inner_diameter=round(bore, 3),
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=[],
+        feature_graph={
+            "source": "vector_pdf_split_collar",
+            "profile_plane": "XZ",
+            "profile_view": "front",
+            "revolve_axis": "Y",
+            "revolve_segments": [{
+                "x0": 0.0, "x1": round(axial, 3),
+                "r_out": round(od / 2.0, 3),
+                "r_in": round(bore / 2.0, 3)}],
+            "pin_specs": pin_specs,
+            "screw_thread_specs": screw_specs,
+            "bound_question_texts": [b for b in bound_texts if b],
+        },
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, feats
+
+
+def _sanitize_step_evidence(node: Any, key: str = "") -> Any:
+    """Evidence summary safe to store in feature_graph.
+
+    Raw elevation-step evidence carries datum levels/intervals at
+    0.0 and sub-0.1 mm drawn noise; the dimension-sanity scanner
+    (correctly) flags non-positive/tiny dimension-like values in
+    suggested_params, which would block otherwise-verified turned
+    parts.  Store only the determined summary: drop dimension-like
+    numerics <= 0.1 mm (datum/noise, not dimensions), keep strings,
+    booleans and all real dimensions.  Builder decisions above use
+    the raw evidence; this only shapes the stored record.
+    """
+    dim_like = any(f in key.lower() for f in (
+        "_mm", "level", "protrusion", "interval", "diameter",
+        "thickness", "depth", "length", "width", "height"))
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            sv = _sanitize_step_evidence(v, str(k))
+            if sv is None or sv == [] or sv == {}:
+                continue
+            out[k] = sv
+        return out
+    if isinstance(node, (list, tuple)):
+        return [sv for sv in (_sanitize_step_evidence(v, key)
+                              for v in node)
+                if sv is not None and sv != [] and sv != {}]
+    if isinstance(node, bool) or node is None:
+        return node
+    if isinstance(node, (int, float)):
+        if dim_like and float(node) <= 0.1:
+            return None
+        return node
+    return node
+
+
+def _try_build_turned_adapter(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Axisymmetric stepped ring/flange/adapter (Phase 14).
+
+    End view (top/side) with concentric circles (circular face, or a
+    square flange face with a bolt pattern) + an axial elevation or
+    section (front/side, axial horizontal or vertical) whose
+    horizontal step lines give outer/inner radius per axial slice.
+    Diameters snap to dimension labels / thread majors within
+    printed-rounding tolerance; every concentric circle is assigned
+    to a modeled bore/step, a thread depiction, a chamfer edge, or
+    blocks with one precise question.  Undimensioned depths/radii are
+    never invented: a bore with no inner elevation line is modeled
+    through only from its end-view circle, and counterbore/thread
+    extents without elevation evidence block specifically.
+    """
+    import re as _re_t
+    # Face/elevation role pairs; axis follows the face role so the
+    # labeled projections match (face side -> X, face top -> Z).
+    pairs = []
+    if views_by_type.get("top") is not None and views_by_type.get("front") is not None:
+        pairs.append(("top", "front", "Z"))
+    if views_by_type.get("side") is not None and views_by_type.get("front") is not None:
+        pairs.append(("side", "front", "X"))
+    if views_by_type.get("top") is not None and views_by_type.get("side") is not None:
+        pairs.append(("top", "side", "Z"))
+    if not pairs:
+        return None
+    leaders = parsed.get("leader_callouts") or []
+    bound = parsed.get("_bound_callouts") or []
+    linear = parsed.get("linear_dims") or []
+    remaining_texts = tuple(
+        str(r.get("text") if isinstance(r, dict) else r)
+        for r in (parsed.get("remaining_callouts") or []))
+    bound_texts = tuple(str(b.get("text") or "") for b in bound)
+    threads = _thread_designations(leaders, remaining_texts + bound_texts)
+    # Label diameter candidates (authoritative over drawn geometry).
+    label_dias: List[float] = []
+    for lc in leaders:
+        if lc.get("kind") == "diameter" and isinstance(lc.get("value_mm"), (int, float)) \
+                and int(lc.get("quantity", 1) or 1) == 1:
+            label_dias.append(float(lc["value_mm"]))
+    for b in bound:
+        if b.get("kind") in ("diameter_dimension", "dual_unit_dimension",
+                             "thread_callout") \
+                and isinstance(b.get("value_mm"), (int, float)):
+            label_dias.append(float(b["value_mm"]))
+    for major, _tap, _name in threads:
+        label_dias.append(major)
+
+    def snap_dia(dia: float) -> float:
+        tol = max(0.35, dia * 0.012)
+        cands = [v for v in label_dias if abs(v - dia) <= tol]
+        if cands:
+            return round(min(cands, key=lambda v: abs(v - dia)), 3)
+        return round(dia, 3)
+
+    for face_type, elev_type, axis in pairs:
+        face_v, elev_v = views_by_type[face_type], views_by_type[elev_type]
+        face_w, face_h = face_v["w"] * mm_per_pt, face_v["h"] * mm_per_pt
+        if min(face_w, face_h) < 8.0 or abs(face_w - face_h) > max(1.5, face_w * 0.08):
+            continue  # end view of a turned part is square-ish
+        face_extent = 0.5 * (face_w + face_h)
+        circles = _view_circles_mm(face_v, mm_per_pt)
+        if len(circles) < 2:
+            continue
+        # Concentric group centre: densest circle centre cluster.
+        best_centre, best_group = None, []
+        for c in circles:
+            grp = [o for o in circles
+                   if math.hypot(o["cx"] - c["cx"], o["cy"] - c["cy"]) <= 0.8]
+            if len(grp) > len(best_group):
+                best_centre, best_group = (c["cx"], c["cy"]), grp
+        if len(best_group) < 2:
+            continue
+        fcx = sum(c["cx"] for c in best_group) / len(best_group)
+        fcy = sum(c["cy"] for c in best_group) / len(best_group)
+        if math.hypot(fcx - face_w / 2.0, fcy - face_h / 2.0) > max(1.5, face_extent * 0.06):
+            continue
+        conc = [c for c in circles
+                if math.hypot(c["cx"] - fcx, c["cy"] - fcy) <= 0.8]
+        conc_dias = sorted({round(c["diameter"], 3) for c in conc
+                            if c["diameter"] >= 1.0})
+        spurious_dias = [d for d in conc_dias if d > face_extent * 1.02]
+        conc_dias = [d for d in conc_dias if d <= face_extent * 1.02]
+        if not conc_dias:
+            continue
+        circular_face = abs(max(conc_dias) - face_extent) <= max(0.8, face_extent * 0.03)
+        profile = None
+        if not circular_face:
+            # Square flange face: extracted profile must fill the
+            # square bbox (a lobed/arch face is not a turned flange).
+            profile = _extract_view_profile(face_v, mm_per_pt)
+            if profile is None or profile["area"] < 0.82 * face_w * face_h:
+                continue
+        # A polygonal face (hex prism end view, octagon cage plate)
+        # is stronger evidence for the hex/plate builders than for a
+        # revolve: modeling it round would silently drop the flats.
+        if _polygonal_face_evidence(face_v, mm_per_pt, face_extent):
+            continue
+        # Bolt pattern among non-concentric circles.  Circles are
+        # grouped by centre first: a counterbored/chamfered bolt hole
+        # draws two concentric circles at one centre (through hole +
+        # counterbore depiction), which is one bolt hole, not two
+        # hole sizes.  The smallest diameter at each centre is the
+        # through hole; a consistent larger diameter at every centre
+        # is recorded as an unmodeled counterbore depiction (depth /
+        # face side still block below, never guessed).
+        bolts = [c for c in circles if c not in conc and c["diameter"] >= 1.5]
+        bolt_info = None
+        if bolts:
+            bolt_groups: List[Dict[str, Any]] = []
+            for c in bolts:
+                grp = next((g for g in bolt_groups
+                            if math.hypot(g["cx"] - c["cx"],
+                                          g["cy"] - c["cy"]) <= 0.8), None)
+                if grp is None:
+                    grp = {"cx": c["cx"], "cy": c["cy"], "dias": []}
+                    bolt_groups.append(grp)
+                if not any(abs(d - c["diameter"]) <= 0.15
+                           for d in grp["dias"]):
+                    grp["dias"].append(round(c["diameter"], 3))
+            for grp in bolt_groups:
+                grp["dias"].sort()
+            bdias = [g["dias"][0] for g in bolt_groups]
+            radii = [math.hypot(g["cx"] - fcx, g["cy"] - fcy)
+                     for g in bolt_groups]
+            angs = sorted(math.degrees(math.atan2(g["cy"] - fcy,
+                                                  g["cx"] - fcx)) % 360.0
+                          for g in bolt_groups)
+            gaps = [b - a for a, b in zip(angs, angs[1:])] + [angs[0] + 360.0 - angs[-1]]
+            if len(bolt_groups) >= 3 and max(bdias) - min(bdias) <= 0.45 \
+                    and max(radii) - min(radii) <= max(0.7, face_extent * 0.02) \
+                    and max(gaps) - min(gaps) <= 8.0:
+                bolt_d = round(sum(bdias) / len(bdias), 3)
+                for lc in leaders:
+                    if lc.get("kind") == "diameter" \
+                            and isinstance(lc.get("value_mm"), (int, float)) \
+                            and abs(float(lc["value_mm"]) - bolt_d) <= max(0.45, bolt_d * 0.08) \
+                            and int(lc.get("quantity", 1) or 1) in (1, len(bolt_groups)):
+                        bolt_d = round(float(lc["value_mm"]), 3)
+                cb_dias = [g["dias"][1] for g in bolt_groups
+                           if len(g["dias"]) > 1]
+                bolt_info = {"count": len(bolt_groups), "diameter": bolt_d,
+                             "pcd": round(2.0 * sum(radii) / len(radii), 3),
+                             "phase_deg": round(angs[0], 3),
+                             "centres": [(round(g["cx"] - fcx, 3),
+                                          round(g["cy"] - fcy, 3))
+                                         for g in bolt_groups]}
+                if len(cb_dias) == len(bolt_groups) \
+                        and max(cb_dias) - min(cb_dias) <= 0.45:
+                    bolt_info["counterbore_diameter"] = round(
+                        sum(cb_dias) / len(cb_dias), 3)
+            else:
+                continue  # non-pattern holes: not a plain turned part
+        # Elevation orientation: one extent is the face diameter.
+        elev_w, elev_h = elev_v["w"] * mm_per_pt, elev_v["h"] * mm_per_pt
+        if abs(elev_h - face_extent) <= max(1.2, face_extent * 0.04):
+            axial_len, radial_extent, axial_horizontal = round(elev_w, 3), elev_h, True
+        elif abs(elev_w - face_extent) <= max(1.2, face_extent * 0.04):
+            axial_len, radial_extent, axial_horizontal = round(elev_h, 3), elev_w, False
+        else:
+            continue
+        # Long turned parts (hub inserts, shafts) legitimately run
+        # to ~5x diameter; step-line/circle assignment below is the
+        # real acceptance test, not the aspect ratio.
+        if axial_len < 1.5 or axial_len > 6.0 * face_extent:
+            continue
+        if _contradicting_axial_view(views_by_type, face_v, elev_v,
+                                     face_extent, axial_len, mm_per_pt):
+            continue
+        # Segments in (axial, signed radius) coordinates.
+        esegs: List[Tuple[float, float, float, float]] = []
+        for x1, y1, x2, y2 in _view_segs_mm(elev_v, mm_per_pt):
+            if axial_horizontal:
+                esegs.append((x1, y1 - radial_extent / 2.0,
+                              x2, y2 - radial_extent / 2.0))
+            else:
+                esegs.append((y1, x1 - radial_extent / 2.0,
+                              y2, x2 - radial_extent / 2.0))
+        # Centreline / hatch / bolt-depiction strokes near the axis
+        # are not bore walls: the smallest concentric end-view
+        # circle is the bore, so a step line whose diameter is
+        # below it (< 84% of the bore diameter; a real smaller
+        # inner step would itself be the smallest concentric
+        # circle) cannot be a modeled inner surface.  Keeping it
+        # makes the band inner radius collapse to the centreline
+        # (solid disc with a pinhole) on section views of
+        # large-bore parts (pulley/hub class).
+        _min_wall_r = max(0.8, 0.42 * min(conc_dias))
+        horiz = [s for s in esegs if abs(s[1] - s[3]) < 0.2
+                 and abs(s[2] - s[0]) > 0.35 and abs(s[1]) > _min_wall_r]
+        if len(horiz) < 2:
+            continue
+        # Diagonals only when they join a step line end or an axial
+        # boundary/shoulder (chamfer/taper), never section hatching.
+        horiz_ends = [(min(s[0], s[2]), s[1]) for s in horiz] + \
+                     [(max(s[0], s[2]), s[1]) for s in horiz]
+        diags = []
+        for s in esegs:
+            da, dr = abs(s[2] - s[0]), abs(s[3] - s[1])
+            if da < 0.15 or dr < 0.15 or math.hypot(da, dr) < 0.35:
+                continue
+            if da > 0.6 * axial_len or dr > max(1.5, 3.0 * da):
+                continue  # shoulder face / hatch, not a taper surface
+            joined = any(math.hypot(s[i] - ea, s[i + 1] - er) <= 0.45
+                         for i in (0, 2) for ea, er in horiz_ends)
+            if joined:
+                diags.append(s)
+        # Axial slice boundaries from step-line ends / shoulders.
+        bounds_a = [0.0, axial_len]
+        for s in horiz + diags:
+            bounds_a += [min(s[0], s[2]), max(s[0], s[2])]
+        for s in esegs:
+            if abs(s[2] - s[0]) < 0.2 and abs(s[3] - s[1]) > 1.0 \
+                    and max(abs(s[1]), abs(s[3])) > 0.25 * face_extent:
+                bounds_a.append(s[0])
+        bounds_a = [b for b in _cluster_vals(bounds_a, tol=0.18)
+                    if -0.05 <= b <= axial_len + 0.05]
+        bounds_a = sorted({round(max(0.0, min(axial_len, b)), 3)
+                           for b in bounds_a})
+        if len(bounds_a) < 2 or bounds_a[0] > 0.3 or bounds_a[-1] < axial_len - 0.3:
+            continue
+        bounds_a[0], bounds_a[-1] = 0.0, round(axial_len, 3)
+        # Snap total axial length / boundaries to axial labels.
+        axial_labels = [float(d["value_mm"]) for d in linear
+                        if not d.get("scale_outlier")]
+        for lab in axial_labels:
+            if abs(lab - axial_len) <= max(0.35, axial_len * 0.012):
+                scale_a = lab / axial_len
+                bounds_a = [round(b * scale_a, 3) for b in bounds_a]
+                axial_len = round(lab, 3)
+                break
+        cand_bounds = axial_labels + [axial_len - v for v in axial_labels]
+        snapped_bounds = []
+        for b in bounds_a:
+            if 0.3 < b < axial_len - 0.3:
+                cands = [c for c in cand_bounds if abs(c - b) <= 0.2]
+                if cands:
+                    b = round(min(cands, key=lambda c: abs(c - b)), 3)
+            snapped_bounds.append(b)
+        bounds_a = sorted(set(snapped_bounds))
+
+        def radii_at(a_pos: float) -> List[float]:
+            vals = []
+            for s in horiz:
+                if min(s[0], s[2]) - 0.02 <= a_pos <= max(s[0], s[2]) + 0.02:
+                    vals.append(abs(s[1]))
+            for s in diags:
+                lo, hi = min(s[0], s[2]), max(s[0], s[2])
+                if lo - 0.02 <= a_pos <= hi + 0.02 and hi > lo:
+                    f = max(0.0, min(1.0, (a_pos - s[0]) / (s[2] - s[0])))
+                    vals.append(abs(s[1] + f * (s[3] - s[1])))
+            return [v for v in vals if v > _min_wall_r]
+
+        # Through bore from the smallest concentric circle when the
+        # elevation carries no inner line for a slice.
+        bore_d = snap_dia(min(conc_dias))
+        bands: List[Dict[str, Any]] = []
+        covered = 0.0
+        for a0, a1 in zip(bounds_a, bounds_a[1:]):
+            if a1 - a0 < 0.1:
+                continue
+            mid_pos = 0.5 * (a0 + a1)
+            if not any(abs(h[2] - h[0]) >= 0.8
+                       and min(h[0], h[2]) - 0.02 <= mid_pos
+                       <= max(h[0], h[2]) + 0.02 for h in horiz):
+                continue
+            mid = radii_at(mid_pos)
+            if not mid:
+                continue
+            covered += a1 - a0
+            r_out = max(mid)
+            r_in = min(mid)
+            if r_out - r_in < 0.3:
+                r_in = bore_d / 2.0
+            band: Dict[str, Any] = {"x0": round(a0, 3), "x1": round(a1, 3),
+                                    "r_out": round(snap_dia(2.0 * r_out) / 2.0, 3),
+                                    "r_in": round(snap_dia(2.0 * r_in) / 2.0, 3)}
+            # Taper ends (chamfer) from diagonal interpolation only:
+            # horizontal lines of adjacent bands end exactly at the
+            # boundary and must not contaminate the end radius.  A
+            # diagonal is an outer taper when an endpoint radius is
+            # near r_out, an inner taper when near r_in.
+            for seg_d in diags:
+                lo, hi = min(seg_d[0], seg_d[2]), max(seg_d[0], seg_d[2])
+                if hi < a0 + 0.05 or lo > a1 - 0.05:
+                    continue
+                for key, pos in (("0", a0), ("1", a1)):
+                    if not (lo - 0.05 <= pos <= hi + 0.05):
+                        continue
+                    f = max(0.0, min(1.0, (pos - seg_d[0]) / (seg_d[2] - seg_d[0])))
+                    r_e = snap_dia(2.0 * abs(seg_d[1] + f * (seg_d[3] - seg_d[1]))) / 2.0
+                    if r_e <= _min_wall_r:
+                        continue  # centreline/hatch diagonal, not a taper
+                    if abs(r_e - band["r_out"]) > 0.12 \
+                            and abs(r_e - band["r_out"]) < abs(r_e - band["r_in"]) \
+                            and r_e > band["r_in"] + 0.3:
+                        band[f"r_out{key}"] = round(r_e, 3)
+                    elif abs(r_e - band["r_in"]) > 0.12 \
+                            and abs(r_e - band["r_in"]) <= abs(r_e - band["r_out"]) \
+                            and r_e < band["r_out"] - 0.3:
+                        band[f"r_in{key}"] = round(r_e, 3)
+            if band["r_in"] >= band["r_out"] - 0.2:
+                band["r_in"] = round(min(bore_d / 2.0, band["r_out"] - 0.5), 3)
+            bands.append(band)
+        if not bands or covered < 0.85 * axial_len:
+            continue
+        # Merge adjacent equal bands; extend over hairline gaps.
+        merged: List[Dict[str, Any]] = []
+        for band in bands:
+            if merged and abs(band["x0"] - merged[-1]["x1"]) <= 0.25 \
+                    and abs(band["r_out"] - merged[-1]["r_out"]) <= 0.06 \
+                    and abs(band["r_in"] - merged[-1]["r_in"]) <= 0.06 \
+                    and "r_out0" not in band and "r_out1" not in merged[-1] \
+                    and "r_in0" not in band and "r_in1" not in merged[-1]:
+                merged[-1]["x1"] = band["x1"]
+            else:
+                if merged and band["x0"] > merged[-1]["x1"]:
+                    band = dict(band)
+                    band["x0"] = merged[-1]["x1"]
+                merged.append(band)
+        bands = merged
+        bands[0]["x0"] = 0.0
+        bands[-1]["x1"] = round(axial_len, 3)
+        max_od = max(2.0 * b["r_out"] for b in bands)
+        if circular_face and abs(max_od - face_extent) > max(1.2, face_extent * 0.05):
+            continue
+        if len(bands) < 2 and len(conc_dias) > 2:
+            continue
+        if profile is not None and not bolt_info and len(conc_dias) < 2:
+            continue  # square face needs bore+step or a bolt pattern
+        # Square flange: widest band is the flange profile extrusion;
+        # the revolve carries the hub bands (flange band radius is
+        # reduced to the hub radius so the profile boss is the flange).
+        flange_band = None
+        flange_bands: List[Dict[str, Any]] = []
+        if profile is not None:
+            widest = max(bands, key=lambda b: b["r_out"])
+            if 2.0 * widest["r_out"] < face_extent - 1.0:
+                continue
+            # Flange span: contiguous near-face-width bands from one
+            # axial end (includes its chamfer band); the revolve
+            # carries only the hub bands.
+            wide = [b for b in bands if b["r_out"] >= 0.42 * face_extent]
+            if bands[0] in wide:
+                for b in bands:
+                    if b not in wide:
+                        break
+                    flange_bands.append(b)
+            elif bands[-1] in wide:
+                for b in reversed(bands):
+                    if b not in wide:
+                        break
+                    flange_bands.append(b)
+                flange_bands.reverse()
+            else:
+                flange_bands = [widest]
+            flange_band = {"x0": flange_bands[0]["x0"],
+                           "x1": flange_bands[-1]["x1"],
+                           "r_out": widest["r_out"]}
+            if len(flange_bands) == len(bands):
+                # Square face + bolt pattern but no hub band beyond
+                # the flange thickness: a flange plate, not a turned
+                # adapter.  The plate builders own it (and link its
+                # linear dims); a revolve here loses that evidence.
+                continue
+        notes: List[str] = []
+        # Groove/tooth envelope: interior bands whose outer taper
+        # drops far below the band OD (belt groove root / tooth
+        # profile in the section, not an end chamfer) are modeled
+        # at the OD envelope only.  The conical taper slices the
+        # diagonal interpolation produced are not the groove
+        # profile; claiming them (or the root diameter as a step
+        # OD) makes feature verification fail on geometry that was
+        # never dimensioned as a plain step.  The unmodeled groove
+        # blocks VERIFIED with one precise question instead.
+        _groove_roots: List[float] = []
+        for _bi, _band in enumerate(bands):
+            if _bi in (0, len(bands) - 1):
+                continue  # end chamfer/taper is modeled as drawn
+            _taper_rs = [float(_band[k]) for k in ("r_out0", "r_out1")
+                         if _band.get(k)]
+            if not _taper_rs:
+                continue
+            _drop = float(_band["r_out"]) - min(_taper_rs)
+            if _drop > max(0.8, 0.02 * float(_band["r_out"])):
+                _groove_roots.append(round(2.0 * min(_taper_rs), 3))
+                _band.pop("r_out0", None)
+                _band.pop("r_out1", None)
+        if _groove_roots:
+            _root_d = round(sum(_groove_roots) / len(_groove_roots), 3)
+            notes.append(
+                f"Outer groove/tooth profile in the {elev_type} elevation "
+                f"(root Ø{_root_d:g} mm below the Ø{max_od:g} mm rim) is "
+                "not modeled as a groove/teeth form; the rim is modeled "
+                f"at its Ø{max_od:g} mm outer envelope only — confirm "
+                "groove/tooth geometry before VERIFIED.")
+        # End views of this part: the face view plus any other
+        # square-ish view of the same extent (the opposite end view
+        # is often segmented as 'detail').  Hexagons and thread tap
+        # circles are read from all of them.
+        end_views: List[Tuple[str, Dict[str, Any], Tuple[float, float]]] = [
+            (face_type, face_v, (fcx, fcy))]
+        _all_views = list(views_by_type.items()) + [
+            (str(_v.get("view_type") or "detail"), _v)
+            for _v in (parsed.get("_sheet_views") or [])]
+        _seen_bboxes = {tuple(round(float(x), 1) for x in face_v["bbox"]),
+                        tuple(round(float(x), 1) for x in elev_v["bbox"])}
+        for _vt, _v in _all_views:
+            if _v is face_v or _v is elev_v:
+                continue
+            _bb = tuple(round(float(x), 1) for x in _v["bbox"])
+            if _bb in _seen_bboxes:
+                continue
+            _seen_bboxes.add(_bb)
+            _vw, _vh = _v["w"] * mm_per_pt, _v["h"] * mm_per_pt
+            if abs(_vw - _vh) > max(1.5, _vw * 0.08):
+                continue
+            if abs(0.5 * (_vw + _vh) - face_extent) \
+                    > max(1.5, face_extent * 0.12):
+                continue
+            end_views.append((_vt, _v, (_vw / 2.0, _vh / 2.0)))
+
+        def _end_view_circles(view, centre):
+            return sorted({round(c["diameter"], 3)
+                           for c in _view_circles_mm(view, mm_per_pt)
+                           if math.hypot(c["cx"] - centre[0],
+                                         c["cy"] - centre[1]) <= 0.8
+                           and c["diameter"] >= 1.0})
+
+        # Hex prism modeling: a centred hexagon whose across-flats
+        # matches a band outer diameter is a hex outer prism over
+        # that band's axial extent (corner truncation circle in the
+        # same end view when drawn, else the regular-hex corner
+        # diameter); matching a band inner diameter is a hex bore
+        # cut over that band.  Modeled with flat cuts / a hex prism
+        # cut below — never left round.  A hexagon matching no band
+        # blocks precisely (extent not determined).
+        hex_models: List[Dict[str, Any]] = []
+        hex_features: List[Dict[str, Any]] = []
+        for _vt, _v, _centre in end_views:
+            _extent = 0.5 * (_v["w"] + _v["h"]) * mm_per_pt
+            _hex = _hexagon_in_view(_v, mm_per_pt, _centre, _extent)
+            if _hex is None:
+                continue
+            _flats, _base_ang = _hex
+            if _flats >= 0.92 * _extent:
+                continue
+            _circles = _end_view_circles(_v, _centre)
+            _trunc = next((d for d in _circles
+                           if _flats + 0.3 < d < _flats * 1.20), None)
+            _outer_band = next((
+                b for b in bands
+                if abs(2.0 * b["r_out"] - _flats) <= 0.35
+                and not any(m["band"] is b for m in hex_models)
+                and not (flange_band is not None
+                         and flange_band["x0"] - 0.01 <= b["x0"]
+                         and b["x1"] <= flange_band["x1"] + 0.01)), None)
+            _bore_band = next((
+                b for b in bands
+                if abs(2.0 * b["r_in"] - _flats) <= 0.35
+                and _flats < 2.0 * b["r_out"] - 1.0
+                and not any(m["band"] is b for m in hex_models)), None)
+            if _outer_band is not None:
+                _band = _outer_band
+                _corner_dia = _trunc or round(
+                    _flats / math.cos(math.radians(30.0)), 3)
+                _band["r_out"] = round(_corner_dia / 2.0, 3)
+                _band.pop("r_out0", None)
+                _band.pop("r_out1", None)
+                hex_models.append({
+                    "kind": "outer", "band": _band, "flats": _flats,
+                    "base_angle_deg": _base_ang, "view_type": _vt,
+                    "truncation_diameter_mm": _trunc,
+                    "corner_diameter_mm": _corner_dia})
+                hex_features.append({
+                    "id": f"hex_prism_{len(hex_features) + 1}",
+                    "feature_type": "hex_prism",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": [1.0, 0.0, 0.0] if axis == "X"
+                    else [0.0, 0.0, 1.0],
+                    "source_view": _vt,
+                    "explicit_or_inferred": "explicit",
+                    "params": {
+                        "hex_across_flats_mm": _flats,
+                        "width_mm": _flats,
+                        "hex_truncation_diameter_mm": _corner_dia,
+                        "hex_axial_length_mm": round(
+                            _band["x1"] - _band["x0"], 3),
+                        "axial_start_mm": _band["x0"],
+                        "axial_end_mm": _band["x1"]},
+                    "note": (f"Hex outer prism {_flats:g} mm across "
+                             f"flats over axial {_band['x0']:g}–"
+                             f"{_band['x1']:g} mm from the {_vt} end "
+                             f"view hexagon"
+                             + (f", corners truncated at Ø{_trunc:g} mm"
+                                if _trunc else "") + ".")})
+            elif _bore_band is not None:
+                _band = _bore_band
+                hex_models.append({
+                    "kind": "bore", "band": _band, "flats": _flats,
+                    "base_angle_deg": _base_ang, "view_type": _vt,
+                    "truncation_diameter_mm": _trunc,
+                    "corner_diameter_mm": round(
+                        _flats / math.cos(math.radians(30.0)), 3)})
+                hex_features.append({
+                    "id": f"hex_bore_{len(hex_features) + 1}",
+                    "feature_type": "hex_bore",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": [1.0, 0.0, 0.0] if axis == "X"
+                    else [0.0, 0.0, 1.0],
+                    "source_view": _vt,
+                    "explicit_or_inferred": "explicit",
+                    "params": {
+                        "hex_across_flats_mm": _flats,
+                        "width_mm": _flats,
+                        "depth_mm": round(_band["x1"] - _band["x0"], 3),
+                        "axial_start_mm": _band["x0"],
+                        "axial_end_mm": _band["x1"]},
+                    "note": (f"Hex bore {_flats:g} mm across flats "
+                             f"cut over axial {_band['x0']:g}–"
+                             f"{_band['x1']:g} mm from the {_vt} end "
+                             f"view hexagon.")})
+            else:
+                notes.append(
+                    f"Hexagonal bore/socket {_flats:g} mm across flats "
+                    f"in the {_vt} end view does not match a modeled "
+                    "band outer/inner diameter — confirm hex "
+                    "depth/extent before VERIFIED.")
+        modeled_dias = sorted({round(2.0 * b[k], 3) for b in bands
+                               for k in ("r_out", "r_in", "r_out0", "r_out1",
+                                         "r_in0", "r_in1") if b.get(k)})
+        # Worker-E concentric classification: a pitch circle (bound
+        # P.C.D. value or bolt-hole centres on it) or the outer
+        # diameter is not a counterbore step and must not raise the
+        # counterbore question; only blocks_verified circles do.
+        conc_class = {
+            round(c["diameter_mm"], 3): c
+            for c in classify_concentric_circles(
+                conc_dias, center=(fcx, fcy),
+                hole_centers=[(fcx + dx, fcy + dy)
+                              for dx, dy in (bolt_info or {}).get(
+                                  "centres", [])],
+                profile_diameter_mm=(face_extent if circular_face
+                                     else None),
+                view_extent_mm=face_extent,
+                pcd_values_mm=_bound_pcd_values(parsed),
+                modeled_diameters_mm=modeled_dias,
+                tol_mm=0.22)}
+        # Assign every concentric circle.
+        assigned: Dict[float, str] = {}
+        unassigned: List[float] = []
+        for dia in conc_dias:
+            if any(abs(dia - md) <= 0.22 for md in modeled_dias):
+                assigned[dia] = "modeled bore/step diameter"
+                continue
+            depiction = next((name for major, tap, name in threads
+                              if tap is not None
+                              and tap - 0.25 <= dia <= major + 0.25), None)
+            if depiction:
+                assigned[dia] = f"thread {depiction} depiction"
+                continue
+            if any(abs(dia - root) <= 0.8 for root in _groove_roots):
+                # Groove/tooth root circle: named by the groove
+                # envelope note above, not a counterbore step.
+                assigned[dia] = ("groove/tooth root depiction "
+                                 "(rim envelope modeled; groove form "
+                                 "blocks VERIFIED)")
+                continue
+            if any(0.22 < abs(dia - md) <= 0.7 for md in modeled_dias) and \
+                    any(k in b for b in bands for k in ("r_out0", "r_out1",
+                                                        "r_in0", "r_in1")):
+                assigned[dia] = "chamfer/edge-break depiction"
+                continue
+            # Flange edge-break circle just inside the modeled OD
+            # (the OD circle itself is present in the same view).
+            if modeled_dias and 0.22 < max(modeled_dias) - dia <= 1.0 \
+                    and any(abs(d - max(modeled_dias)) <= 0.22
+                            for d in conc_dias):
+                assigned[dia] = "chamfer/edge-break depiction"
+                continue
+            _cls = conc_class.get(round(dia, 3)) or {}
+            if _cls and not _cls.get("blocks_verified"):
+                assigned[dia] = (
+                    f"{_cls.get('kind')} ({_cls.get('evidence')})")
+                continue
+            unassigned.append(dia)
+        # Companion-elevation step evidence: shoulder levels paired
+        # against axial labels prove plate thickness / boss-pad
+        # protrusion; a concentric circle with no elevation step
+        # line at its radius keeps one precise depth question.
+        step_evidence = None
+        pad_evidence = None
+        plate_pair = None
+        try:
+            from app.services.cad_verifier import (
+                elevation_step_evidence as _elev_step_ev)
+            step_evidence = _elev_step_ev(
+                esegs, unassigned, axial_labels,
+                bolt_circle=(
+                    {"pcd_mm": bolt_info["pcd"],
+                     "hole_diameter_mm": bolt_info["diameter"],
+                     "pad_diameter_mm":
+                         bolt_info["counterbore_diameter"]}
+                    if bolt_info
+                    and bolt_info.get("counterbore_diameter")
+                    else None))
+        except Exception:
+            step_evidence = None
+        if step_evidence:
+            pad_evidence = step_evidence.get("bolt_pad")
+            pairs = step_evidence.get("label_level_pairs") or []
+            if pairs:
+                plate_pair = pairs[0]
+                # Snap band boundaries to the proven shoulder
+                # levels (drawn boundary within 0.35 mm of a level
+                # paired with an axial label is that shoulder).
+                for _lev in (plate_pair["level_lo_mm"],
+                             plate_pair["level_hi_mm"]):
+                    for _b in bands:
+                        if abs(_b["x0"] - _lev) <= 0.35:
+                            _b["x0"] = round(_lev, 3)
+                        if abs(_b["x1"] - _lev) <= 0.35:
+                            _b["x1"] = round(_lev, 3)
+                    if flange_band is not None:
+                        if abs(flange_band["x0"] - _lev) <= 0.35:
+                            flange_band["x0"] = round(_lev, 3)
+                        if abs(flange_band["x1"] - _lev) <= 0.35:
+                            flange_band["x1"] = round(_lev, 3)
+        # Searched-evidence blockers per concentric circle (drawn
+        # step diameters / shoulder levels that were checked), so
+        # the clarification cites evidence, not a bare question.
+        _conc_depth = None
+        try:
+            from app.services.cad_verifier import (
+                concentric_circle_depth_evidence as _conc_depth_ev)
+            _conc_depth = _conc_depth_ev(
+                esegs, unassigned, bore_diameter_mm=bore_d,
+                axial_labels_mm=axial_labels)
+        except Exception:
+            _conc_depth = None
+        _conc_blockers = {
+            c["diameter_mm"]: c.get("blocker")
+            for c in (_conc_depth or {}).get("circles") or []}
+        _conc_ev = {c["diameter_mm"]: c for c in
+                    (step_evidence or {}).get("concentric") or []}
+        _undet = [d for d in unassigned
+                  if not (_conc_ev.get(round(d, 3)) or {}).get(
+                      "depth_determined")]
+        if len(_undet) >= 2 and len(_undet) == len(unassigned) \
+                and _conc_ev:
+            _ev0 = _conc_ev[round(_undet[0], 3)]
+            _searched = ""
+            if _conc_depth:
+                _searched = (
+                    f"; searched companion-elevation evidence: "
+                    f"drawn step diameters "
+                    f"{_conc_depth['step_diameters_mm']} mm, axial "
+                    f"shoulder levels "
+                    f"{_conc_depth['axial_levels_mm']} mm, bore "
+                    f"Ø{bore_d:g} mm — no step line at either "
+                    "diameter assigns a depth or face side")
+            notes.append(
+                "Concentric circles "
+                + ", ".join(f"Ø{d:g} mm" for d in _undet)
+                + f" in the {face_type} end view are not assigned "
+                "to a modeled bore/step/thread diameter: "
+                + _ev0["evidence"].replace(
+                    f"Ø{_undet[0]:g} mm", "either diameter")
+                + _searched
+                + " — confirm whether they are counterbore/step/"
+                "pilot-ring diameters and their depth and face "
+                "side before VERIFIED.")
+        else:
+            for dia in unassigned:
+                _cev = _conc_ev.get(round(dia, 3)) or {}
+                if _cev.get("depth_determined"):
+                    notes.append(
+                        f"Concentric circle Ø{dia:g} mm in the "
+                        f"{face_type} end view has {_cev['evidence']} "
+                        "but is not modeled as a step — confirm "
+                        "step geometry before VERIFIED.")
+                elif _conc_blockers.get(round(dia, 3)):
+                    notes.append(_conc_blockers[round(dia, 3)])
+                else:
+                    notes.append(
+                        f"Concentric circle Ø{dia:g} mm in the {face_type} end view "
+                        "is not assigned to a modeled bore/step/thread diameter — "
+                        "confirm whether it is a counterbore/step and its depth "
+                        "before VERIFIED.")
+        # Elevation inner step lines inside a square-flange band are
+        # not modeled by the profile extrusion (recess/counterbore).
+        if flange_band is not None:
+            mid = 0.5 * (flange_band["x0"] + flange_band["x1"])
+            inner = [2.0 * v for v in radii_at(mid)
+                     if bore_d + 1.0 < 2.0 * v < 2.0 * flange_band["r_out"] - 1.0]
+            if inner:
+                notes.append(
+                    f"Elevation step line(s) Ø{', Ø'.join(f'{d:g}' for d in sorted({round(d, 2) for d in inner}))} mm "
+                    "inside the flange band indicate a recess/counterbore "
+                    "whose depth is not dimensioned — confirm recess "
+                    "depth before VERIFIED.")
+        # Thread callouts: modeled band at major/depiction diameter,
+        # else one precise question (bound reconciliation is told via
+        # feature_graph so it does not add a second generic blocker).
+        thread_questions: List[str] = []
+        thread_features: List[Dict[str, Any]] = []
+        thread_ops_spec: List[Dict[str, Any]] = []
+        seen_thread = set()
+        for rec in bound:
+            if rec.get("kind") != "thread_callout":
+                continue
+            parsed_thread = _parse_thread_callout(rec)
+            if not parsed_thread or parsed_thread["designation"] in seen_thread:
+                continue
+            seen_thread.add(parsed_thread["designation"])
+            major, tap = parsed_thread["major_mm"], parsed_thread["tap_drill_mm"]
+            # End-view tap depiction: a concentric circle at the
+            # tap (or major) diameter in an end view locates the
+            # threaded hole at that end of the part (end-view
+            # position relative to the elevation along the axis).
+            # Depth only from an explicit depth dimension stacked
+            # directly under the thread callout — never guessed.
+            _tap_view = None
+            if parsed_thread["quantity"] == 1 and tap is not None:
+                for _vt, _v, _centre in end_views:
+                    _circles = _end_view_circles(_v, _centre)
+                    if any(abs(d - tap) <= 0.25 for d in _circles):
+                        _tap_view = (_vt, _v)
+                        break
+            if _tap_view is not None:
+                _vt, _v = _tap_view
+                _vcx = 0.5 * (_v["bbox"][0] + _v["bbox"][2])
+                _vcy = 0.5 * (_v["bbox"][1] + _v["bbox"][3])
+                _ecx = 0.5 * (elev_v["bbox"][0] + elev_v["bbox"][2])
+                _ecy = 0.5 * (elev_v["bbox"][1] + elev_v["bbox"][3])
+                if axial_horizontal:
+                    _end = ("start" if _vcx < _ecx - 10.0
+                            else "far" if _vcx > _ecx + 10.0 else None)
+                else:
+                    _end = ("far" if _vcy < _ecy - 10.0
+                            else "start" if _vcy > _ecy + 10.0 else None)
+                _depth = None
+                _tb = rec.get("bbox")
+                if _tb and len(_tb) == 4:
+                    # Depth dimension stacked under the callout.
+                    # Bound records are deduped sheet-wide (identical
+                    # depth dims at both ends collapse to one), so
+                    # remaining callouts with dual values are read
+                    # too — their bboxes keep the two ends apart.
+                    _cands = [(float(b["value_mm"]), b["bbox"])
+                              for b in bound
+                              if b is not rec
+                              and b.get("kind") == "dual_unit_dimension"
+                              and isinstance(b.get("value_mm"),
+                                             (int, float))
+                              and b.get("bbox") and len(b["bbox"]) == 4]
+                    for _r in (parsed.get("remaining_callouts") or []):
+                        if not isinstance(_r, dict):
+                            continue
+                        _dual = _r.get("dual") or {}
+                        if isinstance(_dual.get("value_mm"),
+                                      (int, float)) \
+                                and _r.get("bbox") \
+                                and len(_r["bbox"]) == 4:
+                            _cands.append((float(_dual["value_mm"]),
+                                           _r["bbox"]))
+                    _adj = [v for v, bb in _cands
+                            if -6.0 <= bb[1] - _tb[3] <= 25.0
+                            and bb[0] < _tb[2] and bb[2] > _tb[0]]
+                    _adj = sorted({round(v, 3) for v in _adj
+                                   if 0.5 < v < axial_len})
+                    if len(_adj) == 1:
+                        _depth = _adj[0]
+                if _end is not None and _depth is not None:
+                    thread_features.append({
+                        "id": f"thread_{len(thread_features) + 1}",
+                        "feature_type": "threaded_blind_hole",
+                        "position_mm": [0.0, 0.0, 0.0],
+                        "orientation": [1.0, 0.0, 0.0] if axis == "X"
+                        else [0.0, 0.0, 1.0],
+                        "source_view": _vt,
+                        "explicit_or_inferred": "explicit",
+                        "params": {"diameter_mm": tap,
+                                   "tap_diameter_mm": tap,
+                                   "thread_major_mm": major,
+                                   "thread_pitch_mm":
+                                       parsed_thread["pitch_mm"],
+                                   "depth_mm": _depth,
+                                   "end": _end,
+                                   "depth_evidence": (
+                                       "depth dimension stacked under "
+                                       "the thread callout")},
+                        "note": (f"Thread {parsed_thread['designation']} "
+                                 f"at the {_end} end ({_vt} end-view tap "
+                                 f"circle Ø{tap:g} mm); blind hole "
+                                 f"modeled at tap diameter, depth "
+                                 f"{_depth:g} mm.")})
+                    thread_ops_spec.append({
+                        "id": f"thread_hole_{len(thread_ops_spec) + 1}",
+                        "name": (f"Thread {parsed_thread['designation']} "
+                                 f"tap hole Ø{tap:g}×{_depth:g} mm"),
+                        "tap_mm": tap, "depth_mm": _depth, "end": _end})
+                    continue
+                if _end is not None:
+                    # Depiction + known extent: a modeled band at the
+                    # tap/major depiction diameter contiguous from the
+                    # located end, confined by the part end (thru), by
+                    # solid, or by a step to a diameter the thread
+                    # cannot enter, determines the thread extent from
+                    # the elevation geometry — it must not re-block as
+                    # an unknown-depth blind hole.  No such band (the
+                    # blind-thread case: end-view tap circle only)
+                    # still blocks below; depth is never guessed.
+                    _lo_d = tap - 0.4
+                    _confined = None
+                    for _key, _where in (("r_in", "internal"),
+                                         ("r_out", "external")):
+                        _ordered = sorted(bands, key=lambda b: b["x0"])
+                        if _end == "far":
+                            _ordered = _ordered[::-1]
+                        _expect = 0.0 if _end == "start" else axial_len
+                        _chain = []
+                        for _b in _ordered:
+                            _touch = (_b["x0"] if _end == "start"
+                                      else _b["x1"])
+                            _dias = [2.0 * float(_b[_key])]
+                            for _sfx in ("0", "1"):
+                                if _b.get(_key + _sfx):
+                                    _dias.append(
+                                        2.0 * float(_b[_key + _sfx]))
+                            if abs(_touch - _expect) > 0.05 or not (
+                                    _lo_d <= sum(_dias) / len(_dias)
+                                    <= major + 0.4
+                                    and min(_dias) >= tap - 0.8
+                                    and max(_dias) <= major + 0.8):
+                                break
+                            _chain.append(_b)
+                            _expect = (_b["x1"] if _end == "start"
+                                       else _b["x0"])
+                        if not _chain:
+                            continue
+                        _rest = _ordered[len(_chain):]
+                        _next_dia = (2.0 * float(_rest[0][_key])
+                                     if _rest else None)
+                        # Confined: reaches the opposite end (thru),
+                        # ends at solid / a smaller bore the tap
+                        # cannot enter (internal), or steps down
+                        # below the depiction diameter (external).
+                        if not _rest or (
+                                _key == "r_in" and _next_dia < tap - 0.4) or (
+                                _key == "r_out" and _next_dia < _lo_d):
+                            if _key == "r_in" and _rest:
+                                # Confined (not thru) internal chain:
+                                # band r_in defaults to the smallest
+                                # end-view circle when the elevation
+                                # has no inner line, so require actual
+                                # inner elevation lines at the
+                                # depiction diameter covering the
+                                # chain extent; partial (blind
+                                # hidden-line) coverage keeps blocking.
+                                # A thru depiction band is the modeled
+                                # through bore itself (end-view bore
+                                # inference), extent = part length.
+                                _a0c = min(b["x0"] for b in _chain)
+                                _a1c = max(b["x1"] for b in _chain)
+                                _ivs = []
+                                for _s in horiz:
+                                    _ld = 2.0 * abs(_s[1])
+                                    if tap - 0.8 <= _ld <= major + 0.8:
+                                        _lo_i = max(min(_s[0], _s[2]),
+                                                    _a0c)
+                                        _hi_i = min(max(_s[0], _s[2]),
+                                                    _a1c)
+                                        if _hi_i > _lo_i:
+                                            _ivs.append((_lo_i, _hi_i))
+                                _ivs.sort()
+                                _cov, _cur = 0.0, None
+                                for _lo_i, _hi_i in _ivs:
+                                    if _cur is None or _lo_i > _cur[1]:
+                                        if _cur:
+                                            _cov += _cur[1] - _cur[0]
+                                        _cur = [_lo_i, _hi_i]
+                                    else:
+                                        _cur[1] = max(_cur[1], _hi_i)
+                                if _cur:
+                                    _cov += _cur[1] - _cur[0]
+                                if _cov < 0.8 * (_a1c - _a0c):
+                                    continue
+                            _confined = (_where, _chain, not _rest)
+                            break
+                    if _confined is not None:
+                        _where, _chain, _thru = _confined
+                        _a0 = min(b["x0"] for b in _chain)
+                        _a1 = max(b["x1"] for b in _chain)
+                        thread_features.append({
+                            "id": f"thread_{len(thread_features) + 1}",
+                            "feature_type": "thread",
+                            "position_mm": [0.0, 0.0, 0.0],
+                            "orientation": [1.0, 0.0, 0.0]
+                            if axis == "X" else [0.0, 0.0, 1.0],
+                            "source_view": _vt,
+                            "explicit_or_inferred": "explicit",
+                            "params": {
+                                "diameter_mm": major,
+                                "thread_major_mm": major,
+                                "thread_pitch_mm":
+                                    parsed_thread["pitch_mm"],
+                                "tap_diameter_mm": tap,
+                                "axial_length_mm": round(_a1 - _a0, 3),
+                                "axial_start_mm": _a0,
+                                "axial_end_mm": _a1,
+                                "end": _end,
+                                "extent_evidence": (
+                                    "depiction band contiguous from the "
+                                    f"{_end} end, "
+                                    + ("through the part" if _thru else
+                                       "confined by solid/step in the "
+                                       "elevation"))},
+                            "note": (
+                                f"{_where} thread "
+                                f"{parsed_thread['designation']} at the "
+                                f"{_end} end ({_vt} end-view tap circle "
+                                f"Ø{tap:g} mm) not modeled as a thread "
+                                f"form; depiction band modeled over axial "
+                                f"{_a0:g}–{_a1:g} mm"
+                                + (" (through)." if _thru else
+                                   " (extent confined by the elevation "
+                                   "step/solid)."))})
+                        continue
+                    thread_questions.append(parsed_thread["designation"])
+                    notes.append(
+                        f"Thread {parsed_thread['designation']} is "
+                        f"located at the {_end} end ({_vt} end-view "
+                        f"tap circle Ø{tap:g} mm) but no depth is "
+                        "dimensioned — confirm thread depth before "
+                        "VERIFIED.")
+                    continue
+            lo = (tap - 0.4) if tap is not None else major - 0.15
+            ext = [b for b in bands if lo <= 2.0 * b["r_out"] <= major + 0.4]
+            intn = [b for b in bands if lo <= 2.0 * b["r_in"] <= major + 0.4]
+            if parsed_thread["quantity"] == 1 and (ext or intn):
+                where = "external" if ext else "internal"
+                band = (ext or intn)[0]
+                thread_features.append({
+                    "id": f"thread_{len(thread_features) + 1}",
+                    "feature_type": "thread",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": [1.0, 0.0, 0.0] if axis == "X" else [0.0, 0.0, 1.0],
+                    "source_view": elev_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"diameter_mm": major,
+                               "thread_major_mm": major,
+                               "thread_pitch_mm": parsed_thread["pitch_mm"],
+                               "axial_length_mm": round(band["x1"] - band["x0"], 3),
+                               "axial_start_mm": band["x0"],
+                               "axial_end_mm": band["x1"]},
+                    "note": (f"{where} thread {parsed_thread['designation']} "
+                             "not modeled; band modeled at depiction/major "
+                             "diameter."),
+                })
+            else:
+                thread_questions.append(parsed_thread["designation"])
+                notes.append(
+                    f"Thread {parsed_thread['designation']}"
+                    f"{' x' + str(parsed_thread['quantity']) if parsed_thread['quantity'] > 1 else ''} "
+                    "is not assigned to a modeled bore/outer band — "
+                    "confirm threaded feature location and depth "
+                    "before VERIFIED.")
+        # Blind threaded holes at both ends contradict a through
+        # pinhole: band inner radii far below every tap diameter,
+        # with no concentric circle at that diameter in any end
+        # view, are centreline/depiction artifacts, not a bore.
+        if {t["end"] for t in thread_ops_spec} == {"start", "far"}:
+            _min_tap = min(t["tap_mm"] for t in thread_ops_spec)
+            _end_circles = [d for _vt, _v, _c in end_views
+                            for d in _end_view_circles(_v, _c)]
+            for _b in bands:
+                if 0 < 2.0 * _b["r_in"] < _min_tap - 1.0 and not any(
+                        abs(d - 2.0 * _b["r_in"]) <= 0.25
+                        for d in _end_circles):
+                    _b["r_in"] = 0.0
+                    _b.pop("r_in0", None)
+                    _b.pop("r_in1", None)
+        # Angle/chamfer callouts: taper bands model the chamfer;
+        # an angle with no taper geometry blocks precisely.
+        chamfer_features: List[Dict[str, Any]] = []
+        taper_bands = [b for b in bands if any(
+            k in b for k in ("r_out0", "r_out1", "r_in0", "r_in1"))]
+        for lc in leaders:
+            if lc.get("kind") not in ("chamfer", "angle"):
+                continue
+            ang = lc.get("angle_deg")
+            if not isinstance(ang, (int, float)):
+                continue
+            if taper_bands:
+                chamfer_features.append({
+                    "id": f"chamfer_{len(chamfer_features) + 1}",
+                    "feature_type": "chamfer",
+                    "source_view": elev_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"angle_deg": float(ang),
+                               "size_mm": round(max(
+                                   abs(b.get("r_out0", b["r_out"]) - b.get("r_out1", b["r_out"]))
+                                   for b in taper_bands), 3)},
+                })
+            else:
+                notes.append(
+                    f"Chamfer/angle callout '{lc.get('raw_text')}' "
+                    f"({float(ang):g}°) has no taper geometry in the "
+                    "elevation — confirm chamfer size and location "
+                    "before VERIFIED.")
+        # Build spec: revolve bands + optional flange profile boss +
+        # bolt-hole cuts through the flange band.
+        orient = [1.0, 0.0, 0.0] if axis == "X" else [0.0, 0.0, 1.0]
+        if axis == "X":
+            env = {"length_mm": round(axial_len, 3),
+                   "width_mm": round(face_w, 3), "height_mm": round(face_h, 3)}
+            spec_dims = (round(axial_len, 3), round(face_w, 3), round(face_h, 3))
+        else:
+            env = {"length_mm": round(face_w, 3),
+                   "width_mm": round(face_h, 3),
+                   "height_mm": round(axial_len, 3)}
+            spec_dims = (round(face_w, 3), round(face_h, 3), round(axial_len, 3))
+        features_meta: List[Dict[str, Any]] = [{
+            "id": "outer_envelope", "feature_type": "outer_envelope",
+            "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+            "source_view": elev_type, "explicit_or_inferred": "explicit",
+            "params": env}]
+        segs_out = []
+        for i, band in enumerate(bands):
+            seg = dict(band)
+            if band in flange_bands:
+                others = [b["r_out"] for b in bands if b not in flange_bands]
+                if others:
+                    seg["r_out"] = round(min(others), 3)
+                    seg.pop("r_out0", None)
+                    seg.pop("r_out1", None)
+            segs_out.append(seg)
+            if band in flange_bands:
+                continue
+            # A strongly tapered band surface is conical, not a
+            # cylinder at the max/min diameter: record start/end
+            # diameters instead of claiming a cylindrical OD/ID
+            # feature verification would (correctly) fail.  Small
+            # chamfer tapers keep the cylindrical claim.
+            _step_params: Dict[str, Any] = {
+                "length_mm": round(band["x1"] - band["x0"], 3),
+                "axial_length_mm": round(band["x1"] - band["x0"], 3),
+                "axial_start_mm": band["x0"],
+                "axial_end_mm": band["x1"]}
+            _out_rs = [float(band[k]) for k in ("r_out", "r_out0", "r_out1")
+                       if band.get(k)]
+            if max(_out_rs) - min(_out_rs) > max(0.4, 0.01 * max(_out_rs)):
+                _step_params["outer_diameter_start_mm"] = round(
+                    2.0 * float(band.get("r_out0", band["r_out"])), 3)
+                _step_params["outer_diameter_end_mm"] = round(
+                    2.0 * float(band.get("r_out1", band["r_out"])), 3)
+            else:
+                _step_params["outer_diameter_mm"] = round(
+                    2.0 * max(_out_rs), 3)
+            _in_rs = [float(band[k]) for k in ("r_in", "r_in0", "r_in1")
+                      if band.get(k)]
+            if _in_rs and max(_in_rs) - min(_in_rs) > max(
+                    0.4, 0.01 * max(_in_rs)):
+                _step_params["inner_diameter_start_mm"] = round(
+                    2.0 * float(band.get("r_in0", band["r_in"])), 3)
+                _step_params["inner_diameter_end_mm"] = round(
+                    2.0 * float(band.get("r_in1", band["r_in"])), 3)
+            elif _in_rs:
+                _step_params["inner_diameter_mm"] = round(
+                    2.0 * min(_in_rs), 3)
+            features_meta.append({
+                "id": f"step_{i + 1}", "feature_type": "stepped_segment",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": elev_type, "explicit_or_inferred": "explicit",
+                "params": _step_params})
+        # Tapered (bushing) bore: inner radius varies strongly over
+        # most of the axial length.  It is modeled as the conical
+        # section profile, but it is not a cylindrical bore at the
+        # smallest end-view circle, and no plain bore diameter is
+        # dimensioned — record it as a tapered bore and block
+        # VERIFIED on the undimensioned bore fit instead of letting
+        # feature verification fail a cylindrical-bore claim.
+        _bore_dias = [2.0 * float(b[k]) for b in bands
+                      for k in ("r_in", "r_in0", "r_in1") if b.get(k)]
+        # A stepped bore (discrete counterbore diameters) is not a
+        # taper: taper evidence is diagonal taper keys over most
+        # of the length, or a gradual walk of many distinct bore
+        # diameters across slices (section profile of a conical
+        # bore sliced into cylindrical bands).
+        _taper_axial = sum(
+            float(b["x1"]) - float(b["x0"]) for b in bands
+            if any(b.get(k) and abs(float(b[k]) - float(b["r_in"])) > 0.2
+                   for k in ("r_in0", "r_in1")))
+        _band_bore_dias = [2.0 * float(b["r_in"]) for b in bands]
+        _bore_range = (max(_bore_dias) - min(_bore_dias)
+                       if _bore_dias else 0.0)
+        _jumps = [abs(b - a) for a, b in zip(
+            _band_bore_dias, _band_bore_dias[1:])]
+        _gradual_walk = (
+            len({round(d, 2) for d in _band_bore_dias}) >= 6
+            and _bore_range > 0
+            and (not _jumps or max(_jumps) <= 0.35 * _bore_range))
+        if _bore_dias and _bore_range > max(
+                1.0, 0.02 * bore_d) and (
+                _taper_axial > 0.5 * axial_len or _gradual_walk):
+            features_meta.append({
+                "id": "central_bore", "feature_type": "tapered_bore",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": face_type,
+                "explicit_or_inferred": "explicit",
+                "params": {
+                    "diameter_start_mm": round(min(_bore_dias), 3),
+                    "diameter_end_mm": round(max(_bore_dias), 3),
+                    "depth_mm": round(axial_len, 3),
+                    "evidence": ("inner section profile tapers "
+                                 f"Ø{min(_bore_dias):g}–"
+                                 f"Ø{max(_bore_dias):g} mm over the "
+                                 "axial length")}})
+            notes.append(
+                f"Tapered bore modeled from the {elev_type} section "
+                f"profile (Ø{min(_bore_dias):g}–Ø{max(_bore_dias):g} mm "
+                f"over {axial_len:g} mm); no plain bore diameter / "
+                "bushing fit is dimensioned — confirm bore taper and "
+                "fit before VERIFIED.")
+        else:
+            features_meta.append({
+                "id": "central_bore", "feature_type": "central_bore",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": face_type, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": bore_d,
+                           "depth_mm": round(axial_len, 3)}})
+        features_meta.extend(thread_features)
+        features_meta.extend(chamfer_features)
+        features_meta.extend(hex_features)
+
+        def plane_at(a_pos: float) -> Dict[str, Any]:
+            c = round(a_pos - axial_len / 2.0, 3)
+            if axis == "X":
+                return {"kind": "face", "plane": "YZ", "offset": 0.0,
+                        "origin": [c, 0, 0], "normal": [1, 0, 0],
+                        "x_dir": [0, 1, 0]}
+            return {"kind": "face", "plane": "XY", "offset": 0.0,
+                    "origin": [0, 0, c], "normal": [0, 0, 1],
+                    "x_dir": [1, 0, 0]}
+
+        ops: List[Dict[str, Any]] = []
+        # Hex prism cuts: outer hex = six flat cuts trimming the
+        # corner/truncation cylinder over the band extent; hex bore
+        # = hex prism cut over the band extent.
+        for _hi, _hm in enumerate(hex_models):
+            _band = _hm["band"]
+            _flats = _hm["flats"]
+            if _hm["kind"] == "outer":
+                _radial_h = _hm["corner_diameter_mm"] / 2.0 \
+                    - _flats / 2.0 + 1.0
+                for _k in range(6):
+                    _ang_deg = _hm["base_angle_deg"] + 60.0 * _k
+                    _ang = math.radians(_ang_deg)
+                    _dist = _flats / 2.0 + _radial_h / 2.0
+                    ops.append({
+                        "id": f"hex_flat_{_hi + 1}_{_k + 1}",
+                        "name": f"Hex flat {_flats:g} mm across flats",
+                        "op_type": "extrude_cut",
+                        "sketch_plane": plane_at(_band["x0"]),
+                        "entities": [{
+                            "id": f"hex_flat_{_hi + 1}_{_k + 1}_e",
+                            "kind": "rect",
+                            "cx": round(_dist * math.cos(_ang), 3),
+                            "cy": round(_dist * math.sin(_ang), 3),
+                            "w": round(_radial_h, 3),
+                            "h": round(_flats * 1.3, 3),
+                            "angle_deg": round(_ang_deg, 3)}],
+                        "constraints": [],
+                        "params": {"depth": round(
+                            _band["x1"] - _band["x0"], 3),
+                            "direction": "+", "both": False}})
+            else:
+                _r = _flats / (2.0 * math.cos(math.radians(30.0)))
+                _pts = [(round(_r * math.cos(math.radians(
+                             _hm["base_angle_deg"] + 30.0 + 60.0 * _k)), 3),
+                         round(_r * math.sin(math.radians(
+                             _hm["base_angle_deg"] + 30.0 + 60.0 * _k)), 3))
+                        for _k in range(6)]
+                _a0 = _band["x0"] - (1.0 if _band["x0"] <= 0.01 else 0.0)
+                _depth = (_band["x1"] - _band["x0"]
+                          + (1.0 if _band["x0"] <= 0.01 else 0.0)
+                          + (1.0 if _band["x1"] >= axial_len - 0.01
+                             else 0.0))
+                ops.append({
+                    "id": f"hex_bore_{_hi + 1}",
+                    "name": f"Hex bore {_flats:g} mm across flats",
+                    "op_type": "extrude_cut",
+                    "sketch_plane": plane_at(_a0),
+                    "entities": [{
+                        "id": f"hex_bore_{_hi + 1}_e{_k}",
+                        "kind": "line",
+                        "x1": _pts[_k][0], "y1": _pts[_k][1],
+                        "x2": _pts[(_k + 1) % 6][0],
+                        "y2": _pts[(_k + 1) % 6][1]}
+                        for _k in range(6)],
+                    "constraints": [],
+                    "params": {"depth": round(_depth, 3),
+                               "direction": "+", "both": False}})
+        # Threaded blind holes at a determined end, explicit depth.
+        for _ts in thread_ops_spec:
+            if _ts["end"] == "start":
+                _plane, _dir = plane_at(-1.0), "+"
+            else:
+                _plane, _dir = plane_at(axial_len + 1.0), "-"
+            ops.append({
+                "id": _ts["id"], "name": _ts["name"],
+                "op_type": "extrude_cut",
+                "sketch_plane": _plane,
+                "entities": [{"id": f"{_ts['id']}_c", "kind": "circle",
+                              "cx": 0.0, "cy": 0.0,
+                              "r": round(_ts["tap_mm"] / 2.0, 3)}],
+                "constraints": [],
+                "params": {"depth": round(_ts["depth_mm"] + 1.0, 3),
+                           "direction": _dir, "both": False}})
+        if profile is not None and flange_band is not None:
+            ox, oy = profile["origin"]
+            pts = [(round(x + ox - fcx, 3), round(y + oy - fcy, 3))
+                   for x, y in profile["polygon"]]
+            ops.append({
+                "id": "flange_profile", "name": "Square flange profile",
+                "op_type": "extrude_boss",
+                "sketch_plane": plane_at(flange_band["x0"]),
+                "entities": [{"id": f"flange_profile_e{i}", "kind": "line",
+                              "x1": pts[i][0], "y1": pts[i][1],
+                              "x2": pts[(i + 1) % len(pts)][0],
+                              "y2": pts[(i + 1) % len(pts)][1]}
+                             for i in range(len(pts))],
+                "constraints": [],
+                "params": {"depth": round(flange_band["x1"] - flange_band["x0"], 3),
+                           "direction": "+", "both": False}})
+            features_meta.append({
+                "id": "flange_profile", "feature_type": "flange_profile",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": face_type, "explicit_or_inferred": "explicit",
+                "params": {"length_mm": round(profile["length"], 3),
+                           "width_mm": round(profile["width"], 3),
+                           "thickness_mm": round(
+                               flange_band["x1"] - flange_band["x0"], 3)}})
+            # Bore must cut the flange boss too (added after revolve).
+            ops.append({
+                "id": "flange_bore", "name": f"Bore Ø{bore_d:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": plane_at(flange_band["x0"] - 1.0),
+                "entities": [{"id": "flange_bore_c", "kind": "circle",
+                              "cx": 0.0, "cy": 0.0,
+                              "r": round(bore_d / 2.0, 3)}],
+                "constraints": [],
+                "params": {"depth": round(
+                    flange_band["x1"] - flange_band["x0"] + 2.0, 3),
+                    "direction": "+", "both": False}})
+        if bolt_info:
+            flange_c = 0.5 * axial_len
+            bolt_band = flange_band or max(bands, key=lambda b: b["r_out"])
+            flange_c = 0.5 * (bolt_band["x0"] + bolt_band["x1"]) - axial_len / 2.0
+            features_meta.append({
+                "id": "bolt_circle_pcd", "feature_type": "bolt_circle",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": face_type, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": bolt_info["pcd"],
+                           "pcd_mm": bolt_info["pcd"],
+                           "count": bolt_info["count"],
+                           "hole_diameter_mm": bolt_info["diameter"],
+                           "angle_deg": round(360.0 / bolt_info["count"], 3)}})
+            if bolt_info.get("counterbore_diameter") and pad_evidence:
+                # Boss pads, not counterbores: modeled as bosses
+                # over the proven protrusion intervals; bolt holes
+                # cut through pads + plate explicitly below.
+                _pad_d = bolt_info["counterbore_diameter"]
+                features_meta.append({
+                    "id": "bolt_pads", "feature_type": "boss_pad",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": orient,
+                    "source_view": elev_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {
+                        "diameter_mm": _pad_d,
+                        "pcd_mm": bolt_info["pcd"],
+                        "depth_mm": round(
+                            pad_evidence["axial_intervals_mm"][0][1]
+                            - pad_evidence["axial_intervals_mm"][0][0],
+                            3),
+                        "count": bolt_info["count"]},
+                    "note": pad_evidence["evidence"] + "."})
+                for i, (hx, hy) in enumerate(bolt_info["centres"]):
+                    for _pi, (_lo, _hi) in enumerate(
+                            pad_evidence["axial_intervals_mm"]):
+                        ops.append({
+                            "id": f"bolt_pad_{i + 1}_{_pi + 1}",
+                            "name": f"Bolt pad Ø{_pad_d:g} mm",
+                            "op_type": "extrude_boss",
+                            "sketch_plane": plane_at(_lo),
+                            "entities": [{
+                                "id": f"bolt_pad_{i + 1}_{_pi + 1}_c",
+                                "kind": "circle", "cx": hx, "cy": hy,
+                                "r": round(_pad_d / 2.0, 3)}],
+                            "constraints": [],
+                            "params": {"depth": round(_hi - _lo, 3),
+                                       "direction": "+",
+                                       "both": False}})
+                    ops.append({
+                        "id": f"bolt_hole_{i + 1}",
+                        "name": (f"Bolt hole "
+                                 f"Ø{bolt_info['diameter']:g} mm"),
+                        "op_type": "extrude_cut",
+                        "sketch_plane": plane_at(-1.0),
+                        "entities": [{
+                            "id": f"bolt_hole_{i + 1}_c",
+                            "kind": "circle", "cx": hx, "cy": hy,
+                            "r": round(bolt_info["diameter"] / 2.0,
+                                       3)}],
+                        "constraints": [],
+                        "params": {"depth": round(axial_len + 2.0, 3),
+                                   "direction": "+",
+                                   "both": False}})
+            elif bolt_info.get("counterbore_diameter"):
+                notes.append(
+                    f"{bolt_info['count']} bolt hole(s) Ø{bolt_info['diameter']:g} mm "
+                    f"on P.C.D. {bolt_info['pcd']:g} mm each draw a concentric "
+                    f"Ø{bolt_info['counterbore_diameter']:g} mm circle "
+                    "(counterbore/chamfer depiction) whose depth and face "
+                    "side are not determined — confirm counterbore depth "
+                    "before VERIFIED.")
+            for i, (hx, hy) in enumerate(bolt_info["centres"]):
+                pos = [round(flange_c, 3), hx, hy] if axis == "X" else \
+                    [hx, hy, round(flange_c, 3)]
+                features_meta.append({
+                    "id": f"bolt_hole_{i + 1}", "feature_type": "through_hole",
+                    "position_mm": pos, "orientation": orient,
+                    "source_view": face_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"diameter_mm": bolt_info["diameter"],
+                               "depth_mm": round(
+                                   axial_len if pad_evidence else
+                                   bolt_band["x1"] - bolt_band["x0"], 3)}})
+                if profile is not None:
+                    ops.append({
+                        "id": f"bolt_hole_{i + 1}",
+                        "name": f"Bolt hole Ø{bolt_info['diameter']:g} mm",
+                        "op_type": "extrude_cut",
+                        "sketch_plane": plane_at(bolt_band["x0"] - 1.0),
+                        "entities": [{"id": f"bolt_hole_{i + 1}_c",
+                                      "kind": "circle", "cx": hx, "cy": hy,
+                                      "r": round(bolt_info["diameter"] / 2.0, 3)}],
+                        "constraints": [],
+                        "params": {"depth": round(
+                            bolt_band["x1"] - bolt_band["x0"] + 2.0, 3),
+                            "direction": "+", "both": False}})
+        if plate_pair is not None:
+            features_meta.append({
+                "id": "plate_web", "feature_type": "plate_web",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": elev_type,
+                "explicit_or_inferred": "explicit",
+                "params": {
+                    "thickness_mm": plate_pair["label_mm"],
+                    "axial_start_mm": plate_pair["level_lo_mm"],
+                    "axial_end_mm": plate_pair["level_hi_mm"],
+                    "protrusion_lo_mm":
+                        plate_pair["protrusion_lo_mm"],
+                    "protrusion_hi_mm":
+                        plate_pair["protrusion_hi_mm"]},
+                "note": (f"Plate {plate_pair['label_mm']:g} mm thick "
+                         f"between companion-elevation shoulder "
+                         f"levels {plate_pair['level_lo_mm']:g}–"
+                         f"{plate_pair['level_hi_mm']:g} mm.")})
+        spec = ParametricModelSpec(
+            part_type="multiview_feature_graph",
+            part_name=(f"Turned Adapter (Ø{max_od:g}×{axial_len:g} mm, "
+                       f"{len(bands)} steps)"),
+            units="mm", projection=projection,
+            length=spec_dims[0], width=spec_dims[1], height=spec_dims[2],
+            outer_diameter=round(max_od, 3), inner_diameter=bore_d,
+            hole_pattern_type="none", hole_pattern_count=0,
+            operations=ops,
+            feature_graph={
+                "source": "vector_pdf_turned_adapter",
+                "revolve_axis": axis,
+                "revolve_segments": segs_out,
+                **({"bolt_patterns": [{
+                    "count": bolt_info["count"], "pcd_mm": bolt_info["pcd"],
+                    "hole_diameter_mm": bolt_info["diameter"],
+                    "phase_deg": bolt_info["phase_deg"]}]}
+                   if bolt_info and profile is None
+                   and not pad_evidence else {}),
+                "concentric_circles_assigned_mm": {
+                    f"{d:g}": why for d, why in sorted(assigned.items())},
+                **({"elevation_step_evidence":
+                    _sanitize_step_evidence(step_evidence)}
+                   if step_evidence else {}),
+                **({"spurious_circles_ignored_mm": spurious_dias,
+                    "spurious_circle_evidence": (
+                        "diameter exceeds end-view extent; not a drawn "
+                        "feature of this view")} if spurious_dias else {}),
+                **({"thread_unmodeled_questions": thread_questions}
+                   if thread_questions else {}),
+                **({"hex_prisms": [{
+                    "kind": m["kind"],
+                    "across_flats_mm": m["flats"],
+                    "corner_diameter_mm": m["corner_diameter_mm"],
+                    "truncation_diameter_mm":
+                        m["truncation_diameter_mm"],
+                    "axial_start_mm": m["band"]["x0"],
+                    "axial_end_mm": m["band"]["x1"],
+                    "source_view": m["view_type"]}
+                    for m in hex_models]} if hex_models else {}),
+            },
+        )
+        missing_info.extend(notes)
+        return spec, features_meta
+
+    # End-view coupling fallback: segmenter-flagged circular end
+    # view(s) (circular_face/end_view_likely, single outer depiction
+    # circle) + a flagged elevation whose radial extent is the end
+    # diameter.  The plain turned path needs >=2 concentric circles;
+    # a coupling whose shaft hole is a symbolic variant (d1/d2) has
+    # none.  Build the OD x length revolve with the bore diameter
+    # evidenced by elevation circles + a bound dimension, and ask
+    # precisely about the variant, hex socket, set-screw threads
+    # and slit/flexure lines instead of guessing them.
+    for face_type in ("top", "detail", "side", "front"):
+        face_v = views_by_type.get(face_type)
+        if face_v is None or not face_v.get("end_view_likely") \
+                or not face_v.get("circular_face"):
+            continue
+        face_w, face_h = face_v["w"] * mm_per_pt, face_v["h"] * mm_per_pt
+        if abs(face_w - face_h) > max(1.5, face_w * 0.08):
+            continue
+        face_extent = 0.5 * (face_w + face_h)
+        circ_dia = float(face_v["circular_face"]["diameter_pt"]) * mm_per_pt
+        if circ_dia < 0.85 * face_extent:
+            continue
+        # The segmenter's circular-face flag also fires on polygonal
+        # faces (hex insert end view, octagon cage plate) whose
+        # circumscribed circle it reports.  A polygonal outer
+        # profile, or non-concentric face holes this fallback cannot
+        # model (rod/bolt holes), is plate/hex evidence, not a
+        # coupling: reject instead of building a plain revolve that
+        # silently drops those features.
+        if _polygonal_face_evidence(face_v, mm_per_pt, face_extent):
+            continue
+        if any(c["diameter"] >= 1.5
+               and math.hypot(c["cx"] - face_w / 2.0,
+                              c["cy"] - face_h / 2.0)
+               > max(1.5, face_extent * 0.06)
+               for c in _view_circles_mm(face_v, mm_per_pt)):
+            continue
+        for elev_type in ("side", "front", "top"):
+            elev_v = views_by_type.get(elev_type)
+            if elev_v is None or elev_v is face_v \
+                    or not elev_v.get("is_elevation"):
+                continue
+            elev_w = elev_v["w"] * mm_per_pt
+            elev_h = elev_v["h"] * mm_per_pt
+            if abs(elev_h - face_extent) <= max(1.2, face_extent * 0.04):
+                axial_len, radial, axial_horizontal = elev_w, elev_h, True
+            elif abs(elev_w - face_extent) <= max(1.2, face_extent * 0.04):
+                axial_len, radial, axial_horizontal = elev_h, elev_w, False
+            else:
+                continue
+            if axial_len < 1.5 or axial_len > 6.0 * face_extent:
+                continue
+            if _contradicting_axial_view(views_by_type, face_v, elev_v,
+                                         face_extent, axial_len,
+                                         mm_per_pt):
+                continue
+            od = snap_dia(round(radial, 3))
+            axial_len = round(_snap_to_label(
+                axial_len, _label_values(parsed), tol=0.35), 3)
+            # Bore evidence: identical elevation circles whose
+            # diameter is also a bound dimension.
+            elev_circles = _view_circles_mm(elev_v, mm_per_pt)
+            bore_d = None
+            for c in elev_circles:
+                d = round(c["diameter"], 3)
+                if 1.0 < d < od - 2.0 and any(
+                        abs(d - float(b["value_mm"])) <= 0.15
+                        for b in bound
+                        if isinstance(b.get("value_mm"), (int, float))):
+                    bore_d = snap_dia(d)
+                    break
+            symbolic = [b for b in bound
+                        if str(b.get("kind") or "").startswith("symbolic")]
+            if bore_d is None:
+                continue
+            # Axial bands from elevation shoulder lines.
+            bounds_a = [0.0, axial_len]
+            inner_lines = 0
+            for x1, y1, x2, y2 in _view_segs_mm(elev_v, mm_per_pt):
+                a1, r1 = (x1, y1 - radial / 2.0) if axial_horizontal \
+                    else (y1, x1 - radial / 2.0)
+                a2, r2 = (x2, y2 - radial / 2.0) if axial_horizontal \
+                    else (y2, x2 - radial / 2.0)
+                if abs(a1 - a2) < 0.2 and abs(r2 - r1) > 0.2 * radial:
+                    if 0.75 < a1 < axial_len - 0.75:
+                        bounds_a.append(round(a1, 3))
+                if abs(r1 - r2) < 0.2 and abs(a2 - a1) > 0.25 * axial_len \
+                        and bore_d / 2.0 + 0.4 < abs(r1) < od / 2.0 - 0.4:
+                    inner_lines += 1
+            bounds_a = sorted({round(b, 3) for b in
+                               _cluster_vals(bounds_a, tol=0.6)})
+            _labels = _label_values(parsed)
+            bounds_a = [0.0] + [
+                round(_snap_to_label(
+                    b, _labels + [axial_len - v for v in _labels],
+                    tol=0.35), 3)
+                for b in bounds_a if 0.75 < b < axial_len - 0.75] \
+                + [axial_len]
+            bounds_a = sorted(set(bounds_a))
+            bands = [{"x0": a0, "x1": a1, "r_out": round(od / 2.0, 3),
+                      "r_in": round(bore_d / 2.0, 3)}
+                     for a0, a1 in zip(bounds_a, bounds_a[1:])
+                     if a1 - a0 >= 0.5]
+            if not bands:
+                continue
+            axis = {"top": "Z", "detail": "Z", "side": "X",
+                    "front": "Y"}[face_type]
+            orient = {"X": [1.0, 0.0, 0.0], "Y": [0.0, 1.0, 0.0],
+                      "Z": [0.0, 0.0, 1.0]}[axis]
+            if axis == "X":
+                env = {"length_mm": axial_len, "width_mm": od,
+                       "height_mm": od}
+                spec_dims = (axial_len, od, od)
+            elif axis == "Y":
+                env = {"length_mm": od, "width_mm": axial_len,
+                       "height_mm": od}
+                spec_dims = (od, axial_len, od)
+            else:
+                env = {"length_mm": od, "width_mm": od,
+                       "height_mm": axial_len}
+                spec_dims = (od, od, axial_len)
+            notes = []
+            covered_texts: List[str] = []
+            if symbolic:
+                covered_texts += [str(b.get("text") or "")
+                                  for b in symbolic]
+                notes.append(
+                    "Shaft hole diameter is symbolic (d1/d2 variant "
+                    f"table); modeled Ø{bore_d:g} mm from the drawn "
+                    f"Ø{bore_d:g} mm elevation circles and bound "
+                    "dimension — select the d1/d2 variant row to "
+                    "confirm shaft hole diameters and tolerances "
+                    "before VERIFIED.")
+            for b in bound:
+                if b.get("kind") == "hex_callout":
+                    covered_texts.append(str(b.get("text") or ""))
+                    notes.append(
+                        f"Hexagonal socket {float(b['value_mm']):g} mm "
+                        "not modeled — confirm socket position and "
+                        "depth before VERIFIED.")
+                elif b.get("kind") in ("tolerance_callout",) \
+                        or (b.get("kind") == "reference_dimension"
+                            and not isinstance(b.get("value_mm"),
+                                               (int, float))):
+                    covered_texts.append(str(b.get("text") or ""))
+            thread_questions = []
+            for rec in bound:
+                if rec.get("kind") != "thread_callout":
+                    continue
+                pt = _parse_thread_callout(rec)
+                if pt is None or pt["designation"] in thread_questions:
+                    continue
+                thread_questions.append(pt["designation"])
+                notes.append(
+                    f"{pt['quantity']}x thread {pt['designation']} "
+                    "set-screw holes not modeled — confirm threaded "
+                    "hole positions and depth before VERIFIED.")
+            if inner_lines:
+                notes.append(
+                    "Elevation inner slit/flexure lines inside the "
+                    "outer diameter are not modeled — confirm slit/"
+                    "flexure geometry before VERIFIED.")
+            features_meta = [{
+                "id": "outer_envelope", "feature_type": "outer_envelope",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": elev_type,
+                "explicit_or_inferred": "explicit", "params": env}]
+            for i, band in enumerate(bands):
+                features_meta.append({
+                    "id": f"step_{i + 1}",
+                    "feature_type": "stepped_segment",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": orient, "source_view": elev_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"outer_diameter_mm": od,
+                               "inner_diameter_mm": bore_d,
+                               "length_mm": round(band["x1"] - band["x0"], 3),
+                               "axial_length_mm": round(
+                                   band["x1"] - band["x0"], 3),
+                               "axial_start_mm": band["x0"],
+                               "axial_end_mm": band["x1"]}})
+            features_meta.append({
+                "id": "central_bore", "feature_type": "central_bore",
+                "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
+                "source_view": face_type,
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": bore_d,
+                           "depth_mm": axial_len}})
+            # End chamfer from elevation profile corners / bound dim.
+            chamfer = next((float(b["value_mm"]) for b in bound
+                            if isinstance(b.get("value_mm"), (int, float))
+                            and 0.2 < float(b["value_mm"]) <= 1.0), None)
+            if chamfer is not None:
+                features_meta.append({
+                    "id": "chamfer_ends", "feature_type": "chamfer",
+                    "source_view": elev_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"size_mm": chamfer}})
+            spec = ParametricModelSpec(
+                part_type="multiview_feature_graph",
+                part_name=(f"Coupling (Ø{od:g}×{axial_len:g} mm, "
+                           f"bore Ø{bore_d:g})"),
+                units="mm", projection=projection,
+                length=spec_dims[0], width=spec_dims[1],
+                height=spec_dims[2],
+                outer_diameter=od, inner_diameter=bore_d,
+                hole_pattern_type="none", hole_pattern_count=0,
+                operations=[],
+                feature_graph={
+                    "source": "vector_pdf_turned_adapter",
+                    "revolve_axis": axis,
+                    "revolve_segments": bands,
+                    "end_view_evidence": {
+                        "face_view": face_type,
+                        "circular_face_diameter_mm": round(circ_dia, 3),
+                        "elevation_view": elev_type},
+                    **({"thread_unmodeled_questions": thread_questions}
+                       if thread_questions else {}),
+                    **({"bound_question_texts": covered_texts}
+                       if covered_texts else {}),
+                },
+            )
+            missing_info.extend(notes)
+            return spec, features_meta
+    return None
+
+
 def _try_build_pillow_block(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -2434,7 +4731,8 @@ def _try_build_vertical_clevis(
     in the stem end (modeled at major diameter, thread recorded).
     """
     import re as _re_cl
-    views = [v for v in views_by_type.values() if v is not None]
+    views = [v for k, v in views_by_type.items()
+             if v is not None and k in ("top", "front", "side", "detail")]
     tall = [v for v in views if v["h"] > 2.2 * v["w"]]
     if len(tall) < 2:
         return None
@@ -2698,7 +4996,7 @@ def _detect_interior_slots_from_view(
             x_b, y0_b, y1_b = v_uniq[j]
             span_w = abs(x_b - x_a)
             span_l = y1_a - y0_a
-            if abs(y0_a - y0_b) <= 0.5 and abs(y1_a - y1_b) <= 0.5 and 3.0 <= span_w <= span_l * 0.95:
+            if abs(y0_a - y0_b) <= 0.5 and abs(y1_a - y1_b) <= 0.5 and 3.0 <= span_w <= 2.0 * span_l + 2.0:
                 # Verify there are curved/horizontal end caps near y0_a and y1_a between x_a and x_b!
                 x_lo, x_hi = min(x_a, x_b), max(x_a, x_b)
                 has_bot = any(
@@ -2757,8 +5055,28 @@ def _try_build_stepped_block(
     L_mm = round(front_v["w"] * mm_per_pt, 3)
     H_mm = round(front_v["h"] * mm_per_pt, 3)
     W_mm = round(top_v["h"] * mm_per_pt, 3)
-    if abs(top_v["w"] * mm_per_pt - L_mm) > max(1.0, L_mm * 0.03):
-        return None
+    # Ortho alignment: top and front share the x-extent.  A segmented
+    # top bbox narrower than the front but sharing one vertical edge
+    # with it (and inside its x-range) is a truncated segmentation of
+    # the same plan view; hole/slot x positions are recovered from
+    # the shared-edge offset instead of rejecting the block.
+    top_w_mm = top_v["w"] * mm_per_pt
+    top_x_delta = 0.0
+    if abs(top_w_mm - L_mm) > max(1.0, L_mm * 0.03):
+        _fx0, _fy0, _fx1, _fy1 = front_v["bbox"]
+        _tx0, _ty0, _tx1, _ty1 = top_v["bbox"]
+        align_tol_pt = max(1.0, L_mm * 0.02) / mm_per_pt
+        if top_w_mm >= L_mm \
+                or _tx0 < _fx0 - align_tol_pt or _tx1 > _fx1 + align_tol_pt \
+                or (abs(_tx0 - _fx0) > align_tol_pt
+                    and abs(_tx1 - _fx1) > align_tol_pt):
+            return None
+        top_x_offset = (_tx0 - _fx0) * mm_per_pt
+        top_x_delta = round(top_x_offset - (L_mm - top_w_mm) / 2.0, 3)
+        for c in top_v.get("circles") or []:
+            local_x = (c["cx"] - _tx0) * mm_per_pt + top_x_offset
+            if local_x < -1.0 or local_x > L_mm + 1.0:
+                return None
     if abs(side_v["w"] * mm_per_pt - W_mm) > max(1.0, W_mm * 0.03):
         return None
     if abs(side_v["h"] * mm_per_pt - H_mm) > max(1.0, H_mm * 0.03):
@@ -2821,7 +5139,7 @@ def _try_build_stepped_block(
     top_circs = list(top_v.get("circles") or [])
     for hi, c in enumerate(top_circs):
         hd = round(c["diameter"] * mm_per_pt, 3)
-        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt, 3)
+        hx = round((c["cx"] - top_v["cx"]) * mm_per_pt + top_x_delta, 3)
         hy = round((top_v["cy"] - c["cy"]) * mm_per_pt - W_mm / 2.0, 3)
         ops.append({
             "id": f"top_hole_{hi + 1}",
@@ -2865,7 +5183,7 @@ def _try_build_stepped_block(
         })
     # Detect closed interior through-slots in Top view
     for si, sl in enumerate(_detect_interior_slots_from_view(top_v, mm_per_pt, top_circs)):
-        sx = sl["cx_mm"]
+        sx = round(sl["cx_mm"] + top_x_delta, 3)
         sy = round(sl["cy_mm"] - W_mm / 2.0, 3)
         ops.append({
             "id": f"top_slot_{si + 1}",
@@ -2933,7 +5251,9 @@ def _view_circles_mm(view: Dict[str, Any], mm_per_pt: float) -> List[Dict[str, f
     x0, _, _, y1 = view["bbox"]
     return [
         {"cx": (c["cx"] - x0) * mm_per_pt, "cy": (y1 - c["cy"]) * mm_per_pt,
-         "diameter": c["diameter"] * mm_per_pt, "radius": c["diameter"] * mm_per_pt / 2.0}
+         "diameter": c["diameter"] * mm_per_pt, "radius": c["diameter"] * mm_per_pt / 2.0,
+         **({"segment_count": c["segment_count"]}
+            if isinstance(c.get("segment_count"), (int, float)) else {})}
         for c in (view.get("circles") or [])
     ]
 
@@ -3001,7 +5321,62 @@ def _simplify_polygon(poly: List[Tuple[float, float]]) -> List[Tuple[float, floa
     return pts
 
 
-def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Dict[str, Any]]:
+def _circular_outer_profile(view: Dict[str, Any],
+                            mm_per_pt: float) -> Optional[Dict[str, Any]]:
+    """Outer profile of a disc/round face whose boundary is a circle.
+
+    The planar-graph extractor drops circle tessellation, so a round
+    face (hub end view, disc plate) has no straight-edged closed
+    face.  When the largest detected circle spans the view and is
+    centred in it, that circle IS the outer profile; inner circles
+    stay available for hole/bore assignment.  A square flange with
+    a large bore does not qualify (circle well inside the extent).
+    """
+    w_mm, h_mm = view["w"] * mm_per_pt, view["h"] * mm_per_pt
+    circles = _view_circles_mm(view, mm_per_pt)
+    if not circles or min(w_mm, h_mm) < 5.0:
+        return None
+    outer = max(circles, key=lambda c: c["diameter"])
+    dia = outer["diameter"]
+    if dia < 0.92 * min(w_mm, h_mm) or dia > 1.04 * max(w_mm, h_mm):
+        return None
+    if math.hypot(outer["cx"] - w_mm / 2.0,
+                  outer["cy"] - h_mm / 2.0) > max(1.0, 0.06 * dia):
+        return None
+    # A long straight edge across the face is a chord/flat the
+    # circle does not describe; leave that profile undetermined.
+    for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+        if math.hypot(x2 - x1, y2 - y1) > 0.75 * dia:
+            return None
+    r = dia / 2.0
+    poly = [(round(r + r * math.cos(2.0 * math.pi * i / 64.0), 3),
+             round(r + r * math.sin(2.0 * math.pi * i / 64.0), 3))
+            for i in range(64)]
+    return {
+        "polygon": poly,
+        "origin": (round(outer["cx"] - r, 3), round(outer["cy"] - r, 3)),
+        "length": round(dia, 3), "width": round(dia, 3),
+        "area": round(math.pi * r * r, 3),
+        "loops": [], "segs": [],
+        "raw_segs": _view_segs_mm(view, mm_per_pt),
+        "circles": circles, "gap_corners": [],
+        "circular": True, "diameter": round(dia, 3),
+    }
+
+
+def _extract_view_profile(view: Dict[str, Any],
+                          mm_per_pt: float) -> Optional[Dict[str, Any]]:
+    # Tight snap clustering first (accurate levels); sheets whose
+    # stroke coordinates jitter across a wider band only close with
+    # a wider cluster diameter, so retry once before giving up.
+    prof = _extract_view_profile_once(view, mm_per_pt, 0.3)
+    if prof is None:
+        prof = _extract_view_profile_once(view, mm_per_pt, 0.6)
+    return prof
+
+
+def _extract_view_profile_once(view: Dict[str, Any], mm_per_pt: float,
+                               snap_diam: float) -> Optional[Dict[str, Any]]:
     """Outer closed profile + interior closed loops from view geometry.
 
     Builds a planar graph from thick-stroke segments (dropping circle
@@ -3017,7 +5392,12 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
     segs: List[Tuple[float, float, float, float]] = []
     for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
         length = math.hypot(x2 - x1, y2 - y1)
-        if length < 0.6:
+        # Keep short arc-tessellation chords: a fillet/notch arc is
+        # often exported as ~0.5 mm chords, and dropping them leaves
+        # a multi-mm gap no leaf bridge may close (gusset notch,
+        # extrusion slot fillets).  Circle chords are removed by
+        # the tessellation test below, not by length.
+        if length < 0.18:
             continue
         mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
         # Circle tessellation chords (ignore bogus circles larger than
@@ -3056,7 +5436,7 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
             continue
         segs.append((x1, y1, x2, y2))
     if len(segs) < 4:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     # Dedupe (catalog exports repeat strokes).
     uniq: List[Tuple[float, float, float, float]] = []
     seen = set()
@@ -3068,12 +5448,14 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
             uniq.append(s)
     segs = uniq
 
-    # Snap endpoint coordinates into clusters (tol 0.3 mm).
+    # Snap endpoint coordinates into clusters (bounded cluster
+    # diameter: chaining on the previous value collapses a dense
+    # arc's whole coordinate range into one level).
     def _snap_map(vals: List[float]) -> Dict[float, float]:
         out: Dict[float, float] = {}
         groups: List[List[float]] = []
         for v in sorted(set(round(v, 3) for v in vals)):
-            if groups and v - groups[-1][-1] <= 0.3:
+            if groups and v - groups[-1][0] <= snap_diam:
                 groups[-1].append(v)
             else:
                 groups.append([v])
@@ -3090,9 +5472,10 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
          xs_map[round(s[2], 3)], ys_map[round(s[3], 3)])
         for s in segs
     ]
-    snapped = [s for s in snapped if math.hypot(s[2] - s[0], s[3] - s[1]) >= 0.4]
+    snapped = [s for s in snapped
+               if math.hypot(s[2] - s[0], s[3] - s[1]) >= 0.15]
     if len(snapped) < 4:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
 
     nodes: List[Tuple[float, float]] = []
     node_index: Dict[Tuple[float, float], int] = {}
@@ -3107,33 +5490,41 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
     for s in snapped:
         _node((s[0], s[1]))
         _node((s[2], s[3]))
-    # HV crossing points become nodes so T/cross junctions split edges.
-    for i, a in enumerate(snapped):
-        a_h = abs(a[1] - a[3]) < 0.25
-        a_v = abs(a[0] - a[2]) < 0.25
-        if not (a_h or a_v):
-            continue
-        for b in snapped[i + 1:]:
-            b_h = abs(b[1] - b[3]) < 0.25
-            b_v = abs(b[0] - b[2]) < 0.25
-            if a_h and b_v:
-                px, py = b[0], a[1]
-                if min(a[0], a[2]) + 0.2 < px < max(a[0], a[2]) - 0.2 \
-                        and min(b[1], b[3]) + 0.2 < py < max(b[1], b[3]) - 0.2:
-                    _node((px, py))
-            elif a_v and b_h:
-                px, py = a[0], b[1]
-                if min(b[0], b[2]) + 0.2 < px < max(b[0], b[2]) - 0.2 \
-                        and min(a[1], a[3]) + 0.2 < py < max(a[1], a[3]) - 0.2:
-                    _node((px, py))
+    # HV crossing points become nodes so T/cross junctions split
+    # edges.  Indexed by level (short arc chords make the naive
+    # O(n^2) scan the profile-extraction bottleneck).
+    import bisect as _bisect
+    _h_segs = sorted((s for s in snapped if abs(s[1] - s[3]) < 0.25),
+                     key=lambda s: s[1])
+    _v_segs = sorted((s for s in snapped if abs(s[0] - s[2]) < 0.25),
+                     key=lambda s: s[0])
+    _v_xs = [s[0] for s in _v_segs]
+    for a in _h_segs:
+        lo = _bisect.bisect_right(_v_xs, min(a[0], a[2]) + 0.2)
+        hi = _bisect.bisect_left(_v_xs, max(a[0], a[2]) - 0.2)
+        for b in _v_segs[lo:hi]:
+            if min(b[1], b[3]) + 0.2 < a[1] < max(b[1], b[3]) - 0.2:
+                _node((b[0], a[1]))
 
     edges = set()
+    _cell = 2.0
+    _grid: Dict[Tuple[int, int], List[Tuple[float, float]]] = {}
+    for p in nodes:
+        _grid.setdefault((int(math.floor(p[0] / _cell)),
+                          int(math.floor(p[1] / _cell))), []).append(p)
     for s in snapped:
         a_pt, b_pt = (s[0], s[1]), (s[2], s[3])
         on = []
-        for p in nodes:
-            if _dist_point_seg(p, a_pt, b_pt) <= 0.3:
-                on.append((math.hypot(p[0] - a_pt[0], p[1] - a_pt[1]), p))
+        gx0 = int(math.floor((min(s[0], s[2]) - 0.3) / _cell))
+        gx1 = int(math.floor((max(s[0], s[2]) + 0.3) / _cell))
+        gy0 = int(math.floor((min(s[1], s[3]) - 0.3) / _cell))
+        gy1 = int(math.floor((max(s[1], s[3]) + 0.3) / _cell))
+        for gx in range(gx0, gx1 + 1):
+            for gy in range(gy0, gy1 + 1):
+                for p in _grid.get((gx, gy), ()):
+                    if _dist_point_seg(p, a_pt, b_pt) <= 0.3:
+                        on.append((math.hypot(p[0] - a_pt[0],
+                                              p[1] - a_pt[1]), p))
         on.sort()
         chain = [p for _, p in on]
         if not chain or chain[0] != a_pt:
@@ -3294,7 +5685,7 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
             break
         edges = new_edges
     if len(edges) < 4:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     adj = _adjacency(edges)
 
     # Components.
@@ -3355,11 +5746,11 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
     outer_comp = max(range(len(comps)), key=lambda i: comp_bbox_area[i])
     neg = [(poly, area) for ci, poly, area in faces if ci == outer_comp and area < -1.0]
     if not neg:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     outer_poly, outer_area = min(neg, key=lambda t: t[1])  # most negative
     polygon = _simplify_polygon(list(reversed(outer_poly)))  # CCW
     if len(polygon) < 4:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     xs = [p[0] for p in polygon]
     ys = [p[1] for p in polygon]
     origin = (min(xs), min(ys))
@@ -3367,9 +5758,9 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
     width = max(ys) - min(ys)
     area = abs(_poly_signed_area(polygon))
     if length < 5.0 or width < 5.0 or area < 25.0:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     if area / max(length * width, 1e-9) < 0.10:
-        return None
+        return _circular_outer_profile(view, mm_per_pt)
     # Simple-polygon check (non-adjacent edges must not cross).
     def _seg_cross(a, b, c, d):
         def orient(p, q, r):
@@ -3384,7 +5775,7 @@ def _extract_view_profile(view: Dict[str, Any], mm_per_pt: float) -> Optional[Di
                 continue
             if _seg_cross(polygon[i], polygon[(i + 1) % n],
                           polygon[j], polygon[(j + 1) % n]):
-                return None
+                return _circular_outer_profile(view, mm_per_pt)
     rel_poly = [(round(x - origin[0], 3), round(y - origin[1], 3)) for x, y in polygon]
     loops = []
     for ci, poly, farea in faces:
@@ -3452,6 +5843,101 @@ def _detect_slots_both_orientations(view: Dict[str, Any], mm_per_pt: float) -> L
                    for d in deduped):
             deduped.append(sl)
     return deduped
+
+
+def _thin_segs_in_view(view: Dict[str, Any], parsed: Dict[str, Any],
+                       mm_per_pt: float) -> List[Tuple[float, float, float, float]]:
+    """Thin-stroke segments inside a view bbox, mm rel bbox bottom-left.
+
+    Catalog exports draw hole/slot outlines thin while the part
+    outline is thick; the segmenter keeps thin strokes sheet-wide
+    (dimension lines included), so only segments fully inside the
+    view bbox are returned and callers must evidence-match anything
+    recovered from them.
+    """
+    x0, y0, x1, y1 = view["bbox"]
+    out = []
+    for sx1, sy1, sx2, sy2 in (parsed.get("_thin_segs") or []):
+        if min(sx1, sx2) >= x0 - 0.5 and max(sx1, sx2) <= x1 + 0.5 \
+                and min(sy1, sy2) >= y0 - 0.5 and max(sy1, sy2) <= y1 + 0.5:
+            out.append(((sx1 - x0) * mm_per_pt, (y1 - sy1) * mm_per_pt,
+                        (sx2 - x0) * mm_per_pt, (y1 - sy2) * mm_per_pt))
+    return out
+
+
+def _detect_slots_with_thin(view: Dict[str, Any], parsed: Dict[str, Any],
+                            mm_per_pt: float) -> List[Dict[str, float]]:
+    """Thick-stroke slots plus evidenced thin-stroke slots.
+
+    A thin-stroke slot joins only when its width matches a leader or
+    bound dimension value within 0.15 mm (dimension-line artefacts
+    inside the view have no such width evidence) and it does not
+    overlap an already accepted slot.
+    """
+    out = _detect_slots_both_orientations(view, mm_per_pt)
+    thin_pt = []
+    x0, y0, x1, y1 = view["bbox"]
+    for s in (parsed.get("_thin_segs") or []):
+        if min(s[0], s[2]) >= x0 - 0.5 and max(s[0], s[2]) <= x1 + 0.5 \
+                and min(s[1], s[3]) >= y0 - 0.5 and max(s[1], s[3]) <= y1 + 0.5:
+            thin_pt.append(s)
+    if not thin_pt:
+        return out
+    evidence = [float(lc["value_mm"]) for lc in (parsed.get("leader_callouts") or [])
+                if isinstance(lc.get("value_mm"), (int, float))]
+    evidence += [float(b["value_mm"]) for b in (parsed.get("_bound_callouts") or [])
+                 if isinstance(b.get("value_mm"), (int, float))]
+    thin_view = dict(view)
+    thin_view["segs"] = thin_pt
+    thin_mm = _thin_segs_in_view(view, {"_thin_segs": thin_pt}, mm_per_pt)
+
+    def _walls_exist(sl):
+        # Two parallel straight walls at the slot width offsets,
+        # spanning a real straight section (rejects end-cap line
+        # pairs misread as a perpendicular slot).
+        need = max(2.5, 0.4 * (sl["length"] - sl["width"]))
+        for off in (-sl["width"] / 2.0, sl["width"] / 2.0):
+            found = False
+            for x1, y1, x2, y2 in thin_mm:
+                if sl["angle_deg"] == 0:
+                    if abs(y1 - y2) <= 0.3 and abs(0.5 * (y1 + y2)
+                            - (sl["cy"] + off)) <= 0.35 \
+                            and abs(x2 - x1) >= need \
+                            and min(x1, x2) <= sl["cx"] <= max(x1, x2):
+                        found = True
+                else:
+                    if abs(x1 - x2) <= 0.3 and abs(0.5 * (x1 + x2)
+                            - (sl["cx"] + off)) <= 0.35 \
+                            and abs(y2 - y1) >= need \
+                            and min(y1, y2) <= sl["cy"] <= max(y1, y2):
+                        found = True
+            if not found:
+                return False
+        return True
+
+    cands = [sl for sl in _detect_slots_both_orientations(thin_view, mm_per_pt)
+             if any(abs(sl["width"] - ev) <= 0.15 for ev in evidence)
+             and _walls_exist(sl)]
+    # Prefer the narrowest evidenced width first: merged outlines
+    # spanning two real slots are wider and overlap both.
+    for sl in sorted(cands, key=lambda s: (s["width"], s["length"])):
+        def _bbox(s):
+            hl = (s["length"] if s["angle_deg"] == 0 else s["width"]) / 2.0
+            hw = (s["width"] if s["angle_deg"] == 0 else s["length"]) / 2.0
+            return (s["cx"] - hl, s["cy"] - hw, s["cx"] + hl, s["cy"] + hw)
+        a = _bbox(sl)
+        overlap = False
+        for d in out:
+            b = _bbox(d)
+            ox = min(a[2], b[2]) - max(a[0], b[0])
+            oy = min(a[3], b[3]) - max(a[1], b[1])
+            if ox > 0.5 * min(a[2] - a[0], b[2] - b[0]) \
+                    and oy > 0.5 * min(a[3] - a[1], b[3] - b[1]):
+                overlap = True
+                break
+        if not overlap:
+            out.append(sl)
+    return out
 
 
 def _profile_long_diagonal_frac(profile: Dict[str, Any]) -> float:
@@ -3717,6 +6203,74 @@ def _counterbore_depth_evidence(
                     depth = round(thickness - level, 3)
                     return depth, (f"{vt} view counterbore floor segment "
                                    f"(span {span:.2f} mm at level {level:.2f} mm)")
+        # Rotated companion elevation: thickness axis horizontal
+        # (view width = plate thickness), counterbore floor is a
+        # vertical segment spanning the counterbore diameter,
+        # centred on the hole's shared-axis coordinate, at a level
+        # strictly inside the thickness.  Depth is from the nearer
+        # face; the segment itself is the floor evidence.
+        for vt in ("front", "side", "section"):
+            view = views_by_type.get(vt)
+            if view is None:
+                continue
+            vw = view["w"] * mm_per_pt
+            if abs(vw - thickness) > max(1.0, thickness * 0.08):
+                continue
+            for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+                if abs(x1 - x2) > 0.25:
+                    continue
+                span = abs(y2 - y1)
+                centre = 0.5 * (y1 + y2)
+                level = 0.5 * (x1 + x2)
+                if abs(span - cb_dia) <= 0.6 \
+                        and min(abs(centre - hole["cx"]),
+                                abs(centre - hole["cy"])) <= 0.6 \
+                        and 0.5 < level < thickness - 0.5:
+                    depth = round(min(level, thickness - level), 3)
+                    return depth, (f"{vt} view counterbore floor segment "
+                                   f"(rotated elevation, span {span:.2f} mm "
+                                   f"at thickness level {level:.2f} mm)")
+            # Symmetric step levels: two interior face levels in the
+            # companion elevation, symmetric about the thickness
+            # centre, whose spacing is a dimensioned linear value
+            # (the web/disc thickness between raised pads or
+            # counterbore floors on both faces).  Step depth from
+            # each face is then (thickness - spacing) / 2, determined
+            # by the elevation + dimension, never assumed.
+            level_span: Dict[float, float] = {}
+            for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+                if abs(x1 - x2) <= 0.25 and abs(y2 - y1) > 0.8:
+                    lv = round(0.5 * (x1 + x2), 2)
+                    level_span[lv] = level_span.get(lv, 0.0) \
+                        + abs(y2 - y1)
+            vh = view["h"] * mm_per_pt
+            levels = sorted(lv for lv, sp in level_span.items()
+                            if 0.5 < lv < thickness - 0.5
+                            and sp > 0.5 * vh)
+            dim_values = [float(d["value_mm"])
+                          for d in (parsed.get("linear_dims") or [])
+                          if isinstance(d.get("value_mm"), (int, float))]
+            dim_values += [float(b["value_mm"])
+                           for b in (parsed.get("_bound_callouts") or [])
+                           if isinstance(b.get("value_mm"), (int, float))]
+            for lo in levels:
+                for hi in levels:
+                    if hi <= lo:
+                        continue
+                    if abs((lo + hi) - thickness) > 0.35:
+                        continue  # not symmetric about the centre
+                    spacing = hi - lo
+                    if not any(abs(spacing - dv) <= 0.35
+                               for dv in dim_values):
+                        continue
+                    depth = round(lo, 3)
+                    if 0.5 < depth < thickness - 0.5:
+                        return depth, (
+                            f"{vt} view symmetric step levels at "
+                            f"{lo:g}/{hi:g} mm with dimensioned "
+                            f"{spacing:g} mm web thickness — step/"
+                            f"counterbore depth {depth:g} mm from "
+                            f"each face")
     # Depth callout naming the counterbore in the same token.
     import re as _re_cb
     depths = []
@@ -3735,6 +6289,99 @@ def _counterbore_depth_evidence(
         if 0.5 < depth < thickness - 0.3:
             return round(depth, 3), f"counterbore depth callout '{depths[0][1]}'"
     return None
+
+
+def _section_bore_steps(
+    hole: Dict[str, Any],
+    profile_type: str,
+    views_by_type: Dict[str, Dict[str, Any]],
+    mm_per_pt: float,
+    thickness: float,
+    target_dias: List[float],
+    profile_length: float = 0.0,
+    profile_width: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Stepped-bore segments determined by a section/side elevation.
+
+    Evidence: paired horizontal bore-wall segments in an elevation
+    whose horizontal extent is the plate thickness, at levels
+    centre ± dia/2 around the hole's shared-axis coordinate, with a
+    vertical floor segment at one wall end.  Returns one record per
+    matched diameter with depth from the nearer face; the face side
+    (which plate face the section's left edge is) is NOT determined
+    by this evidence alone.
+    """
+    out: List[Dict[str, Any]] = []
+    if profile_type != "top":
+        return out
+    for vt in ("section", "side", "front"):
+        view = views_by_type.get(vt)
+        if view is None:
+            continue
+        vw, vh = view["w"] * mm_per_pt, view["h"] * mm_per_pt
+        if abs(vw - thickness) > max(1.0, thickness * 0.08):
+            continue
+        segs = _view_segs_mm(view, mm_per_pt)
+        # Elevation vertical axis is the profile axis whose extent
+        # matches the elevation height; centre is that coordinate.
+        if profile_width and abs(vh - profile_width) <= max(1.0, profile_width * 0.05):
+            centres = (hole["cy"],)
+        elif profile_length and abs(vh - profile_length) <= max(1.0, profile_length * 0.05):
+            centres = (hole["cx"],)
+        else:
+            centres = (hole["cy"], hole["cx"])
+        for dia in target_dias:
+            for centre in centres:
+                walls = []
+                for level in (centre - dia / 2.0, centre + dia / 2.0):
+                    spans = [(min(x1, x2), max(x1, x2))
+                             for x1, y1, x2, y2 in segs
+                             if abs(y1 - y2) <= 0.25
+                             and abs(0.5 * (y1 + y2) - level) <= 0.35
+                             and abs(x2 - x1) >= 0.8]
+                    if spans:
+                        walls.append((min(a for a, _b in spans),
+                                      max(b for _a, b in spans)))
+                if len(walls) != 2:
+                    continue
+                x0 = max(w[0] for w in walls)
+                x1 = min(w[1] for w in walls)
+                if x1 - x0 < 0.8:
+                    continue
+                # Floor: vertical segment at a wall end, spanning
+                # from a wall level outward/inward.
+                floors = []
+                for fx in (x0, x1):
+                    if any(abs(x1s - x2s) <= 0.25
+                           and abs(0.5 * (x1s + x2s) - fx) <= 0.35
+                           and abs(y2s - y1s) >= 0.8
+                           for x1s, y1s, x2s, y2s in segs):
+                        floors.append(fx)
+                if not floors:
+                    continue
+                # Depth from the face the segment opens on: the end
+                # nearer a thickness face, floored at the other end.
+                if x0 <= thickness - x1 and x1 in floors:
+                    depth, face = x1, "left"
+                elif thickness - x1 < x0 and x0 in floors:
+                    depth, face = thickness - x0, "right"
+                else:
+                    continue
+                if not (0.5 < depth < thickness - 0.3):
+                    continue
+                if not any(abs(o["diameter_mm"] - dia) <= 0.15
+                           and abs(o["depth_mm"] - depth) <= 0.35
+                           for o in out):
+                    out.append({
+                        "diameter_mm": round(dia, 3),
+                        "depth_mm": round(depth, 3),
+                        "section_face": face, "source_view": vt,
+                        "evidence": (f"{vt} elevation bore walls at "
+                                     f"Ø{dia:g} mm with floor at "
+                                     f"{depth:g} mm from the {face} face"),
+                    })
+                break
+    return out
 
 
 def _recover_tessellated_circles(
@@ -3858,8 +6505,9 @@ def _thread_designations(
                 out.append((float(lc["value_mm"]), None,
                             str(lc.get("raw_text") or "thread")))
     for txt in texts:
-        for m in _re.finditer(r"\bM(\d+(?:\.\d+)?)\s*[xX]\s*(\d+(?:\.\d+)?)",
-                              txt.upper()):
+        for m in _re.finditer(
+                r"\bM(\d+(?:\.\d+)?)\s*(?:[xX×]\s*|-\s*[Pp]\s*|[Pp]\s*)"
+                r"(\d+(?:\.\d+)?)", txt.upper()):
             major, pitch = float(m.group(1)), float(m.group(2))
             out.append((major, round(major - pitch, 4),
                         f"M{major:g}x{pitch:g}"))
@@ -3873,6 +6521,19 @@ def _thread_designations(
             out.append((round(major, 4),
                         round(major - 25.4 / int(m.group(3)), 4),
                         f"{m.group(1)}/{m.group(2)}-{m.group(3)}"))
+        for m in _re.finditer(
+                r"(\d+(?:\.\d+)?)\s*[\"\u2033]\s*[xX]\s*(\d+(?:\.\d+)?)\s*TPI",
+                txt, _re.I):
+            major = float(m.group(1)) * 25.4
+            out.append((round(major, 4),
+                        round(major - 25.4 / float(m.group(2)), 4),
+                        f"{m.group(1)}\"x{m.group(2)}TPI"))
+        for m in _re.finditer(
+                r"(\d+(?:\.\d+)?)\s*[\"\u2033]\s*-\s*(\d+)\b", txt):
+            major = float(m.group(1)) * 25.4
+            out.append((round(major, 4),
+                        round(major - 25.4 / int(m.group(2)), 4),
+                        f"{m.group(1)}\"-{m.group(2)}"))
     return out
 
 
@@ -3909,6 +6570,208 @@ def _thread_depiction_pair(
     return None
 
 
+def _recover_pcd_pattern_circles(
+    profile: Dict[str, Any],
+    pcd_values: Tuple[float, ...],
+) -> List[Dict[str, Any]]:
+    """Hole circles drawn as half-arcs on a bound pitch circle.
+
+    Catalog plates depict counterbored pattern holes at cardinal
+    positions as concentric half-arcs (flat side on the centreline
+    through the hole centre), merged with the P.C.D. centreline
+    circle so component circle recovery rejects them.  Evidence
+    required: short-chord components whose flat-side centre lies
+    on a bound P.C.D. (within 0.8 mm), radius clusters with >=8
+    chords covering the half, and >=3 such centres on the same
+    P.C.D. at equal angular spacing with the same diameters.
+    Anything weaker returns nothing.  Coordinates rel view bbox,
+    like profile circles.
+    """
+    if not pcd_values or not profile.get("raw_segs"):
+        return []
+    extent = max(profile["length"], profile["width"])
+    segs = [s for s in profile["raw_segs"]
+            if 0.5 <= math.hypot(s[2] - s[0], s[3] - s[1])
+            <= max(6.0, 0.035 * extent)]
+    if len(segs) < 24:
+        return []
+    mids = [(0.5 * (s[0] + s[2]), 0.5 * (s[1] + s[3])) for s in segs]
+    cell = max(2.5, 0.015 * extent)
+    adj = max(4.0, 0.022 * extent)
+    parent = list(range(len(segs)))
+
+    def find(a: int) -> int:
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    for i, (x, y) in enumerate(mids):
+        grid.setdefault((int(x // cell), int(y // cell)), []).append(i)
+    for (gx, gy), idxs in grid.items():
+        neigh: List[int] = []
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                neigh += grid.get((gx + dx, gy + dy), [])
+        for i in idxs:
+            for j in neigh:
+                if j > i and math.hypot(mids[i][0] - mids[j][0],
+                                        mids[i][1] - mids[j][1]) <= adj:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+    comps: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    for i, s in enumerate(segs):
+        comps.setdefault(find(i), []).append(s)
+    ox, oy = profile["origin"]
+    pcx = ox + profile["length"] / 2.0
+    pcy = oy + profile["width"] / 2.0
+    candidates: List[Dict[str, Any]] = []
+    for comp in comps.values():
+        if len(comp) < 16:
+            continue
+        xs = [s[0] for s in comp] + [s[2] for s in comp]
+        ys = [s[1] for s in comp] + [s[3] for s in comp]
+        w, h = max(xs) - min(xs), max(ys) - min(ys)
+        if max(w, h) > 0.35 * extent or min(w, h) < 2.0:
+            continue
+        # Centre candidates: full-circle bbox centre, plus the
+        # four half-arc flat-side centres.
+        centres = [(0.5 * (min(xs) + max(xs)),
+                    0.5 * (min(ys) + max(ys)))]
+        if 0.35 < w / max(h, 1e-9) < 0.68:
+            centres += [(max(xs), 0.5 * (min(ys) + max(ys))),
+                        (min(xs), 0.5 * (min(ys) + max(ys)))]
+        if 0.35 < h / max(w, 1e-9) < 0.68:
+            centres += [(0.5 * (min(xs) + max(xs)), max(ys)),
+                        (0.5 * (min(xs) + max(xs)), min(ys))]
+        for cx, cy in centres:
+            dist = math.hypot(cx - pcx, cy - pcy)
+            pcd = next((p for p in pcd_values
+                        if abs(dist - p / 2.0) <= 0.8), None)
+            if pcd is None:
+                continue
+            chords = []
+            for s in comp:
+                r1 = math.hypot(s[0] - cx, s[1] - cy)
+                r2 = math.hypot(s[2] - cx, s[3] - cy)
+                if abs(r1 - r2) <= 0.3 and r1 > 0.8:
+                    chords.append((0.5 * (r1 + r2), s))
+            chords.sort(key=lambda t: t[0])
+            clusters: List[List[Tuple[float, Any]]] = []
+            for r, s in chords:
+                if clusters and r - clusters[-1][0][0] <= 0.3:
+                    clusters[-1].append((r, s))
+                else:
+                    clusters.append([(r, s)])
+            dias = []
+            for cl in clusters:
+                if len(cl) < 8:
+                    continue
+                r = sum(x for x, _ in cl) / len(cl)
+                if 2.0 * r > 0.3 * extent:
+                    continue
+                angs = sorted(
+                    math.degrees(math.atan2(
+                        0.5 * (s[1] + s[3]) - cy,
+                        0.5 * (s[0] + s[2]) - cx)) % 360.0
+                    for _r, s in cl)
+                # Half-arc coverage: chords span >=120 degrees.
+                span = max(angs) - min(angs)
+                if span < 120.0 and 360.0 - span > 200.0:
+                    continue
+                dias.append(round(2.0 * r, 3))
+            if dias:
+                candidates.append({
+                    "cx": round(cx, 3), "cy": round(cy, 3),
+                    "dias": sorted(dias), "pcd": float(pcd),
+                    "angle": math.degrees(
+                        math.atan2(cy - pcy, cx - pcx)) % 360.0})
+                break
+    # Pattern validation per (PCD, diameters): >=3 centres, equal
+    # angular spacing within 3 degrees.
+    out: List[Dict[str, Any]] = []
+    groups: Dict[Tuple[float, Tuple[float, ...]],
+                 List[Dict[str, Any]]] = {}
+    for cand in candidates:
+        groups.setdefault(
+            (cand["pcd"], tuple(round(d, 1) for d in cand["dias"])),
+            []).append(cand)
+    for (pcd, dias), grp in groups.items():
+        # Dedupe centres.
+        uniq = []
+        for cand in sorted(grp, key=lambda c: c["angle"]):
+            if not any(math.hypot(cand["cx"] - u["cx"],
+                                  cand["cy"] - u["cy"]) <= 1.0
+                       for u in uniq):
+                uniq.append(cand)
+        if len(uniq) < 3:
+            continue
+        angs = sorted(c["angle"] for c in uniq)
+        gaps = [b - a for a, b in zip(angs, angs[1:])] \
+            + [angs[0] + 360.0 - angs[-1]]
+        if max(gaps) - min(gaps) > 3.0:
+            continue
+        for cand in uniq:
+            for dia in dias:
+                out.append({"cx": cand["cx"], "cy": cand["cy"],
+                            "diameter": dia, "radius": dia / 2.0,
+                            "recovered": True,
+                            "pcd_pattern_mm": pcd})
+    return out
+
+
+def _snap_circular_profile_to_leader(
+    profile: Dict[str, Any],
+    leaders: List[Dict[str, Any]],
+) -> None:
+    """Snap a circular face profile to its diameter leader.
+
+    Stroke-inflated extraction gives Ø230.321 for a Ø230 plate;
+    when every polygon vertex lies on the circle (within 0.5 mm)
+    and a diameter leader matches the extent within printed-
+    rounding tolerance, the label is authoritative: scale the
+    polygon about its centre and shift the origin so hole centres
+    (rel origin) keep their exact pitch radii.
+    """
+    length, width = profile["length"], profile["width"]
+    poly = profile["polygon"]
+    if abs(length - width) > 0.01 * length or len(poly) < 12:
+        return
+    cx, cy = length / 2.0, width / 2.0
+    if any(abs(math.hypot(x - cx, y - cy) - length / 2.0)
+           > max(0.5, 0.01 * length) for x, y in poly):
+        return
+    cands = [float(lc["value_mm"]) for lc in leaders
+             if lc.get("kind") == "diameter"
+             and isinstance(lc.get("value_mm"), (int, float))
+             and abs(float(lc["value_mm"]) - length)
+             <= max(0.35, 0.015 * length)]
+    if not cands:
+        return
+    dia = round(min(cands, key=lambda v: abs(v - length)), 3)
+    if abs(dia - length) <= 0.001:
+        return
+    factor = dia / length
+    profile["polygon"] = [
+        (round((x - cx) * factor + dia / 2.0, 3),
+         round((y - cy) * factor + dia / 2.0, 3)) for x, y in poly]
+    for lp in profile.get("loops") or []:
+        lp["polygon"] = [
+            (round((x - cx) * factor + dia / 2.0, 3),
+             round((y - cy) * factor + dia / 2.0, 3))
+            for x, y in lp["polygon"]]
+    ox, oy = profile["origin"]
+    profile["origin"] = (round(ox + cx - dia / 2.0, 3),
+                         round(oy + cy - dia / 2.0, 3))
+    profile["length"] = dia
+    profile["width"] = dia
+    if profile.get("diameter"):
+        profile["diameter"] = dia
+    profile["diameter_snapped_mm"] = dia
+
+
 def _assign_profile_circles(
     profile: Dict[str, Any],
     leaders: List[Dict[str, Any]],
@@ -3916,12 +6779,19 @@ def _assign_profile_circles(
     missing_info: List[str],
     note_counterbore: bool = True,
     evidence_texts: Tuple[str, ...] = (),
+    snap_values: Tuple[float, ...] = (),
+    thin_segs: Optional[List[Tuple[float, float, float, float]]] = None,
+    pcd_values: Tuple[float, ...] = (),
 ) -> List[Dict[str, Any]]:
     """Assign distinct-centre circles to through holes.
 
-    Concentric larger circles are counterbore/step evidence whose depth
-    is not determined here: modeled hole is the smallest diameter and
-    the step blocks via missing_info.  Circles outside the profile or
+    Concentric larger circles are classified (worker E) against the
+    profile diameter, view extent, bound P.C.D. values, other hole
+    centres and the modeled hole diameter: pitch-circle / outer-
+    diameter / modeled circles do not block; only a
+    counterbore_step_unknown (blocks_verified) raises the
+    counterbore-depth question.  Modeled hole is the smallest
+    diameter.  Circles outside the profile or
     larger than it are unassigned and block, never silently cut/dropped.
     Tessellated circles recovered from chords join only with evidence:
     a concentric segmenter circle at the same centre, a diameter
@@ -3931,18 +6801,99 @@ def _assign_profile_circles(
     poly = profile["polygon"]
     origin = profile["origin"]
     circles = list(profile["circles"])
+    # Spurious circumscribed chains (low-segment circle through a
+    # square profile's corners, larger than the view extent) are
+    # not holes/bores: reject with reason before outside-profile
+    # assignment so they never raise a blocker.
+    try:
+        from app.services.profile_extractor import (
+            filter_spurious_view_circles as _filter_spurious)
+        _rel = [{**c, "cx": c["cx"] - origin[0],
+                 "cy": c["cy"] - origin[1]} for c in circles]
+        _kept, _rejected = _filter_spurious(
+            _rel, profile["length"], profile["width"])
+        if _rejected:
+            profile["spurious_circles_rejected"] = _rejected
+            _kept_ids = {id(c) for c in _kept}
+            circles = [c for c, r in zip(circles, _rel)
+                       if id(r) in _kept_ids]
+    except Exception:
+        pass
     thread_dias: List[float] = []
     for txt in evidence_texts:
-        for m in _re.finditer(r"\bM(\d+(?:\.\d+)?)\s*[xX]\s*(\d+(?:\.\d+)?)",
-                              str(txt).upper()):
+        for m in _re.finditer(
+                r"\bM(\d+(?:\.\d+)?)\s*(?:[xX×]\s*|-\s*[Pp]\s*|[Pp]\s*)"
+                r"(\d+(?:\.\d+)?)", str(txt).upper()):
             thread_dias += [float(m.group(1)),
                             float(m.group(1)) - float(m.group(2))]
         for m in _re.finditer(r"#(\d+)\s*-\s*(\d+)\b", str(txt)):
             major = (0.060 + 0.013 * int(m.group(1))) * 25.4
             thread_dias += [major, major - 25.4 / int(m.group(2))]
     leader_dias = [float(lc["value_mm"]) for lc in leaders
-                   if lc["kind"] in ("diameter", "thread")]
-    for rc in _recover_tessellated_circles(profile):
+                   if lc["kind"] in ("diameter", "thread")
+                   or "ø" in str(lc.get("raw_text") or "")
+                   or "Ø" in str(lc.get("raw_text") or "")]
+    recovered = _recover_tessellated_circles(profile)
+    # Large OD/ID circles (collar/flange faces): the tessellated
+    # recovery above caps diameter for small holes, so a leader-
+    # evidenced large circle joins via profile_extractor recovery
+    # on short chords (centre/dimension lines excluded), with a
+    # leader-radius chord-coverage fallback when knurling joins
+    # OD/ID into one component the component fitter rejects.
+    _existing_dias = [float(c["diameter"]) for c in circles]
+    _unmatched_leaders = [d for d in leader_dias
+                          if not any(abs(d - e) <= 0.15
+                                     for e in _existing_dias)]
+    if _unmatched_leaders and profile.get("raw_segs"):
+        _short = [tuple(sg) for sg in profile["raw_segs"]
+                  if math.hypot(sg[2] - sg[0], sg[3] - sg[1]) <= 8.0]
+        try:
+            _large = recover_profile_circles(
+                _short, profile["length"], profile["width"])
+        except Exception:
+            _large = []
+        for _rc in _large:
+            if any(abs(float(_rc["diameter"]) - d) <= 0.35
+                   for d in _unmatched_leaders):
+                recovered.append({
+                    "cx": float(_rc["cx"]), "cy": float(_rc["cy"]),
+                    "diameter": float(_rc["diameter"]),
+                    "radius": float(_rc["diameter"]) / 2.0,
+                    "recovered": True})
+        _pcx = origin[0] + profile["length"] / 2.0
+        _pcy = origin[1] + profile["width"] / 2.0
+        for _d in _unmatched_leaders:
+            if any(abs(float(r["diameter"]) - _d) <= 0.35
+                   for r in recovered):
+                continue
+            _r = _d / 2.0
+            _angs = []
+            for _x1, _y1, _x2, _y2 in _short:
+                _r1 = math.hypot(_x1 - _pcx, _y1 - _pcy)
+                _r2 = math.hypot(_x2 - _pcx, _y2 - _pcy)
+                if abs(_r1 - _r) <= 0.4 and abs(_r2 - _r) <= 0.4:
+                    _angs.append(math.degrees(math.atan2(
+                        0.5 * (_y1 + _y2) - _pcy,
+                        0.5 * (_x1 + _x2) - _pcx)) % 360.0)
+            if len(_angs) < 20:
+                continue
+            _angs.sort()
+            _gaps = [b - a for a, b in zip(_angs, _angs[1:])]
+            _gaps.append(_angs[0] + 360.0 - _angs[-1])
+            if max(_gaps) <= 60.0:
+                recovered.append({
+                    "cx": round(_pcx, 3), "cy": round(_pcy, 3),
+                    "diameter": round(_d, 3), "radius": round(_r, 3),
+                    "recovered": True,
+                    "chord_count": len(_angs)})
+    if thin_segs:
+        # Thin-stroke hole outlines (catalog exports): same recovery,
+        # same evidence rule below; coordinates rel view bbox like
+        # profile circles.
+        recovered += _recover_tessellated_circles({
+            "raw_segs": thin_segs, "length": profile["length"],
+            "width": profile["width"]})
+    for rc in recovered:
         if any(math.hypot(rc["cx"] - c["cx"], rc["cy"] - c["cy"]) <= 0.4
                and abs(rc["diameter"] - c["diameter"]) <= 0.2
                for c in circles):
@@ -3954,6 +6905,15 @@ def _assign_profile_circles(
             or any(abs(rc["diameter"] - d) <= 0.15 for d in thread_dias))
         if evidenced:
             circles.append(rc)
+    # Half-arc pattern holes on a bound P.C.D.: the bound pitch
+    # circle + equal angular spacing + chord radius clusters are
+    # the evidence (no leader/thread diameter needed).
+    for rc in _recover_pcd_pattern_circles(profile, pcd_values):
+        if any(math.hypot(rc["cx"] - c["cx"], rc["cy"] - c["cy"]) <= 0.4
+               and abs(rc["diameter"] - c["diameter"]) <= 0.2
+               for c in circles):
+            continue
+        circles.append(rc)
     groups: List[Dict[str, Any]] = []
     for c in circles:
         cx = c["cx"] - origin[0]
@@ -3967,11 +6927,48 @@ def _assign_profile_circles(
             groups.append(grp)
         if not any(abs(d - c["diameter"]) <= 0.15 for d in grp["dias"]):
             grp["dias"].append(round(c["diameter"], 3))
-    diam_leaders = [lc for lc in leaders if lc["kind"] == "diameter"
+    diam_leaders = [lc for lc in leaders
+                    if (lc["kind"] == "diameter"
+                        or "ø" in str(lc.get("raw_text") or "")
+                        or "Ø" in str(lc.get("raw_text") or ""))
                     and lc.get("view_type") in (view_type, None)]
+    # A diameter leader labelled for another ortho view still snaps
+    # the drawn circles when its quantity exactly equals the number
+    # of matching circle centres here (view labels are heuristic;
+    # e.g. a front plate face segmented as "top" with its 4x hole
+    # leader assigned to the side strip).  Quantity mismatch = the
+    # companion-view path owns the leader, no snap.
+    for lc in leaders:
+        if lc["kind"] != "diameter" \
+                or lc.get("view_type") in (view_type, None):
+            continue
+        val = float(lc["value_mm"])
+        qty = int(lc.get("quantity", 1) or 1)
+        matched = [g for g in groups
+                   if any(abs(d - val) <= 0.15 for d in g["dias"])]
+        if len(matched) == qty:
+            diam_leaders.append(lc)
+    # Evidence for concentric classification: centres of the other
+    # circle groups inside the profile (pitch-circle test) and the
+    # profile centre (outer-diameter / view-extent tests only apply
+    # to a group centred on the profile).
+    _poly_xs = [pt[0] for pt in poly]
+    _poly_ys = [pt[1] for pt in poly]
+    _profile_centre = (0.5 * (min(_poly_xs) + max(_poly_xs)),
+                       0.5 * (min(_poly_ys) + max(_poly_ys)))
+    _inside_centres = [(g["cx"], g["cy"]) for g in groups
+                       if _point_in_polygon((g["cx"], g["cy"]), poly,
+                                            tol=0.3)]
     holes: List[Dict[str, Any]] = []
     for grp in groups:
         dias = sorted(grp["dias"])
+        if profile.get("circular"):
+            # The outer boundary circle is the profile itself, not
+            # a concentric counterbore around the bore.
+            dias = [d for d in dias
+                    if d < 0.98 * float(profile.get("diameter") or 0.0)]
+            if not dias:
+                continue
         # Drop bogus oversize circle detections concentric with a real hole.
         sane = [d for d in dias
                 if d <= min(profile["length"], profile["width"]) * 1.02]
@@ -3992,20 +6989,68 @@ def _assign_profile_circles(
                 "crosses the plate profile boundary — hole assignment not determined.")
             continue
         dia = dias[0]
-        # Cross-check / snap against a diameter leader within ±0.1 mm.
-        for lc in diam_leaders:
-            if abs(float(lc["value_mm"]) - dia) <= 0.1:
-                dia = round(float(lc["value_mm"]), 3)
-                break
+        # Cross-check / snap against a diameter leader or bound
+        # diameter dimension within printed-rounding tolerance
+        # (labels are authoritative over stroke-inflated circles).
+        snap_cands = [float(lc["value_mm"]) for lc in diam_leaders]
+        snap_cands += [float(v) for v in snap_values
+                       if isinstance(v, (int, float))]
+        near = [v for v in snap_cands if abs(v - dia) <= max(0.35, dia * 0.012)]
+        if near:
+            dia = round(min(near, key=lambda v: abs(v - dia)), 3)
         depiction = _thread_depiction_pair(dias, leaders, evidence_texts)
+        classification: List[Dict[str, Any]] = []
+        if len(dias) > 1 and not depiction:
+            _extent = max(profile["length"], profile["width"])
+            _centred = math.hypot(
+                cx - _profile_centre[0],
+                cy - _profile_centre[1]) <= max(1.0, 0.02 * _extent)
+            classification = classify_concentric_circles(
+                dias, center=(cx, cy),
+                hole_centers=[c for c in _inside_centres
+                              if math.hypot(c[0] - cx, c[1] - cy) > 0.4],
+                profile_diameter_mm=(
+                    float(profile["diameter"])
+                    if profile.get("circular")
+                    and profile.get("diameter") and _centred else None),
+                view_extent_mm=_extent if _centred else None,
+                pcd_values_mm=pcd_values,
+                modeled_diameters_mm=[dia])
         holes.append({"cx": cx, "cy": cy, "diameter": dia, "dias": dias,
                       **({"thread_depiction": depiction} if depiction
-                         else {})})
+                         else {}),
+                      **({"concentric_classification": classification}
+                         if classification else {})})
         if len(dias) > 1 and note_counterbore and not depiction:
-            missing_info.append(
-                f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in dias[1:])} mm "
-                f"around hole Ø{dias[0]:g} mm at ({cx:g}, {cy:g}) mm indicate a "
-                "counterbore/step whose depth is not determined — confirm before VERIFIED.")
+            _blocking = [float(c["diameter_mm"]) for c in classification
+                         if c.get("blocks_verified")]
+            if _blocking:
+                missing_info.append(
+                    f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in _blocking)} mm "
+                    f"around hole Ø{dias[0]:g} mm at ({cx:g}, {cy:g}) mm indicate a "
+                    "counterbore/step whose depth is not determined — confirm before VERIFIED.")
+    # Pitch-circle snap: >=3 hole centres at a common radius whose
+    # diameter matches a bound P.C.D. within 0.35 mm sit exactly
+    # on that P.C.D. (labels authoritative over stroke geometry);
+    # the P.C.D. is then modeled/consumed, not a blocker.
+    if pcd_values and len(holes) >= 3:
+        for pcd in pcd_values:
+            on = [h for h in holes
+                  if abs(2.0 * math.hypot(
+                      h["cx"] - _profile_centre[0],
+                      h["cy"] - _profile_centre[1]) - pcd) <= 0.35]
+            if len(on) < 3:
+                continue
+            for h in on:
+                dx = h["cx"] - _profile_centre[0]
+                dy = h["cy"] - _profile_centre[1]
+                r = math.hypot(dx, dy)
+                if r > 0:
+                    h["cx"] = round(_profile_centre[0]
+                                    + dx / r * pcd / 2.0, 3)
+                    h["cy"] = round(_profile_centre[1]
+                                    + dy / r * pcd / 2.0, 3)
+                    h["pcd_mm"] = float(pcd)
     # Leader cross-check: every diameter leader for this view must match
     # an assigned circle diameter (count too when quantity > 1).  A
     # leader labelled for another ortho view is assigned here when the
@@ -4021,6 +7066,40 @@ def _assign_profile_circles(
                 and len(matched) != qty:
             continue
         if not any(abs(d - val) <= 0.15 for d in all_dias):
+            # Worker-E leader match: the leader may dimension the
+            # profile outer diameter (filtered from hole circles), a
+            # pitch circle through hole centres (no drawn circle), a
+            # bound P.C.D. value, or the same circle printed in
+            # inches on a dual-unit sheet.  Candidate pitch centres:
+            # the profile centre and each assigned hole centre.
+            _profile_dia = (float(profile["diameter"])
+                            if profile.get("circular")
+                            and profile.get("diameter") else None)
+            _leader_match = None
+            for _centre in [_profile_centre] + [
+                    (h["cx"], h["cy"]) for h in holes]:
+                _leader_match = match_diameter_leader(
+                    val, circle_diameters_mm=all_dias, center=_centre,
+                    hole_centers=[(h["cx"], h["cy"]) for h in holes],
+                    profile_diameter_mm=_profile_dia,
+                    pcd_values_mm=pcd_values, quantity=qty)
+                if _leader_match is not None:
+                    break
+            # An outer-diameter match is unique to the profile; a
+            # quantity with no explicit qty prefix in the leader
+            # text itself (inferred from a neighbouring note block)
+            # does not block it.  Explicit "Nx" / "N PLACES" and
+            # pitch-circle quantity mismatches still block.
+            _explicit_qty = bool(_re.match(
+                r"\s*\d+\s*[xX×]|.*\b\d+\s+PLACES\b",
+                str(lc.get("raw_text") or ""), _re.IGNORECASE))
+            if _leader_match is not None and (
+                    qty <= 1
+                    or (_leader_match.get("kind") == "pitch_circle"
+                        and _leader_match.get("hole_count") == qty)
+                    or (_leader_match.get("kind") == "outer_diameter"
+                        and not _explicit_qty)):
+                continue
             missing_info.append(
                 f"Diameter leader '{lc.get('raw_text')}' ({val:g} mm) does not match "
                 f"any {view_type}-view circle within ±0.1 mm — confirm this feature.")
@@ -4052,8 +7131,30 @@ def _generic_plate_thickness(
     candidates: List[Tuple[float, str]] = []
     companion_seen = False
     companion_too_thick = False
+
+    def _is_companion(vt: str, view: Dict[str, Any]) -> bool:
+        if vt == profile_type:
+            return False
+        if vt in ("top", "front", "side"):
+            return True
+        # Section elevation (segmenter flags) is thickness/step
+        # companion evidence even when ortho views also exist.
+        return vt == "section" and bool(
+            view.get("is_elevation") or view.get("has_hatching"))
+
+    def _dim_value_near(value: float, tol: float = 0.35) -> Optional[float]:
+        ld = _match_linear_dim(parsed.get("linear_dims") or [], value,
+                               tol_mm=tol)
+        if ld is not None:
+            return round(float(ld["value_mm"]), 3)
+        bound_vals = [float(b["value_mm"])
+                      for b in (parsed.get("_bound_callouts") or [])
+                      if isinstance(b.get("value_mm"), (int, float))]
+        near = [v for v in bound_vals if abs(v - value) <= tol]
+        return round(min(near, key=lambda v: abs(v - value)), 3) if near else None
+
     for vt, view in views_by_type.items():
-        if vt == profile_type or vt not in ("top", "front", "side"):
+        if not _is_companion(vt, view):
             continue
         extents = [(view["w"] * mm_per_pt, view["h"] * mm_per_pt, f"{vt} view extent")]
         comp_profile = _extract_view_profile(view, mm_per_pt)
@@ -4086,15 +7187,74 @@ def _generic_plate_thickness(
         t = round(vals[len(vals) // 2] if len(vals) % 2
                   else 0.5 * (vals[len(vals) // 2 - 1] + vals[len(vals) // 2]), 3)
         src = "; ".join(sorted({c[1] for c in candidates}))
-        ld = _match_linear_dim(parsed.get("linear_dims") or [], t, tol_mm=0.35)
-        if ld is not None:
-            t = round(float(ld["value_mm"]), 3)
-            src += f" + linear dim '{ld.get('raw_text')}'"
+        snapped_t = _dim_value_near(t)
+        if snapped_t is not None:
+            t = snapped_t
+            src += " + dimension label"
         return t, src
     if len(uniq) > 1:
         return None, ("Companion views give conflicting plate thicknesses "
                       f"({', '.join(f'{u[0]:g}' for u in uniq)} mm) — thickness not determined.")
+    # Bent-strip / edge-on strip stock evidence: long parallel line
+    # pairs separated by a labelled value (dimension+geometry).
+    # This is the sheet thickness even when a companion elevation
+    # extent is the bent depth / ball-post height, not thickness.
+    _stock_ev = [e for e in (parsed.get("thickness_evidence") or [])
+                 if isinstance(e, dict)
+                 and isinstance(e.get("value_mm"), (int, float))
+                 and 0.5 <= float(e["value_mm"]) <= 0.35 * min(length, width)]
+    _stock_vals = sorted({round(float(e["value_mm"]), 3)
+                          for e in _stock_ev})
+    if len(_stock_vals) == 1:
+        _ev = _stock_ev[0]
+        return _stock_vals[0], (
+            f"stock thickness evidence {_stock_vals[0]:g} mm "
+            f"({_ev.get('kind', 'thickness_evidence')}, "
+            f"label '{_ev.get('raw_text', _stock_vals[0])}', "
+            f"{_ev.get('pair_count', 1)} line pair(s))")
     if companion_too_thick:
+        linear_all = parsed.get("linear_dims") or []
+        for vt, view in views_by_type.items():
+            if not _is_companion(vt, view):
+                continue
+            vw, vh = view["w"] * mm_per_pt, view["h"] * mm_per_pt
+            for major, minor, minor_axis in ((vw, vh, "y"), (vh, vw, "x")):
+                if not any(abs(major - ext) <= max(1.5, ext * 0.07)
+                           for ext in (length, width)):
+                    continue
+                # (a) dimensioned minor extent = axial thickness.
+                # Arrowed linear dim only: a bound overall-depth
+                # dimension matching the companion extent is not
+                # evidence the extent is plate thickness.
+                ld = _match_linear_dim(linear_all, minor, tol_mm=0.35)
+                if ld is not None and minor <= 0.65 * min(length, width):
+                    return round(float(ld["value_mm"]), 3), (
+                        f"stepped companion {vt} elevation extent "
+                        f"{minor:g} mm + linear dim '{ld.get('raw_text')}'")
+                # (b) full-span interior level a dimensioned distance
+                # from the companion edge (plate face line).
+                segs = _view_segs_mm(view, mm_per_pt)
+                levels: Dict[float, float] = {}
+                for x1, y1, x2, y2 in segs:
+                    if minor_axis == "x" and abs(x1 - x2) < 0.25:
+                        lv, span = 0.5 * (x1 + x2), abs(y2 - y1)
+                    elif minor_axis == "y" and abs(y1 - y2) < 0.25:
+                        lv, span = 0.5 * (y1 + y2), abs(x2 - x1)
+                    else:
+                        continue
+                    levels[round(lv, 2)] = max(levels.get(round(lv, 2), 0.0), span)
+                for lv, span in sorted(levels.items()):
+                    if span < 0.8 * major:
+                        continue
+                    for dist in (lv, minor - lv):
+                        if not (0.8 <= dist <= 0.35 * min(length, width)
+                                and dist < minor - 0.8):
+                            continue
+                        dim_v = _dim_value_near(dist)
+                        if dim_v is not None:
+                            return dim_v, (
+                                f"stepped companion {vt} elevation face "
+                                f"level {dist:g} mm from edge + dimension label")
         return None, ("Companion elevation minor extent exceeds 30% of the plate "
                       "face minor extent — not a thin plate profile; thickness/"
                       "step geometry not determined by the generic plate builder.")
@@ -4145,8 +7305,30 @@ def _unexplained_interior_segs(
     slots: List[Dict[str, Any]],
     loops: List[Dict[str, Any]],
     explain_rects: Optional[List[Tuple[float, float, float, float]]] = None,
+    modeled_levels: Optional[List[float]] = None,
+    label_values: Any = (),
+    diagnosed: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[int, float]:
-    """Long interior edges not assigned to profile/hole/slot/loop geometry."""
+    """Long interior edges not assigned to profile/hole/slot/loop geometry.
+
+    Midpoint explanations first; a segment they miss is then tested
+    with worker-E classify_interior_segment (exact collinear overlap
+    with a profile/loop edge, whole-segment rect containment, hole
+    centreline/tangent, boundary chord at a modeled level).  Levels
+    default to hole/slot centre coordinates; callers may add modeled
+    step/bend levels.  Unassigned segments keep blocking.
+    """
+    _loop_edges = [
+        (lp["polygon"][i][0], lp["polygon"][i][1],
+         lp["polygon"][(i + 1) % len(lp["polygon"])][0],
+         lp["polygon"][(i + 1) % len(lp["polygon"])][1])
+        for lp in loops if len(lp.get("polygon") or []) >= 2
+        for i in range(len(lp["polygon"]))]
+    _levels = list(modeled_levels or [])
+    for _h in holes:
+        _levels += [float(_h["cx"]), float(_h["cy"])]
+    for _sl in slots:
+        _levels += [float(_sl["cx"]), float(_sl["cy"])]
     poly = profile["polygon"]
     origin = profile["origin"]
     count = 0
@@ -4186,6 +7368,19 @@ def _unexplained_interior_segs(
         if any(rx0 - 0.6 <= mx <= rx1 + 0.6 and ry0 - 0.6 <= my <= ry1 + 0.6
                for rx0, ry0, rx1, ry1 in (explain_rects or [])):
             continue
+        if classify_interior_segment(
+                seg, polygon=poly, holes=holes,
+                modeled_edges=_loop_edges,
+                explain_rects=explain_rects or [],
+                modeled_levels=_levels) is not None:
+            continue
+        if diagnosed is not None:
+            _diag = interior_segment_diagnosis(
+                seg, poly, label_values=label_values)
+            if _diag is not None:
+                diagnosed.append({**_diag, "seg": [round(v, 3)
+                                                   for v in seg],
+                                  "length_mm": round(length, 3)})
         count += 1
         total += length
     return count, round(total, 1)
@@ -4392,6 +7587,173 @@ def _slot_counterbore_depth(
     return depth, evidence
 
 
+# ---------------------------------------------------------------------------
+# Phase 14 round 3: drawing-axis orientation for profile builders.
+#
+# Builders construct in a local frame (e.g. bent bracket width/leg_h/
+# leg_v), but CHECK_A/B/C compare the labeled front/side/top crops
+# against the model X-Z / Y-Z / X-Y projections.  When the labeled
+# views are rotated relative to the builder's canonical frame (front
+# view is the L elevation, wall face is labelled top, ...), the solid
+# must be re-axed so each labeled view is the projection it claims to
+# be.  The permutation is chosen generically: the one under which the
+# most labeled views show exactly the two local axes that view
+# depicts (rotation within a view is verifier-invariant, mirroring is
+# not, so signs form a proper rotation and bend/wall sides are kept).
+# Profile-plane convention mirrors cad_engine PROFILE_PLANE_AXES:
+# plane -> (u_axis, v_axis, normal_axis); spec.length = u extent,
+# spec.width = v extent, spec.height = extrusion thickness.
+_PROFILE_PLANE_AXES = {"XY": (0, 1, 2), "XZ": (0, 2, 1), "YZ": (1, 2, 0)}
+_PROFILE_PLANE_FOR_VIEW = {"top": "XY", "front": "XZ", "side": "YZ"}
+_VIEW_PROJ_AXES = {"front": (0, 2), "side": (1, 2), "top": (0, 1)}
+
+
+def _choose_axis_perm(
+    view_local_axes: List[Tuple[str, Tuple[int, int]]],
+    prefer_up_axis: Optional[int] = None,
+) -> Tuple[int, int, int]:
+    """perm[local_axis] = drawing axis, maximising labeled-view matches.
+
+    view_local_axes: (view label, (local axis shown horizontally,
+    local axis shown vertically)) for each labeled view.  A view
+    matches when its two local axes land on that label's projection
+    axes (order free: in-view rotation is allowed).  Ties prefer the
+    local up axis on Z, then the identity permutation.
+    """
+    import itertools as _it
+    best, best_key = (0, 1, 2), None
+    for perm in _it.permutations((0, 1, 2)):
+        score = 0
+        for label, (a, b) in view_local_axes:
+            proj = _VIEW_PROJ_AXES.get(label)
+            if proj and {perm[a], perm[b]} == set(proj):
+                score += 1
+        key = (score,
+               1 if prefer_up_axis is not None
+               and perm[prefer_up_axis] == 2 else 0,
+               1 if perm == (0, 1, 2) else 0)
+        if best_key is None or key > best_key:
+            best, best_key = perm, key
+    return best
+
+
+def _axis_signs(perm: Tuple[int, int, int],
+                desired: Dict[int, int]) -> Tuple[int, int, int]:
+    """Signs per local axis: desired honoured, last free axis set so
+    the transform is a proper rotation (det +1, never a mirror)."""
+    # det sign of the permutation itself.
+    inv = sum(1 for i in range(3) for j in range(i + 1, 3)
+              if perm[i] > perm[j])
+    perm_sign = -1 if inv % 2 else 1
+    signs = [0, 0, 0]
+    for axis, sign in desired.items():
+        signs[axis] = 1 if sign >= 0 else -1
+    free = [a for a in range(3) if signs[a] == 0]
+    for axis in free[:-1]:
+        signs[axis] = 1
+    if free:
+        prod = perm_sign
+        for axis in range(3):
+            if axis != free[-1]:
+                prod *= signs[axis]
+        signs[free[-1]] = prod  # det = perm_sign * prod(signs) = +1
+    return tuple(signs)  # type: ignore[return-value]
+
+
+def _reorient_ops_feats(
+    ops: List[Dict[str, Any]],
+    feats: List[Dict[str, Any]],
+    perm: Tuple[int, int, int],
+    signs: Tuple[int, int, int],
+    translation: Tuple[float, float, float] = (0.0, 0.0, 0.0),
+) -> None:
+    """Rigidly re-axis operation sketch planes + feature positions.
+
+    Sketch entity coordinates are invariant: each plane's origin,
+    normal and x_dir transform with the geometry, so the sketch
+    basis (x_dir, normal x x_dir) carries the entities along.
+    """
+    if perm == (0, 1, 2) and signs == (1, 1, 1) \
+            and all(abs(t) < 1e-9 for t in translation):
+        return
+
+    def vec(v, translate=False):
+        out = [0.0, 0.0, 0.0]
+        for local_axis in range(3):
+            out[perm[local_axis]] = signs[local_axis] * float(v[local_axis])
+        if translate:
+            out = [out[i] + translation[i] for i in range(3)]
+        return [round(x, 3) for x in out]
+
+    for op in ops:
+        plane = op.get("sketch_plane")
+        if not isinstance(plane, dict):
+            continue
+        if len(plane.get("origin") or []) == 3:
+            plane["origin"] = vec(plane["origin"], translate=True)
+        if len(plane.get("normal") or []) == 3:
+            plane["normal"] = vec(plane["normal"])
+            n = plane["normal"]
+            plane["plane"] = ("YZ" if abs(n[0]) > 0.9 else
+                              "XZ" if abs(n[1]) > 0.9 else "XY")
+            plane["kind"] = "face"
+            plane["offset"] = 0.0
+        if len(plane.get("x_dir") or []) == 3:
+            plane["x_dir"] = vec(plane["x_dir"])
+    for feat in feats:
+        if len(feat.get("position_mm") or []) == 3:
+            feat["position_mm"] = vec(feat["position_mm"], translate=True)
+        if len(feat.get("orientation") or []) == 3:
+            feat["orientation"] = vec(feat["orientation"])
+
+
+def _profile_plane_frame(
+    perm: Tuple[int, int, int],
+    signs: Tuple[int, int, int],
+    base_axes: Tuple[int, int],
+    base_centre_local: Tuple[float, float, float],
+    thickness: float,
+    centred_normal: bool = False,
+) -> Tuple[str, Tuple[int, int], Tuple[float, float, float]]:
+    """cad_engine profile plane for a base face after re-axing.
+
+    base_axes are the local axes spanning the base profile polygon
+    (centred coordinates); the remaining local axis is its extrusion
+    normal.  Returns (plane, (u_local_axis, v_local_axis),
+    translation) where translation maps the local base centre onto
+    the cad_engine base solid centre (u/v centred; normal centred
+    for XY/YZ and plate_with_holes, [-thickness, 0] for custom XZ).
+    """
+    normal_local = next(a for a in range(3) if a not in base_axes)
+    drawing = {perm[a] for a in base_axes}
+    plane = next(name for name, axes in _PROFILE_PLANE_AXES.items()
+                 if {axes[0], axes[1]} == drawing)
+    u_axis, v_axis, normal_axis = _PROFILE_PLANE_AXES[plane]
+    u_local = next(a for a in base_axes if perm[a] == u_axis)
+    v_local = next(a for a in base_axes if perm[a] == v_axis)
+    cad_centre = [0.0, 0.0, 0.0]
+    if plane == "XZ" and not centred_normal:
+        cad_centre[normal_axis] = -thickness / 2.0
+    rotated_centre = [0.0, 0.0, 0.0]
+    for local_axis in range(3):
+        rotated_centre[perm[local_axis]] = \
+            signs[local_axis] * base_centre_local[local_axis]
+    translation = tuple(round(cad_centre[i] - rotated_centre[i], 3)
+                        for i in range(3))
+    return plane, (u_local, v_local), translation  # type: ignore[return-value]
+
+
+def _envelope_drawing_axes(
+    perm: Tuple[int, int, int],
+    extents_local: Tuple[float, float, float],
+) -> List[float]:
+    """Envelope extents in drawing (X, Y, Z) order."""
+    out = [0.0, 0.0, 0.0]
+    for local_axis in range(3):
+        out[perm[local_axis]] = round(float(extents_local[local_axis]), 3)
+    return out
+
+
 def _try_build_stepped_wing_plate(
     view: Dict[str, Any],
     profile: Dict[str, Any],
@@ -4406,26 +7768,24 @@ def _try_build_stepped_wing_plate(
                     List[str]]]:
     """Raised-boss plate with counterbored open wing slots.
 
-    Evidence required: boss profile spans the top-view height with
-    wings both sides; >=2 counterbored open slots from nested line
-    pairs; a DEEP counterbore-slot depth callout; and a stepped front
-    elevation as wide as the footprint whose boss span matches the
-    boss profile.  Anything less returns None (generic plate path).
+    Evidence required: a stepped front elevation as wide as the
+    footprint (3 levels: base wing level + raised boss span with
+    wings both sides); the boss span corroborated in the top view
+    (either the extracted profile IS the boss face, or the profile
+    is the full footprint and boss edge lines span the top-view
+    height at the elevation's boss span); >=2 counterbored open
+    slots from nested line pairs, at least one per wing; and a DEEP
+    counterbore-slot depth callout.  Base/total heights come from
+    the elevation levels snapped to linear dims — the caller's
+    thickness may evidence either the base level or the total
+    (front-extent) level, but must match one of them.  Anything
+    less returns None (generic plate path).
     """
     view_w = view["w"] * mm_per_pt
     view_h = view["h"] * mm_per_pt
     ox, oy = profile["origin"]
-    if ox < 7.0 or view_w - (ox + profile["length"]) < 7.0:
-        return None
     if abs(profile["width"] - view_h) > 1.0 or abs(oy) > 1.0:
         return None
-    slots = _counterbored_open_slots(profile, view_w)
-    if len(slots) < 2:
-        return None
-    depth_ev = _slot_counterbore_depth(parsed, base_thickness)
-    if depth_ev is None:
-        return None
-    cb_depth, cb_evidence = depth_ev
     front = views_by_type.get("front")
     if front is None:
         return None
@@ -4437,12 +7797,35 @@ def _try_build_stepped_wing_plate(
     levels = sorted({round(y, 3) for _, y in fpoly})
     if len(levels) != 3:
         return None
-    base_level, total_level = levels[1], levels[2]
-    boss_xs = [x for x, y in fpoly if abs(y - total_level) <= 0.3]
-    if not boss_xs or abs(min(boss_xs) - ox) > 1.0 \
-            or abs(max(boss_xs) - (ox + profile["length"])) > 1.0:
+    base_rel = levels[1] - levels[0]
+    total_rel = levels[2] - levels[0]
+    boss_xs = [x for x, y in fpoly if abs(y - levels[2]) <= 0.3]
+    if not boss_xs:
         return None
-    if abs(base_level - base_thickness) > 0.35:
+    bx0, bx1 = min(boss_xs), max(boss_xs)
+    if bx0 < 7.0 or view_w - bx1 < 7.0 or bx1 - bx0 < 7.0:
+        return None
+    # Boss span corroboration in the top view, two extraction shapes.
+    if abs(bx0 - ox) <= 1.0 \
+            and abs(bx1 - (ox + profile["length"])) <= 1.0:
+        boss_ox, boss_len_raw = ox, profile["length"]
+    elif abs(ox) <= 1.0 and abs(profile["length"] - view_w) <= 1.0:
+        # Footprint profile: boss edge lines must span (nearly) the
+        # full top-view height at both elevation boss-span edges.
+        def _boss_edge(x_edge: float) -> bool:
+            return any(
+                abs(x1 - x2) <= 0.25 and abs(0.5 * (x1 + x2) - x_edge) <= 1.0
+                and abs(y2 - y1) >= 0.8 * profile["width"]
+                for x1, y1, x2, y2 in profile.get("raw_segs") or [])
+        if not (_boss_edge(bx0) and _boss_edge(bx1)):
+            return None
+        boss_ox, boss_len_raw = bx0, bx1 - bx0
+    else:
+        return None
+    boss_profile = {**profile, "origin": (boss_ox, oy),
+                    "length": boss_len_raw}
+    slots = _counterbored_open_slots(boss_profile, view_w)
+    if len(slots) < 2 or {s["side"] for s in slots} != {-1, 1}:
         return None
 
     def snap(value: float, tol: float = 0.3) -> float:
@@ -4454,12 +7837,25 @@ def _try_build_stepped_wing_plate(
 
     length = snap(view_w)
     width = snap(profile["width"])
-    boss_len = snap(profile["length"])
+    boss_len = snap(boss_len_raw)
     boss_wid = snap(profile["width"])
-    total_h = snap(total_level)
+    total_h = snap(total_rel)
+    base_snapped = snap(base_rel)
+    # Caller thickness must evidence the base or the total level;
+    # the modeled base is the elevation's base level either way.
+    if min(abs(base_thickness - base_rel),
+           abs(base_thickness - base_snapped),
+           abs(base_thickness - total_rel),
+           abs(base_thickness - total_h)) > 0.35:
+        return None
+    base_thickness = base_snapped
     boss_h = round(total_h - base_thickness, 3)
     if boss_h <= 0.5:
         return None
+    depth_ev = _slot_counterbore_depth(parsed, base_thickness)
+    if depth_ev is None:
+        return None
+    cb_depth, cb_evidence = depth_ev
     sx = length / view_w
     sy = width / profile["width"]
     # Corner chamfer leg from diagonal boundary segments.
@@ -4486,7 +7882,7 @@ def _try_build_stepped_wing_plate(
                    "boss_length_mm": boss_len, "boss_width_mm": boss_wid,
                    "boss_height_mm": boss_h},
     }]
-    boss_cx = (ox + profile["length"] / 2.0) * sx - length / 2.0
+    boss_cx = (boss_ox + boss_len_raw / 2.0) * sx - length / 2.0
     ops.append({
         "id": "boss_1", "name": f"Boss {boss_len:g}×{boss_wid:g} mm",
         "op_type": "extrude_boss",
@@ -4609,6 +8005,161 @@ def _try_build_stepped_wing_plate(
     return (spec, features_meta), notes
 
 
+def _apply_bound_hole_spacings(
+    holes: List[Dict[str, Any]],
+    bound: List[Dict[str, Any]],
+    poly: List[Tuple[float, float]],
+    notes: List[str],
+) -> List[Dict[str, Any]]:
+    """Place face holes at dimensioned spacings from bound ±tol dims.
+
+    Catalog sheets are often drawn anisotropically / not to scale:
+    the drawn hole spacing can sit outside the printed tolerance
+    band while the dimension label is authoritative.  A bound
+    tolerance dimension is applied only when it uniquely identifies
+    one pair of hole coordinate groups on one face axis (best
+    residual within max(0.75 mm, 3x tolerance) and 1.5% of value,
+    next distinct group pair at least 0.25 mm worse).  Group shifts
+    solve all applied constraints on the axis exactly, anchored to
+    the hole-count-weighted centroid (no absolute position is
+    invented).  Ambiguous or inconsistent constraints whose drawn
+    spacing lies outside the stated band block with a precise
+    question instead of being silently consumed by value matching.
+    Returns the applied spacing records (evidence for feature_graph).
+    """
+    applied: List[Dict[str, Any]] = []
+    if len(holes) < 2:
+        return applied
+    tol_dims = []
+    for rec in bound or []:
+        if rec.get("kind") != "tolerance_dimension":
+            continue
+        val, tol = rec.get("value_mm"), rec.get("tolerance")
+        if isinstance(val, (int, float)) and isinstance(tol, (int, float)) \
+                and float(val) > 0 and float(tol) > 0:
+            tol_dims.append((float(val), float(tol), str(rec.get("text") or "")))
+    if not tol_dims:
+        return applied
+    for axis, key in ((0, "cx"), (1, "cy")):
+        # Coordinate groups on this axis (a hole column/row shares one
+        # coordinate; the spacing constraint moves the whole group).
+        groups: List[Dict[str, Any]] = []
+        for hi, h in enumerate(holes):
+            grp = next((g for g in groups
+                        if abs(g["coord"] - h[key]) <= 0.4), None)
+            if grp is None:
+                grp = {"coord": h[key], "holes": []}
+                groups.append(grp)
+            grp["holes"].append(hi)
+        if len(groups) < 2:
+            continue
+        constraints = []
+        for val, tol, text in tol_dims:
+            cands = []
+            for i in range(len(groups)):
+                for j in range(i + 1, len(groups)):
+                    spacing = abs(groups[j]["coord"] - groups[i]["coord"])
+                    resid = spacing - val
+                    if abs(resid) <= max(0.75, 3.0 * tol) \
+                            and abs(resid) <= 0.015 * val:
+                        cands.append((abs(resid), i, j, spacing))
+            if not cands:
+                continue
+            cands.sort()
+            best = cands[0]
+            if len(cands) > 1 and cands[1][0] <= best[0] + 0.25:
+                if best[0] > tol:
+                    notes.append(
+                        f"Hole spacing dimension '{text}' ({val:g}±{tol:g} mm) "
+                        f"matches multiple drawn hole spacings on the "
+                        f"{'x' if axis == 0 else 'y'} axis and the modeled "
+                        f"spacing {best[3]:g} mm lies outside the stated "
+                        "tolerance band — confirm which hole pair it "
+                        "dimensions before VERIFIED.")
+                continue
+            _, i, j, spacing = best
+            lo, hi_g = (i, j) if groups[i]["coord"] <= groups[j]["coord"] \
+                else (j, i)
+            constraints.append({"lo": lo, "hi": hi_g, "value": val,
+                                "tol": tol, "text": text,
+                                "drawn": round(spacing, 3)})
+        if not constraints:
+            continue
+        # Solve group shifts: shift_hi - shift_lo = value - drawn,
+        # weighted-centroid anchor sum(count_g * shift_g) = 0 over
+        # involved groups.  Normal equations, Gaussian elimination.
+        involved = sorted({c["lo"] for c in constraints}
+                          | {c["hi"] for c in constraints})
+        idx = {g: k for k, g in enumerate(involved)}
+        n = len(involved)
+        rows = []
+        for c in constraints:
+            row = [0.0] * n
+            row[idx[c["hi"]]] = 1.0
+            row[idx[c["lo"]]] = -1.0
+            rows.append((row, c["value"] - c["drawn"]))
+        anchor = [float(len(groups[g]["holes"])) for g in involved]
+        rows.append((anchor, 0.0))
+        # Least squares via normal equations (anchor weighted heavily
+        # only through its hole counts; constraints are exact when
+        # consistent, checked below).
+        ata = [[sum(r[0][a] * r[0][b] for r in rows) for b in range(n)]
+               for a in range(n)]
+        atb = [sum(r[0][a] * r[1] for r in rows) for a in range(n)]
+        # Gaussian elimination with partial pivoting.
+        aug = [ata[a] + [atb[a]] for a in range(n)]
+        singular = False
+        for col in range(n):
+            piv = max(range(col, n), key=lambda r: abs(aug[r][col]))
+            if abs(aug[piv][col]) < 1e-9:
+                singular = True
+                break
+            aug[col], aug[piv] = aug[piv], aug[col]
+            for r in range(n):
+                if r != col and abs(aug[r][col]) > 1e-12:
+                    factor = aug[r][col] / aug[col][col]
+                    aug[r] = [v - factor * aug[col][k]
+                              for k, v in enumerate(aug[r])]
+        if singular:
+            continue
+        shifts = {involved[a]: aug[a][n] / aug[a][a] for a in range(n)}
+        # Consistency: every constraint met within 0.05 mm, shifts
+        # are scale corrections (<= 1 mm), holes stay in profile.
+        if any(abs((shifts[c["hi"]] - shifts[c["lo"]])
+                   - (c["value"] - c["drawn"])) > 0.05
+               for c in constraints) \
+                or any(abs(s) > 1.0 for s in shifts.values()):
+            for c in constraints:
+                if abs(c["drawn"] - c["value"]) > c["tol"]:
+                    notes.append(
+                        f"Hole spacing dimension '{c['text']}' "
+                        f"({c['value']:g}±{c['tol']:g} mm) is inconsistent "
+                        f"with the other dimensioned hole spacings "
+                        f"(drawn spacing {c['drawn']:g} mm outside the "
+                        "stated band) — confirm hole positions before "
+                        "VERIFIED.")
+            continue
+        moved = []
+        for g, shift in shifts.items():
+            for hi in groups[g]["holes"]:
+                new = dict(holes[hi])
+                new[key] = round(holes[hi][key] + shift, 3)
+                moved.append((hi, new))
+        if any(not _point_in_polygon(
+                (new["cx"], new["cy"]), poly, tol=0.3)
+               for _, new in moved):
+            continue
+        for hi, new in moved:
+            holes[hi][key] = new[key]
+            holes[hi]["position_source"] = "bound_spacing_dimension"
+        for c in constraints:
+            applied.append({
+                "text": c["text"], "axis": "x" if axis == 0 else "y",
+                "spacing_mm": c["value"], "tolerance_mm": c["tol"],
+                "drawn_spacing_mm": c["drawn"]})
+    return applied
+
+
 def _try_build_generic_plate(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -4633,25 +8184,43 @@ def _try_build_generic_plate(
                 f"Generic plate: {profile_type} view outer profile could not be "
                 "closed from segmented geometry — profile not determined.")
             continue
-        if _profile_long_diagonal_frac(profile) > 0.25:
+        # A segmenter-flagged plan profile (not isometric-suspect) is a
+        # real plate face even when its outline is diagonal-dominated
+        # (torque-arm / lever plan shapes); the diagonal-fraction
+        # rejection only guards unflagged isometric/detail views.
+        _diag_limit = 0.65 if (view.get("plan_profile_likely")
+                               and not view.get("isometric_suspect")) else 0.25
+        if _profile_long_diagonal_frac(profile) > _diag_limit:
             reasons.append(
                 f"Generic plate: {profile_type} view profile is dominated by "
                 "long diagonal edges (isometric/detail view, not a plate face).")
             continue
         notes: List[str] = []
+        _snap_circular_profile_to_leader(profile, leaders)
         holes = _assign_profile_circles(
             profile, leaders, profile_type, notes, note_counterbore=False,
             evidence_texts=tuple(
                 str(r.get("text") if isinstance(r, dict) else r)
-                for r in (parsed.get("remaining_callouts") or [])))
+                for r in (parsed.get("remaining_callouts") or [])),
+            snap_values=tuple(
+                float(b["value_mm"]) for b in (parsed.get("_bound_callouts") or [])
+                if isinstance(b.get("value_mm"), (int, float))),
+            thin_segs=_thin_segs_in_view(view, parsed, mm_per_pt),
+            pcd_values=_bound_pcd_values(parsed))
         slots = []
-        for sl in _detect_slots_both_orientations(view, mm_per_pt):
+        for sl in _detect_slots_with_thin(view, parsed, mm_per_pt):
             cx = sl["cx"] - profile["origin"][0]
             cy = sl["cy"] - profile["origin"][1]
             cand = {**sl, "cx": round(cx, 3), "cy": round(cy, 3)}
             if _valid_interior_slot(cand, profile):
                 slots.append(cand)
         loops = []
+        # Hex-socket fastener depictions / hole-outline loops around
+        # modeled holes are assigned geometry, not unknown bosses:
+        # collected here and reported as one precise question (the
+        # counterbore/countersink depth and through diameter under a
+        # depicted fastener head are not dimensioned by the loop).
+        hex_socket_holes: List[Dict[str, Any]] = []
         for lp in profile["loops"]:
             lxs = [p[0] for p in lp["polygon"]]
             lys = [p[1] for p in lp["polygon"]]
@@ -4669,9 +8238,42 @@ def _try_build_generic_plate(
                     slots.remove(sl)
                     slot_like = True
                     break
+            _host = next((h for h in holes
+                          if math.hypot(h["cx"] - lcx, h["cy"] - lcy) <= 0.6),
+                         None)
+            if _host is not None:
+                _hd = max(_host["dias"])
+                # Loop tracing the hole circle itself (tessellation
+                # face): explained by the modeled hole.
+                if 0.8 * _hd <= max(lw, lh) <= 1.02 * _hd \
+                        and lp["area"] >= 0.65 * math.pi / 4.0 * _hd * _hd:
+                    continue
+                # Regular hexagon inside the host circles: hex socket
+                # of a depicted fastener head.
+                _pts = lp["polygon"]
+                if len(_pts) == 6 and max(lw, lh) < _hd:
+                    _sides = [math.hypot(_pts[i][0] - _pts[i - 1][0],
+                                         _pts[i][1] - _pts[i - 1][1])
+                              for i in range(6)]
+                    if min(_sides) > 0.7 * max(_sides):
+                        _host["hex_socket_mm"] = round(max(lw, lh), 3)
+                        hex_socket_holes.append(_host)
+                        continue
             if any(min(lxs) - 0.5 <= h["cx"] <= max(lxs) + 0.5
                    and min(lys) - 0.5 <= h["cy"] <= max(lys) + 0.5
                    and max(lw, lh) < 3.0 * max(h["dias"]) for h in holes):
+                # Counterbore outline loop merged with the pitch-
+                # circle centreline: minor extent equals a modeled
+                # concentric diameter of the host hole.
+                _cb_host = next(
+                    (h for h in holes if len(h["dias"]) >= 2
+                     and math.hypot(h["cx"] - lcx, h["cy"] - lcy)
+                     <= max(lw, lh) / 2.0
+                     and any(abs(min(lw, lh) - d)
+                             <= max(1.0, 0.1 * d)
+                             for d in h["dias"])), None)
+                if _cb_host is not None:
+                    continue
                 notes.append(
                     f"Interior loop {lw:g}×{lh:g} mm around hole at "
                     f"({lcx:g}, {lcy:g}) mm (boss/counterbore outline?) not modeled.")
@@ -4699,6 +8301,16 @@ def _try_build_generic_plate(
                              if math.hypot(sl["cx"] - nsl["cx"],
                                            sl["cy"] - nsl["cy"]) > 2.0]
                     slots.append(nsl)
+        if hex_socket_holes:
+            _hdias = sorted({d for h in hex_socket_holes for d in h["dias"]})
+            _sock = hex_socket_holes[0]["hex_socket_mm"]
+            notes.append(
+                f"{len(hex_socket_holes)} hex-socket fastener depiction(s) "
+                f"(socket {_sock:g} mm across corners) inside "
+                f"Ø{', Ø'.join(f'{d:g}' for d in _hdias)} mm circle(s) — "
+                "counterbore/countersink depth and through-hole diameter "
+                "under the fastener head not dimensioned; confirm before "
+                "VERIFIED.")
         measures: List[float] = [profile["length"], profile["width"]]
         vx = sorted({p[0] for p in profile["polygon"]})
         vy = sorted({p[1] for p in profile["polygon"]})
@@ -4716,13 +8328,73 @@ def _try_build_generic_plate(
                          min(p[1] for p in lp["polygon"])]
         thickness, evidence = _generic_plate_thickness(
             profile_type, profile, views_by_type, parsed, mm_per_pt, measures)
+        if thickness is not None and evidence.startswith("stepped companion"):
+            _shank_explained = False
+            if hex_socket_holes:
+                for _vt, _cv in views_by_type.items():
+                    if _vt == profile_type or _vt not in ("top", "front", "side", "section"):
+                        continue
+                    _cp = _extract_view_profile(_cv, mm_per_pt)
+                    if _cp is None:
+                        continue
+                    for _shared, _rows in (
+                            (_cp["width"], [h["cy"] for h in hex_socket_holes]),
+                            (_cp["length"], [h["cx"] for h in hex_socket_holes])):
+                        _plate_shared = profile["width"] if _rows is not None and _shared == _cp["width"] else profile["length"]
+                        if abs(_shared - _plate_shared) > max(1.5, _plate_shared * 0.03):
+                            continue
+                        _axis = 1 if _shared == _cp["width"] else 0
+                        _thick_axis = 1 - _axis
+                        # Protrusion bands: polygon edges crossing the
+                        # plate-face level bound each protrusion; pair
+                        # the crossing coordinates along the shared axis.
+                        _poly = _cp["polygon"]
+                        _coords = sorted(
+                            _poly[i][_axis] for i in range(len(_poly))
+                            if (_poly[i][_thick_axis] > thickness + 0.5)
+                            != (_poly[i - 1][_thick_axis] > thickness + 0.5))
+                        _bands = [[_coords[i], _coords[i + 1]]
+                                  for i in range(0, len(_coords) - 1, 2)]
+                        if _bands and all(
+                                any(abs(0.5 * (a + b) - r) <= 1.0
+                                    for a, b in _bands)
+                                for r in set(round(r, 1) for r in _rows)):
+                            _shank_explained = True
+            if not _shank_explained:
+                notes.append(
+                    f"Plate thickness {thickness:g} mm from {evidence}; "
+                    "companion elevation step/protrusion geometry beyond "
+                    "the plate face is not modeled — confirm step geometry "
+                    "before VERIFIED.")
+        thickness_undetermined = False
         if thickness is None:
-            reasons.append(evidence)
-            # A face profile with undetermined thickness is the specific
-            # blocker; trying another face would invent a different part.
-            if profile_type == "top":
-                break
-            continue
+            # Single-view plate: face profile + evidenced holes are
+            # determined, thickness is not.  Build the face at a
+            # disclosed placeholder thickness with one precise
+            # question (never VERIFIED) instead of no solid at all.
+            _extents_dimmed = all(
+                any(abs(float(d["value_mm"]) - ext) <= max(0.3, ext * 0.01)
+                    for d in (parsed.get("linear_dims") or []))
+                for ext in (profile["length"], profile["width"]))
+            if len(views_by_type) == 1 and holes and _extents_dimmed \
+                    and profile["area"] >= 0.85 * profile["length"] \
+                    * profile["width"]:
+                thickness = 1.0
+                thickness_undetermined = True
+                evidence = "undetermined (single view)"
+                notes.append(
+                    f"Plate thickness not determined: single {profile_type} "
+                    f"view ({profile['length']:g}×{profile['width']:g} mm face, "
+                    f"{len(holes)} hole(s) modeled) with no elevation or "
+                    "stock callout — confirm plate thickness before "
+                    "VERIFIED (solid shown at 1.0 mm placeholder).")
+            else:
+                reasons.append(evidence)
+                # A face profile with undetermined thickness is the specific
+                # blocker; trying another face would invent a different part.
+                if profile_type == "top":
+                    break
+                continue
         # Stepped wing plate: extracted profile is a raised central
         # boss spanning the view height, with counterbored open slots
         # in the wings on both sides and a stepped front elevation
@@ -4735,16 +8407,42 @@ def _try_build_generic_plate(
             if stepped is not None:
                 return stepped
         # Snap face extents to overall linear dims (labels authoritative
-        # within 1%); scale profile/centres proportionally per axis.
+        # within 1%, or the largest dim on that axis/view within 3%
+        # below the extent — profile extraction can include centre/
+        # extension overshoot lines beyond the part edge); scale
+        # profile/centres proportionally per axis.
         length, width = profile["length"], profile["width"]
         for axis, extent, is_x in (("H", length, True), ("V", width, False)):
-            cands = [float(d["value_mm"]) for d in (parsed.get("linear_dims") or [])
-                     if d.get("view_type") == profile_type and d.get("axis") == axis
-                     and abs(float(d["value_mm"]) - extent) <= max(0.3, extent * 0.01)]
+            _axis_dims = [float(d["value_mm"])
+                          for d in (parsed.get("linear_dims") or [])
+                          if d.get("view_type") == profile_type
+                          and d.get("axis") == axis]
+            _overall = max(_axis_dims) if _axis_dims else None
+            cands = [v for v in _axis_dims
+                     if abs(v - extent) <= max(0.3, extent * 0.01)
+                     or (v == _overall
+                         and 0 < extent - v <= extent * 0.03)]
+            if not cands:
+                # Bound overall dimension (catalog sheets with no
+                # arrowed linear dims): snap only when the value is
+                # extent-like and matches no other face measure, so a
+                # hole-spacing dimension cannot masquerade as overall.
+                _other_measures = (
+                    [h["cx"] for h in holes] + [h["cy"] for h in holes]
+                    + [abs(a["cx"] - b["cx"]) for a in holes for b in holes]
+                    + [abs(a["cy"] - b["cy"]) for a in holes for b in holes]
+                    + [sl["cx"] for sl in slots] + [sl["cy"] for sl in slots])
+                cands = [float(b["value_mm"])
+                         for b in (parsed.get("_bound_callouts") or [])
+                         if isinstance(b.get("value_mm"), (int, float))
+                         and abs(float(b["value_mm"]) - extent)
+                         <= max(0.3, extent * 0.015)
+                         and not any(abs(float(b["value_mm"]) - m) <= 0.15
+                                     for m in _other_measures)]
             if not cands:
                 continue
             snapped = round(min(cands, key=lambda v: abs(v - extent)), 3)
-            if abs(snapped - extent) <= 0.05:
+            if abs(snapped - extent) <= 0.001:
                 continue
             factor = snapped / extent
             if is_x:
@@ -4769,6 +8467,35 @@ def _try_build_generic_plate(
                     lp["cy"] = round(lp["cy"] * factor, 3)
                     lp["h"] = round(lp["h"] * factor, 3)
                 width = snapped
+        # Dimensioned hole spacings override anisotropic drawn
+        # positions (bound ±tol dims, uniquely identified groups).
+        hole_spacings = _apply_bound_hole_spacings(
+            holes, parsed.get("_bound_callouts") or [],
+            profile["polygon"], notes)
+        # Integrity: a drawn face circle inside the profile that no
+        # modeled hole accounts for blocks — never PARTIALLY/VERIFIED
+        # with missing=[] while face holes are unmodeled.
+        for c in profile.get("circles") or []:
+            ccx = c["cx"] - profile["origin"][0]
+            ccy = c["cy"] - profile["origin"][1]
+            # Account for extent-snap scaling of hole centres.
+            ccx *= length / profile["length"] if profile["length"] else 1.0
+            ccy *= width / profile["width"] if profile["width"] else 1.0
+            if c["diameter"] < 0.8 \
+                    or c["diameter"] > min(length, width) * 1.02:
+                continue
+            if not _point_in_polygon((ccx, ccy), profile["polygon"],
+                                     tol=0.3):
+                continue
+            if any(math.hypot(h["cx"] - ccx, h["cy"] - ccy) <= 0.6
+                   for h in holes):
+                continue
+            note = (f"Drawn {profile_type}-view face circle "
+                    f"Ø{c['diameter']:g} mm at ({ccx:g}, {ccy:g}) mm is "
+                    "not modeled as a hole — confirm hole diameter/"
+                    "position before VERIFIED.")
+            if note not in notes:
+                notes.append(note)
         poly = profile["polygon"]
         area = abs(_poly_signed_area(poly))
         fillet_leaders = [lc for lc in leaders if lc["kind"] == "fillet_radius"]
@@ -4888,42 +8615,320 @@ def _try_build_generic_plate(
                 f"Fillet radius callout(s) {desc} not modeled as exact "
                 "fillets — profile polygon extracted from geometry; "
                 "confirm corner treatment.")
-        # Counterbore/step depth: modeled only with companion step
+        # Counterbore depth: modeled only with companion step
         # geometry or an explicit counterbore depth callout; else
         # block.  Identical counterbores group into one blocker.
+        # Pattern callouts ("4-For M10 ... (Counterbore Depth 11)")
+        # assign per pitch-circle pattern: quantity must match the
+        # pattern count and screw-size ordering must match P.C.D.
+        # ordering (larger screw on the larger pitch circle);
+        # anything ambiguous keeps blocking precisely.
+        _cb_callouts = []
+        for _rec in parsed.get("remaining_callouts") or []:
+            _txt = str(_rec.get("text") if isinstance(_rec, dict)
+                       else _rec)
+            _m = _re.search(
+                r"(\d+)\s*[-x×]?\s*(?:for\s+)?M(\d+(?:\.\d+)?)\b"
+                r".*?counterbore\s*depth\s*(\d+(?:\.\d+)?)",
+                _txt, _re.IGNORECASE)
+            if _m:
+                _cb_callouts.append({
+                    "quantity": int(_m.group(1)),
+                    "major_mm": float(_m.group(2)),
+                    "depth_mm": float(_m.group(3)),
+                    "text": _txt})
+        _cb_patterns: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+        for _h in holes:
+            if _blocking_concentric_dias(_h) \
+                    and not _h.get("thread_depiction"):
+                _key = (tuple(_h["dias"]), _h.get("pcd_mm"))
+                _cb_patterns.setdefault(_key, []).append(_h)
+        _cb_depth_by_hole: Dict[int, Tuple[float, str, Dict[str, Any]]] = {}
+        _cb_assigned_callouts: List[Dict[str, Any]] = []
+        if _cb_callouts and len(_cb_callouts) == len(_cb_patterns):
+            _pats = sorted(_cb_patterns.items(),
+                           key=lambda kv: (kv[0][1] or 0.0))
+            _calls = sorted(_cb_callouts,
+                            key=lambda c: c["major_mm"])
+            _ok = all(
+                len(grp) == call["quantity"]
+                and 0.5 < call["depth_mm"] < thickness - 0.3
+                for (_key, grp), call in zip(_pats, _calls))
+            if len(_pats) > 1:
+                _ok = _ok and all(
+                    (_pats[i][0][1] or 0.0) < (_pats[i + 1][0][1] or 0.0)
+                    and _calls[i]["major_mm"] < _calls[i + 1]["major_mm"]
+                    for i in range(len(_pats) - 1))
+            if _ok:
+                for (_key, grp), call in zip(_pats, _calls):
+                    _cb_assigned_callouts.append(call)
+                    for _h in grp:
+                        _cb_depth_by_hole[id(_h)] = (
+                            call["depth_mm"],
+                            (f"counterbore pattern callout "
+                             f"'{call['text']}' assigned to the "
+                             f"P.C.D. {_key[1]:g} mm pattern "
+                             f"({len(grp)} holes, quantity and "
+                             "screw-size/P.C.D. ordering match)"),
+                            call)
         cb_blocked: Dict[Tuple[float, float], List[Dict[str, Any]]] = {}
         for h in holes:
-            if len(h.get("dias") or []) <= 1 or h.get("thread_depiction"):
+            # Only blocks_verified concentric circles (unknown
+            # counterbore/step) enter counterbore handling; pitch-
+            # circle / outer-diameter circles are not counterbores.
+            _blocking_dias = _blocking_concentric_dias(h)
+            if not _blocking_dias or h.get("thread_depiction") \
+                    or h.get("hex_socket_mm"):
                 continue
-            evidence = _counterbore_depth_evidence(
-                h, profile_type, views_by_type, parsed, mm_per_pt, thickness)
-            if evidence is not None:
-                depth, src = evidence
-                h["counterbore"] = {
-                    "diameter": h["dias"][1], "depth": depth,
-                    "evidence": src,
-                }
+            h = {**h, "dias": [h["dias"][0]] + _blocking_dias}
+            _pattern_depth = _cb_depth_by_hole.get(id(h)) \
+                or next((v for _orig in holes
+                         if _orig["cx"] == h["cx"]
+                         and _orig["cy"] == h["cy"]
+                         for v in [_cb_depth_by_hole.get(id(_orig))]
+                         if v), None)
+            cb_evidence = (_pattern_depth[0], _pattern_depth[1]) \
+                if _pattern_depth else _counterbore_depth_evidence(
+                    h, profile_type, views_by_type, parsed, mm_per_pt,
+                    thickness)
+            if cb_evidence is not None:
+                depth, src = cb_evidence
+                for _orig in holes:
+                    if _orig["cx"] == h["cx"] and _orig["cy"] == h["cy"]:
+                        _orig["counterbore"] = {
+                            "diameter": h["dias"][1], "depth": depth,
+                            "evidence": src,
+                        }
             else:
                 key = (round(h["dias"][0], 1), round(h["dias"][1], 1))
                 cb_blocked.setdefault(key, []).append(h)
         for (hole_d, cb_d), group in cb_blocked.items():
             if len(group) == 1:
                 h = group[0]
-                notes.append(
-                    f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in h['dias'][1:])} mm "
-                    f"around hole Ø{h['dias'][0]:g} mm at ({h['cx']:g}, {h['cy']:g}) mm indicate a "
-                    "counterbore/step whose depth is not determined — confirm before VERIFIED.")
+                _steps = _section_bore_steps(
+                    h, profile_type, views_by_type, mm_per_pt, thickness,
+                    list(h["dias"][1:]), length, width)
+                if _steps:
+                    h["section_steps"] = _steps
+                    _desc = "; ".join(
+                        f"Ø{s['diameter_mm']:g} mm step depth "
+                        f"{s['depth_mm']:g} mm ({s['evidence']})"
+                        for s in _steps)
+                    notes.append(
+                        f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in h['dias'][1:])} mm "
+                        f"around hole Ø{h['dias'][0]:g} mm at ({h['cx']:g}, {h['cy']:g}) mm: "
+                        f"{_desc} — step depth determined by the section "
+                        "elevation, but which plate face it opens on is "
+                        "not determined; confirm face side before VERIFIED.")
+                else:
+                    notes.append(
+                        f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in h['dias'][1:])} mm "
+                        f"around hole Ø{h['dias'][0]:g} mm at ({h['cx']:g}, {h['cy']:g}) mm indicate a "
+                        "counterbore/step whose depth is not determined — confirm before VERIFIED.")
             else:
                 notes.append(
                     f"{len(group)} identical counterbore(s) Ø{cb_d:g} mm "
                     f"around hole Ø{hole_d:g} mm — counterbore depth "
                     "not determined by callout or companion elevation; "
                     "confirm depth before VERIFIED.")
+        bound_recs = parsed.get("_bound_callouts") or []
+        thread_recs = []
+        for rec in bound_recs:
+            if rec.get("kind") == "thread_callout":
+                pt = _parse_thread_callout(rec)
+                if pt and pt["designation"] not in [t["designation"] for t in thread_recs]:
+                    thread_recs.append(pt)
+        spacing_angles = []
         for lc in leaders:
-            if lc["kind"] == "chamfer":
+            if lc["kind"] != "chamfer":
+                continue
+            ang = lc.get("angle_deg")
+            if isinstance(ang, (int, float)) and float(ang) >= 60.0:
+                # An obtuse "chamfer" angle is an angular spacing /
+                # position callout, not an edge-break size.
+                spacing_angles.append((lc, float(ang)))
+                continue
+            notes.append(
+                f"Chamfer callout '{lc.get('raw_text')}' not modeled by the "
+                "generic plate builder — confirm edge treatment.")
+        thread_questions: List[str] = []
+        hole_dias_all = [h["diameter"] for h in holes]
+        _hardware_text = " ".join(
+            str(r.get("text") if isinstance(r, dict) else r)
+            for r in (parsed.get("remaining_callouts") or [])).upper()
+        for pt in thread_recs:
+            if hex_socket_holes and ("CAP SCREW" in _hardware_text
+                                     or "HARDWARE" in _hardware_text):
+                continue  # mating fastener, covered by hex-socket question
+            lo = (pt["tap_drill_mm"] - 0.4 if pt.get("tap_drill_mm") is not None
+                  else pt["major_mm"] - 0.15)
+            matched = [d for d in hole_dias_all
+                       if lo <= d <= pt["major_mm"] + 0.4]
+            if len(matched) >= pt["quantity"]:
+                continue
+            thread_questions.append(pt["designation"])
+            _cb_call = next(
+                (c for c in _cb_assigned_callouts
+                 if abs(c["major_mm"] - pt["major_mm"]) <= 0.01
+                 and c["quantity"] == pt["quantity"]), None)
+            if _cb_call is not None:
+                # Searched-evidence citation: companion elevation
+                # segments checked for paired thread wall lines at
+                # the projected pattern-hole centres.  Undetermined
+                # stays a precise question; no depth is guessed.
+                _thread_ev = ""
+                try:
+                    from app.services.cad_verifier import (
+                        thread_depth_evidence as _thread_depth_ev)
+                    _grp = [h for h in holes
+                            if (h.get("counterbore") or {}).get(
+                                "depth") == _cb_call["depth_mm"]]
+                    for _vt, _v in views_by_type.items():
+                        if _vt == profile_type or _vt not in (
+                                "front", "side", "section", "top"):
+                            continue
+                        _vw = _v["w"] * mm_per_pt
+                        _vh = _v["h"] * mm_per_pt
+                        _raw = _view_segs_mm(_v, mm_per_pt)
+                        if abs(_vh - thickness) <= 1.0 and (
+                                abs(_vw - length) <= 2.0
+                                or abs(_vw - width) <= 2.0):
+                            _esegs = [(sg[1], sg[0] - _vw / 2.0,
+                                       sg[3], sg[2] - _vw / 2.0)
+                                      for sg in _raw]
+                            _centres = sorted({
+                                round(h["cx"] - length / 2.0, 3)
+                                for h in _grp}) or [0.0]
+                        elif abs(_vw - thickness) <= 1.0 and (
+                                abs(_vh - length) <= 2.0
+                                or abs(_vh - width) <= 2.0):
+                            _esegs = [(sg[0], sg[1] - _vh / 2.0,
+                                       sg[2], sg[3] - _vh / 2.0)
+                                      for sg in _raw]
+                            _centres = sorted({
+                                round(h["cy"] - width / 2.0, 3)
+                                for h in _grp}) or [0.0]
+                        else:
+                            continue
+                        _ev = _thread_depth_ev(
+                            _esegs, pt["major_mm"], thickness,
+                            _centres,
+                            tap_mm=pt.get("tap_drill_mm"))
+                        if _ev.get("depth_determined"):
+                            _thread_ev = (
+                                f"; companion {_vt} elevation "
+                                f"depicts {_ev['evidence']}")
+                        else:
+                            _thread_ev = (
+                                f"; searched companion {_vt} "
+                                f"elevation: {_ev['evidence']}")
+                        break
+                except Exception:
+                    _thread_ev = ""
                 notes.append(
-                    f"Chamfer callout '{lc.get('raw_text')}' not modeled by the "
-                    "generic plate builder — confirm edge treatment.")
+                    f"{pt['quantity']}x M{pt['major_mm']:g} "
+                    "counterbored clearance hole(s) modeled with "
+                    f"counterbore depth {_cb_call['depth_mm']:g} mm "
+                    f"from callout '{_cb_call['text']}'; the "
+                    f"M{pt['major_mm']:g} thread depth/engagement "
+                    "is not dimensioned"
+                    + _thread_ev
+                    + " — confirm thread depth "
+                    "before VERIFIED; no standard depth has been "
+                    "guessed.")
+                continue
+            spacing = next((ang for _lc, ang in spacing_angles
+                            if abs(ang * pt["quantity"] - 360.0) <= 1.0), None)
+            if spacing is not None:
+                spacing_angles = [(lc, a) for lc, a in spacing_angles
+                                  if a != spacing]
+                notes.append(
+                    f"{pt['quantity']}x thread {pt['designation']} at "
+                    f"{spacing:g}° angular spacing not modeled — confirm "
+                    "threaded hole angular positions and depth before "
+                    "VERIFIED.")
+            else:
+                _tsteps = []
+                for _h in holes:
+                    _tsteps += _section_bore_steps(
+                        _h, profile_type, views_by_type, mm_per_pt,
+                        thickness,
+                        [d for d in (pt["major_mm"], pt.get("tap_drill_mm"))
+                         if d], length, width)
+                if _tsteps:
+                    _tap = pt.get("tap_drill_mm") or pt["major_mm"]
+                    _s = min(_tsteps,
+                             key=lambda s: abs(s["diameter_mm"] - _tap))
+                    notes.append(
+                        f"Thread {pt['designation']} not modeled as a "
+                        f"thread form: section elevation determines a "
+                        f"Ø{_s['diameter_mm']:g} mm bore segment "
+                        f"{_s['depth_mm']:g} mm deep from the "
+                        f"{_s['section_face']} section face around the "
+                        "modeled hole — confirm thread form and face "
+                        "side before VERIFIED.")
+                else:
+                    notes.append(
+                        f"Thread {pt['designation']}"
+                        f"{' x' + str(pt['quantity']) if pt['quantity'] > 1 else ''} "
+                        "not modeled: no modeled hole/bore at the thread "
+                        "major/tap diameter — confirm threaded feature "
+                        "location and depth before VERIFIED.")
+        for lc, ang in spacing_angles:
+            notes.append(
+                f"Angle callout '{lc.get('raw_text')}' ({ang:g}°) is an "
+                "angular spacing/position callout not modeled by the "
+                "generic plate builder — confirm feature positions "
+                "before VERIFIED.")
+        # Symbolic variant dimensions (ØA keyed to a size table):
+        # without variant-selection evidence no V-block/variant
+        # solid is built at a guessed size — one precise variant
+        # question, and bound reconciliation is told via
+        # bound_question_texts so it does not duplicate it.
+        bound_question_texts: List[str] = []
+        _symbolic = [r for r in bound_recs
+                     if str(r.get("kind") or "").startswith("symbolic")]
+        if _symbolic:
+            _sym_texts = sorted({str(r.get("text") or "")
+                                 for r in _symbolic})
+            bound_question_texts.extend(_sym_texts)
+            _vnote = ""
+            _angle = next((float(lc["value_mm"]) for lc in leaders
+                           if lc.get("kind") == "angle"
+                           and isinstance(lc.get("value_mm"),
+                                          (int, float))), None)
+            for _vt in ("front", "side", "section"):
+                _vv = views_by_type.get(_vt)
+                if _vv is None:
+                    continue
+                _vp = _extract_view_profile(_vv, mm_per_pt)
+                if _vp is None:
+                    continue
+                try:
+                    from app.services.profile_extractor import (
+                        detect_v_notch_profile as _detect_v)
+                    _vprof = _detect_v(
+                        [[x, y] for x, y in _vp["polygon"]],
+                        angle_deg=_angle)
+                except Exception:
+                    _vprof = None
+                if _vprof is not None:
+                    _vnote = (
+                        f" V-notch profile in the {_vt} view "
+                        f"({_vprof['width_mm']:g}×"
+                        f"{_vprof['height_mm']:g} mm, notch depth "
+                        f"{_vprof['notch_depth_mm']:g} mm, included "
+                        f"angle {_vprof['included_angle_deg']:g}°) "
+                        "is determined, but the variant size is not.")
+                    break
+            notes.append(
+                "Symbolic dimension(s) "
+                + ", ".join(f"'{t}'" for t in _sym_texts)
+                + " are keyed to a variant/size table and no "
+                "variant selection is evidenced on the sheet — "
+                "select the variant row to bind the symbolic "
+                "diameter before VERIFIED; no variant size "
+                "guessed." + _vnote)
         # Companion-view circles: consumed only as projections of
         # modeled holes (diameter matches a modeled hole/concentric
         # diameter within 0.15 mm AND the shared-axis coordinate aligns
@@ -4957,15 +8962,27 @@ def _try_build_generic_plate(
                     grp["dias"].append(round(c["diameter"], 3))
             for grp in groups_c:
                 dias = sorted(grp["dias"])
-                # Shared-axis coordinate in plate-face frame.
-                if profile_type == "top" and vt == "front":
-                    shared = grp["cx"] - (comp_w - length) / 2.0
-                    hole_coords = [h["cx"] for h in holes]
-                elif profile_type == "top" and vt == "side":
-                    shared = grp["cy"] - (comp_h - width) / 2.0
-                    hole_coords = [h["cy"] for h in holes]
-                else:
+                # Shared-axis coordinate in plate-face frame: the
+                # drawing axis common to the face view and this
+                # companion view (face top/front/side alike).
+                _face_axes = _PROFILE_PLANE_AXES[
+                    _PROFILE_PLANE_FOR_VIEW[profile_type]][:2]
+                _comp_axes = _VIEW_PROJ_AXES[vt]
+                _shared_axis = next(
+                    (a for a in _face_axes if a in _comp_axes), None)
+                if _shared_axis is None:
                     shared, hole_coords = None, []
+                else:
+                    _comp_coord = grp["cx"] if _comp_axes[0] == _shared_axis \
+                        else grp["cy"]
+                    _comp_extent = comp_w if _comp_axes[0] == _shared_axis \
+                        else comp_h
+                    if _shared_axis == _face_axes[0]:
+                        shared = _comp_coord - (_comp_extent - length) / 2.0
+                        hole_coords = [h["cx"] for h in holes]
+                    else:
+                        shared = _comp_coord - (_comp_extent - width) / 2.0
+                        hole_coords = [h["cy"] for h in holes]
                 projected = shared is not None and any(
                     abs(shared - hc) <= 0.6
                     and any(abs(d - hd) <= 0.15
@@ -5069,22 +9086,44 @@ def _try_build_generic_plate(
             if step_recess:
                 explain_rects.append((step_recess["x0"], 0.0,
                                       step_recess["x1"], width))
+        _diagnosed: List[Dict[str, Any]] = []
         unexplained_n, unexplained_len = _unexplained_interior_segs(
-            profile, holes, slots, loops, explain_rects=explain_rects)
+            profile, holes, slots, loops, explain_rects=explain_rects,
+            label_values=_label_values(parsed), diagnosed=_diagnosed)
         if unexplained_n >= 3 or unexplained_len > min(length, width):
+            _diag_txt = ""
+            if _diagnosed:
+                _d0 = max(_diagnosed, key=lambda d: d["length_mm"])
+                _diag_txt = (
+                    f" Longest is a parallel face line offset "
+                    f"{_d0['offset_mm']:g} mm from a profile edge"
+                    + (f" (label {_d0['label_mm']:g} mm, stock/step "
+                       "thickness)" if _d0.get("label_mm") else "")
+                    + " — edge-on strip/step face not modeled by the "
+                      "flat plate;")
             notes.append(
                 f"{unexplained_n} interior edge segment(s) ({unexplained_len:g} mm) "
                 f"in {profile_type} view not assigned to modeled holes/slots/"
-                "cutouts — confirm unmodeled feature geometry.")
+                f"cutouts.{_diag_txt} confirm unmodeled feature geometry "
+                "before VERIFIED.")
 
+        # Face plane follows the labeled profile view (top XY,
+        # front XZ, side YZ); envelope params are drawing-axis
+        # extents so CHECK_E compares them to the right solid axes.
+        _plane = _PROFILE_PLANE_FOR_VIEW[profile_type]
+        _perm = _PROFILE_PLANE_AXES[_plane]
+        _env = _envelope_drawing_axes(_perm, (length, width, thickness))
         profile_params: Dict[str, Any] = {
-            "length_mm": length, "width_mm": width,
-            "height_mm": thickness, "thickness_mm": thickness,
+            "length_mm": _env[0], "width_mm": _env[1],
+            "height_mm": _env[2], "thickness_mm": thickness,
+            "centre_u_mm": round(length / 2.0, 3),
+            "centre_v_mm": round(width / 2.0, 3),
         }
+        _u_name, _v_name = ("x", "y") if profile_type == "top" else ("u", "v")
         for i, xv in enumerate(sorted({p[0] for p in poly if 0.05 < p[0] < length - 0.05})):
-            profile_params[f"x_level_{i + 1}_mm"] = round(xv, 3)
+            profile_params[f"{_u_name}_level_{i + 1}_mm"] = round(xv, 3)
         for i, yv in enumerate(sorted({p[1] for p in poly if 0.05 < p[1] < width - 0.05})):
-            profile_params[f"y_level_{i + 1}_mm"] = round(yv, 3)
+            profile_params[f"{_v_name}_level_{i + 1}_mm"] = round(yv, 3)
         features_meta: List[Dict[str, Any]] = [{
             "id": "outer_envelope", "feature_type": "outer_envelope",
             "source_view": profile_type, "explicit_or_inferred": "explicit",
@@ -5107,22 +9146,30 @@ def _try_build_generic_plate(
                 "id": hid, "feature_type": "through_hole",
                 "position_mm": [hx, hy, 0.0], "orientation": [0.0, 0.0, 1.0],
                 "source_view": profile_type, "explicit_or_inferred": "explicit",
-                "position_source": "vector_pdf_chain",
+                "position_source": h.get("position_source",
+                                         "vector_pdf_chain"),
                 "params": {"diameter_mm": h["diameter"], "depth_mm": thickness,
                            "x_from_left_mm": h["cx"], "y_from_bottom_mm": h["cy"],
                            "x_from_centre_mm": abs(hx), "y_from_centre_mm": abs(hy),
+                           **({"pcd_mm": h["pcd_mm"]}
+                              if h.get("pcd_mm") else {}),
                            **({"concentric_dias_mm": h["dias"],
                                "thread_depiction": h["thread_depiction"]}
                               if h.get("thread_depiction") else {})},
             })
-            if is_rect:
-                holes_out.append({
-                    "id": hid, "label": f"Hole Ø{h['diameter']:g} mm",
-                    "x": hx, "y": hy, "diameter": h["diameter"],
-                    "depth": None, "count": 1,
-                    "position_source": "vector_pdf_chain",
-                })
-            else:
+            # spec.holes always lists the modeled face holes (face
+            # u/v coordinates); on custom_profile the cut itself is
+            # the operation below (cad_engine ignores spec.holes for
+            # specialized part types, so no double cut), on rect
+            # plates spec.holes is the cut.
+            holes_out.append({
+                "id": hid, "label": f"Hole Ø{h['diameter']:g} mm",
+                "x": hx, "y": hy, "diameter": h["diameter"],
+                "depth": None, "count": 1,
+                "position_source": h.get("position_source",
+                                          "vector_pdf_chain"),
+            })
+            if not is_rect:
                 # Plate footprint is X-Y, thickness along Z (same
                 # convention as plate_with_holes): hole axis is Z.
                 ops.append({
@@ -5348,6 +9395,18 @@ def _try_build_generic_plate(
                     [round(x - length / 2.0, 3), round(y - width / 2.0, 3)]
                     for x, y in lp["polygon"]
                 ])
+        # Re-axis ops/features from the local face frame (u, v,
+        # normal) to the drawing frame of the labeled profile view:
+        # top XY (unchanged), front XZ, side YZ.  Polygon/hole
+        # coordinates stay (u, v) face coordinates per the cad_engine
+        # profile-plane convention; spec.length/width are the u/v
+        # extents and spec.height the normal thickness.
+        _signs = _axis_signs(_perm, {0: 1, 1: 1})
+        _plane2, _uv, _trans = _profile_plane_frame(
+            _perm, _signs, (0, 1), (0.0, 0.0, 0.0), thickness,
+            centred_normal=is_rect)
+        assert _plane2 == _plane and _uv == (0, 1)
+        _reorient_ops_feats(ops, features_meta, _perm, _signs, _trans)
         if is_rect:
             spec = ParametricModelSpec(
                 part_type="plate_with_holes",
@@ -5358,14 +9417,19 @@ def _try_build_generic_plate(
                 hole_pattern_type="none", hole_pattern_count=0,
                 holes=holes_out, operations=ops,
                 feature_graph={"source": "vector_pdf_generic_plate",
-                               "thickness_evidence": evidence},
+                               "profile_plane": _plane,
+                               "profile_view": profile_type,
+                               "thickness_evidence": evidence,
+                               **({"thickness_undetermined": True}
+                                  if thickness_undetermined else {}),
+                               **({"thread_unmodeled_questions": thread_questions}
+                                  if thread_questions else {}),
+                               **({"bound_question_texts": bound_question_texts}
+                                  if bound_question_texts else {}),
+                               **({"hex_socket_fasteners": len(hex_socket_holes)}
+                                  if hex_socket_holes else {})},
             )
         else:
-            # Plate convention (matching plate_with_holes): footprint
-            # polygon in X-Y, thickness spec.height along Z, holes
-            # along Z.  cad_engine keys this off profile_plane="XY";
-            # the default custom_profile plane stays X-Z (front
-            # silhouette extruded along Y) for brackets/profiles.
             spec = ParametricModelSpec(
                 part_type="custom_profile",
                 part_name=f"Profile Plate ({length:g}×{width:g}×{thickness:g} mm)",
@@ -5375,13 +9439,24 @@ def _try_build_generic_plate(
                                   round(y - width / 2.0, 3)] for x, y in poly],
                 profile_holes=profile_holes,
                 hole_pattern_type="none", hole_pattern_count=0,
-                operations=ops,
+                holes=holes_out, operations=ops,
                 feature_graph={"source": "vector_pdf_generic_plate",
-                               "profile_plane": "XY",
+                               "profile_plane": _plane,
                                "profile_view": profile_type,
                                "thickness_evidence": evidence,
+                               **({"hole_spacing_dimensions":
+                                   hole_spacings}
+                                  if hole_spacings else {}),
+                               **({"thickness_undetermined": True}
+                                  if thickness_undetermined else {}),
                                **({"bend_fillets": bend_fillets}
-                                  if bend_fillets else {})},
+                                  if bend_fillets else {}),
+                               **({"thread_unmodeled_questions": thread_questions}
+                                  if thread_questions else {}),
+                               **({"bound_question_texts": bound_question_texts}
+                                  if bound_question_texts else {}),
+                               **({"hex_socket_fasteners": len(hex_socket_holes)}
+                                  if hex_socket_holes else {})},
             )
         return (spec, features_meta), notes
     return None, reasons
@@ -5430,6 +9505,39 @@ def _try_build_generic_l_bracket(
                 or thickness > 0.35 * min(leg_a, leg_b) \
                 or min(leg_a, leg_b) < 2.2 * thickness:
             continue
+        # Exactness: profile extraction snaps coordinates into
+        # clusters, shrinking extents/inner levels by up to ~0.3 mm.
+        # The view bbox extents and raw HV levels are the drawn
+        # geometry; snap them to dimension labels / stock evidence
+        # when consistent, and rescale the polygon to match.
+        _labels = _label_values(parsed)
+        _stock = [float(e["value_mm"])
+                  for e in (parsed.get("thickness_evidence") or [])
+                  if isinstance(e, dict)
+                  and isinstance(e.get("value_mm"), (int, float))]
+        _h_lvls, _v_lvls = _view_hv_levels(view, mm_per_pt)
+        _raw_t = [lv for lv in _h_lvls + _v_lvls
+                  if 0.4 < lv < 0.35 * min(leg_a, leg_b)]
+        _raw_t += [leg_a - lv for lv in _v_lvls
+                   if 0.4 < leg_a - lv < 0.35 * min(leg_a, leg_b)]
+        _raw_t += [leg_b - lv for lv in _h_lvls
+                   if 0.4 < leg_b - lv < 0.35 * min(leg_a, leg_b)]
+        _t_cands = [v for v in _stock + _labels
+                    if abs(v - thickness) <= 0.4
+                    and any(abs(v - rt) <= 0.4 for rt in _raw_t)]
+        if _t_cands:
+            thickness = round(min(_t_cands,
+                                  key=lambda v: abs(v - thickness)), 3)
+        _new_a = _snap_to_label(view["w"] * mm_per_pt, _labels, tol=0.4) \
+            if abs(view["w"] * mm_per_pt - leg_a) <= 0.4 else leg_a
+        _new_b = _snap_to_label(view["h"] * mm_per_pt, _labels, tol=0.4) \
+            if abs(view["h"] * mm_per_pt - leg_b) <= 0.4 else leg_b
+        if (_new_a, _new_b) != (leg_a, leg_b):
+            _fx, _fy = _new_a / leg_a, _new_b / leg_b
+            poly = [(round(x * _fx, 3), round(y * _fy, 3)) for x, y in poly]
+            inner_h = [round(inner_h[0] * _fy, 3)]
+            inner_v = [round(inner_v[0] * _fx, 3)]
+            leg_a, leg_b = round(_new_a, 3), round(_new_b, 3)
         # Normalize: horizontal leg at bottom.
         flip_y = inner_h[0] > leg_b / 2.0
         if flip_y:
@@ -5463,6 +9571,7 @@ def _try_build_generic_l_bracket(
                 f"({leg_a:g}×{leg_b:g} mm, t={thickness:g} mm) but no companion "
                 "view determines the extrusion width.")
             continue
+        width = _snap_to_label(width, _labels, tol=0.4)
         notes: List[str] = []
         # Bend fillet evidence: arc chain at the concave corner, or an
         # arc tangent gap closed via the concave corner (radius =
@@ -5472,8 +9581,36 @@ def _try_build_generic_l_bracket(
                    and abs(p[0] - inner_v[0]) > 0.4 and abs(p[1] - thickness) > 0.4]
         bend_r = 0.0
         bend_fillets = None
-        if arc_pts:
+        # Inner bend radius from arc tangent points: where the arc
+        # meets the inner faces (x=inner_v above the bend, y=thickness
+        # beside it) the offset from the sharp corner is the radius.
+        _tang = [p[1] - thickness for p in poly
+                 if abs(p[0] - inner_v[0]) <= 0.3
+                 and thickness + 0.4 < p[1] < leg_b - 0.4]
+        if inner_v[0] > leg_a / 2.0:
+            _tang += [inner_v[0] - p[0] for p in poly
+                      if abs(p[1] - thickness) <= 0.3
+                      and 0.4 < p[0] < inner_v[0] - 0.4]
+        else:
+            _tang += [p[0] - inner_v[0] for p in poly
+                      if abs(p[1] - thickness) <= 0.3
+                      and inner_v[0] + 0.4 < p[0] < leg_a - 0.4]
+        _tang = [t for t in _tang if 0.2 < t < 0.45 * min(leg_a, leg_b)]
+        if arc_pts and _tang:
+            bend_r = round(sorted(_tang)[len(_tang) // 2], 3)
+        elif arc_pts:
             bend_r = round(max(abs(p[0] - inner_v[0]) for p in arc_pts), 3)
+        # Leg-tip rounding radius from gap corners away from the bend
+        # (tangent lines of the rounded tips appear in leg face views).
+        tip_r = 0.0
+        for g in profile.get("gap_corners") or []:
+            gx, gy = g["point"]
+            if flip_y:
+                gy = leg_b - gy
+            if abs(gx - inner_v[0]) <= 0.45 and abs(gy - thickness) <= 0.45:
+                continue
+            if gx <= 1.0 or gy >= leg_b - 1.0 or gx >= leg_a - 1.0:
+                tip_r = max(tip_r, float(g["radius"]))
         else:
             for g in profile.get("gap_corners") or []:
                 gx, gy = g["point"]
@@ -5489,20 +9626,75 @@ def _try_build_generic_l_bracket(
                     }
                     break
         fillet_leaders = [lc for lc in leaders if lc["kind"] == "fillet_radius"]
-        if fillet_leaders and bend_r == 0.0:
+        # Bend-radius callout evidence: a small R leader (bend/tip
+        # scale, not an arc-slot radius) whose outer bend arc is
+        # drawn in the profile — raw arc points on the circle of
+        # radius R+t centred one (R+t) from each outer face.  The
+        # inner bend is often depicted by a diagonal tangent line,
+        # so tangent-offset measurement alone overstates R.
+        _bend_callout = None
+        _right = inner_v[0] > leg_a / 2.0
+        _raw_pts = []
+        for _sx1, _sy1, _sx2, _sy2 in _view_segs_mm(view, mm_per_pt):
+            _raw_pts += [(_sx1, _sy1), (_sx2, _sy2)]
+        if flip_y:
+            _raw_pts = [(x, leg_b - y) for x, y in _raw_pts]
+        for lc in fillet_leaders:
+            _r = float(lc["value_mm"])
+            if _r > max(2.5 * thickness, 0.2 * min(leg_a, leg_b)):
+                continue
+            _cx = leg_a - (_r + thickness) if _right else (_r + thickness)
+            _cy = _r + thickness
+            _inliers = sum(
+                1 for x, y in _raw_pts
+                if abs(math.hypot(x - _cx, y - _cy) - (_r + thickness)) <= 0.12
+                and (x > _cx - 0.3 if _right else x < _cx + 0.3)
+                and y < _cy + 0.3)
+            if _inliers >= 4:
+                _bend_callout = lc
+                bend_r = round(_r, 3)
+                break
+        if _bend_callout is not None:
+            # Rebuild the exact bent profile (inner R, outer R+t).
+            def _arc(cx, cy, r, a0, a1, n=6):
+                return [(round(cx + r * math.cos(math.radians(
+                            a0 + (a1 - a0) * i / n)), 3),
+                         round(cy + r * math.sin(math.radians(
+                            a0 + (a1 - a0) * i / n)), 3))
+                        for i in range(n + 1)]
+            _ro = bend_r + thickness
+            _exact = ([(0.0, 0.0), (round(leg_a - _ro, 3), 0.0)]
+                      + _arc(leg_a - _ro, _ro, _ro, -90, 0)[1:]
+                      + [(leg_a, leg_b), (round(leg_a - thickness, 3), leg_b),
+                         (round(leg_a - thickness, 3),
+                          round(thickness + bend_r, 3))]
+                      + _arc(leg_a - thickness - bend_r,
+                             thickness + bend_r, bend_r, 0, -90)[1:]
+                      + [(0.0, thickness)])
+            if not _right:
+                _exact = [(round(leg_a - x, 3), y) for x, y in reversed(_exact)]
+            poly = _exact
+            bend_fillets = None
+        elif fillet_leaders and bend_r == 0.0:
             notes.append(
                 f"Bend radius callout '{fillet_leaders[0].get('raw_text')}' not "
                 "modeled — extracted L profile has a sharp inner corner.")
-        elif fillet_leaders and bend_r > 0 and not all(
+        elif bend_r > 0 and fillet_leaders and not any(
                 abs(float(lc["value_mm"]) - bend_r) <= 0.1
-                or any((_arc_chain_radius_deviation(chain, float(lc["value_mm"]))
-                        or 1.0) <= 0.1
-                       for chain in _polygon_arc_chains(poly))
-                for lc in fillet_leaders):
-            notes.append(
-                f"Bend radius callout '{fillet_leaders[0].get('raw_text')}' "
-                f"does not match modeled bend radius {bend_r:g} mm within "
-                "±0.1 mm — confirm corner treatment.")
+                for lc in fillet_leaders
+                if float(lc["value_mm"]) <= max(2.5 * thickness,
+                                                0.2 * min(leg_a, leg_b))):
+            # Only bend-scale leaders can contradict the modeled bend;
+            # larger R leaders are arc slots / face radii, reconciled
+            # as bound dimensions, not bend evidence.
+            _small = [lc for lc in fillet_leaders
+                      if float(lc["value_mm"]) <= max(
+                          2.5 * thickness, 0.2 * min(leg_a, leg_b))]
+            if _small:
+                notes.append(
+                    f"Bend radius callout '{_small[0].get('raw_text')}' "
+                    f"does not match modeled bend radius {bend_r:g} mm within "
+                    "±0.1 mm — confirm corner treatment.")
         elif bend_r == 0.0:
             notes.append("Sheet-metal bend inside radius not dimensioned — "
                          "confirm bend radius before manufacturing.")
@@ -5511,13 +9703,17 @@ def _try_build_generic_l_bracket(
             "id": "outer_envelope", "feature_type": "outer_envelope",
             "source_view": profile_type, "explicit_or_inferred": "explicit",
             "params": {"length_mm": leg_a, "width_mm": width,
-                       "height_mm": leg_b, "thickness_mm": thickness},
+                       "height_mm": leg_b, "thickness_mm": thickness,
+                       "inner_leg_a_mm": round(leg_a - thickness, 3),
+                       "inner_leg_b_mm": round(leg_b - thickness, 3)},
         }]
         if bend_r > 0.2:
             features_meta.append({
                 "id": "bend_fillet", "feature_type": "fillet",
                 "source_view": profile_type, "explicit_or_inferred": "explicit",
-                "params": {"radius_mm": bend_r},
+                "params": {"radius_mm": bend_r,
+                           "outer_bend_radius_mm": round(
+                               bend_r + thickness, 3)},
             })
         remaining_text = " ".join(
             str(r.get("text") if isinstance(r, dict) else r)
@@ -5571,9 +9767,11 @@ def _try_build_generic_l_bracket(
                 cprofile, leaders, vt, notes,
                 evidence_texts=tuple(
                     str(r.get("text") if isinstance(r, dict) else r)
-                    for r in (parsed.get("remaining_callouts") or [])))
+                    for r in (parsed.get("remaining_callouts") or [])),
+                thin_segs=_thin_segs_in_view(cview, parsed, mm_per_pt),
+                pcd_values=_bound_pcd_values(parsed))
             face_slots = []
-            for sl in _detect_slots_both_orientations(cview, mm_per_pt):
+            for sl in _detect_slots_with_thin(cview, parsed, mm_per_pt):
                 cx = sl["cx"] - cprofile["origin"][0]
                 cy = sl["cy"] - cprofile["origin"][1]
                 cand = {**sl, "cx": round(cx, 3), "cy": round(cy, 3)}
@@ -5626,6 +9824,17 @@ def _try_build_generic_l_bracket(
                 explain = [(along_rect[0], 0.0, along_rect[1], width)]
             else:
                 explain = [(0.0, along_rect[0], width, along_rect[1])]
+            # Rounded leg tip (radius evidence in the L profile): its
+            # tangent line spans the leg width one tip-radius from the
+            # far end of each leg face.
+            if tip_r > 0.2:
+                tip_span = tip_r + 1.0
+                far_rect = (0.0, tip_span) if bend_at_far_end \
+                    else (leg_len - tip_span, leg_len)
+                if length_along_x:
+                    explain.append((far_rect[0], 0.0, far_rect[1], width))
+                else:
+                    explain.append((0.0, far_rect[0], width, far_rect[1]))
             # Counterbore slot outline lines are explained geometry.
             for sl in face_slots:
                 if sl.get("counterbore_width"):
@@ -5714,7 +9923,9 @@ def _try_build_generic_l_bracket(
                     "id": sid, "feature_type": "slot",
                     "source_view": vt, "explicit_or_inferred": "explicit",
                     "params": {"length_mm": sl["length"], "width_mm": sl["width"],
-                               "depth_mm": thickness},
+                               "depth_mm": thickness,
+                               "x_from_left_mm": sl["cx"],
+                               "y_from_bottom_mm": sl["cy"]},
                 })
                 if is_horizontal_leg:
                     ops.append({
@@ -5790,17 +10001,51 @@ def _try_build_generic_l_bracket(
                             "counterbore depth not determined by callout "
                             "or companion elevation; confirm depth "
                             "before VERIFIED.")
+        # Re-axis local (leg_a, width, leg_b) to the labeled views:
+        # an L profile labelled side must project as the side view
+        # (leg_a on Y), not as the front silhouette (leg_a on X).
+        _view_axes = [(profile_type, (0, 2))]
+        for _vt, _comp in companions.items():
+            _horiz = _leg_is_horizontal(_vt, _comp["view"])
+            _view_axes.append((_vt, (0, 1) if _horiz else (2, 1)))
+        _perm = _choose_axis_perm(_view_axes, prefer_up_axis=2)
+        _signs = _axis_signs(_perm, {
+            0: 1 if inner_v[0] <= leg_a / 2.0 else -1,
+            2: -1 if flip_y else 1})
+        _plane, _uv, _trans = _profile_plane_frame(
+            _perm, _signs, (0, 2), (0.0, -width / 2.0, 0.0), width)
+        _reorient_ops_feats(ops, features_meta, _perm, _signs, _trans)
+        _extents = (leg_a, width, leg_b)
+        _env = _envelope_drawing_axes(_perm, _extents)
+        for _f in features_meta:
+            if _f.get("feature_type") == "outer_envelope":
+                _f["params"].update({"length_mm": _env[0],
+                                     "width_mm": _env[1],
+                                     "height_mm": _env[2]})
+        _poly_c = [(x - leg_a / 2.0, 0.0, y - leg_b / 2.0) for x, y in poly]
+        _poly_uv = [[round(_signs[_uv[0]] * p[_uv[0]], 3),
+                     round(_signs[_uv[1]] * p[_uv[1]], 3)]
+                    for p in _poly_c]
+        if bend_fillets:
+            bend_fillets = dict(bend_fillets)
+            for _key in ("inner_pts", "outer_pts"):
+                bend_fillets[_key] = [
+                    [round(_signs[_uv[0]] * (pt[0] if _uv[0] == 0 else pt[1]), 3),
+                     round(_signs[_uv[1]] * (pt[0] if _uv[1] == 0 else pt[1]), 3)]
+                    for pt in bend_fillets.get(_key) or []]
         spec = ParametricModelSpec(
             part_type="custom_profile",
             part_name=f"L-Bracket ({leg_a:g}×{width:g}×{leg_b:g} mm, t={thickness:g})",
             units="mm", projection=projection,
-            length=leg_a, width=leg_b, height=width,
-            profile_polygon=[[round(x - leg_a / 2.0, 3),
-                              round(y - leg_b / 2.0, 3)] for x, y in poly],
+            length=_extents[_uv[0]], width=_extents[_uv[1]], height=width,
+            profile_polygon=_poly_uv,
             hole_pattern_type="none", hole_pattern_count=0,
             operations=ops,
             feature_graph={"source": "vector_pdf_generic_l_bracket",
+                           "profile_plane": _plane,
+                           "profile_view": profile_type,
                            "thickness_mm": thickness,
+                           "envelope_mm": _env,
                            **({"bend_fillets": bend_fillets}
                               if bend_fillets else {})},
         )
@@ -5915,7 +10160,8 @@ def _try_build_gusset_bracket(
     (their depth along the leg is not determined at all).
     """
     import re as _re_gus
-    views = [v for v in views_by_type.values() if v is not None]
+    views = [v for k, v in views_by_type.items()
+             if v is not None and k in ("top", "front", "side", "detail")]
     if len(views) < 4:
         return None
     labels = _label_values(parsed)
@@ -6401,6 +10647,1740 @@ def _try_build_gusset_bracket(
 
 
 
+# ---------------------------------------------------------------------------
+# Phase 14 round 2 worker E: bent sheet-metal L-bracket from paired leg
+# face profiles + L-profile elevation, and cast motor-mount bracket
+# (base + wall + gussets).  Generic geometry only: shared leg width,
+# elevation extents matching leg lengths, sheet thickness from inner
+# face lines in the elevation corroborated by a dimension label, holes/
+# slots assigned per leg face, gussets only when elevation diagonal and
+# symmetric face strip lines agree, fillet callouts consumed only when
+# profile arc chains fit the called radius within +/-0.1 mm.  Anything
+# undimensioned (bend radius with no arc evidence, counterbore depth,
+# thread depth) blocks by name — never guessed.
+# ---------------------------------------------------------------------------
+
+def _decimate_polygon(poly: List[Tuple[float, float]],
+                      min_spacing: float = 0.35) -> List[Tuple[float, float]]:
+    """Drop near-duplicate/collinear points, keep arc shape (<0.03 sagitta)."""
+    pts: List[Tuple[float, float]] = []
+    for p in poly:
+        if not pts or math.hypot(p[0] - pts[-1][0], p[1] - pts[-1][1]) >= min_spacing:
+            pts.append((round(p[0], 3), round(p[1], 3)))
+    if len(pts) > 1 and math.hypot(pts[0][0] - pts[-1][0],
+                                   pts[0][1] - pts[-1][1]) < min_spacing:
+        pts.pop()
+    changed = True
+    while changed and len(pts) > 4:
+        changed = False
+        out = []
+        for i in range(len(pts)):
+            x0, y0 = pts[i - 1]
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            cross = abs((x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1))
+            seg = max(math.hypot(x1 - x0, y1 - y0), math.hypot(x2 - x1, y2 - y1))
+            if cross <= 0.01 * seg and seg > 0:
+                changed = True
+                continue
+            out.append(pts[i])
+        pts = out
+    return pts
+
+
+def _outer_boundary_profile(view: Dict[str, Any],
+                            mm_per_pt: float) -> Optional[Dict[str, Any]]:
+    """Outer boundary from exact segment endpoints (no coordinate snapping).
+
+    Fallback for outlines the snapped profile extractor cannot close
+    (scalloped/wavy stamped edges whose arc tessellation collapses
+    under snap clustering).  Same centre-line / circle-tessellation
+    filtering; half-edge traversal of the largest component.
+    """
+    w_mm = view["w"] * mm_per_pt
+    h_mm = view["h"] * mm_per_pt
+    circles = _view_circles_mm(view, mm_per_pt)
+    segs: List[Tuple[float, float, float, float]] = []
+    for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < 0.05:
+            continue
+        mx, my = 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+        if any(c["diameter"] <= min(w_mm, h_mm) * 1.02
+               and abs(math.hypot(mx - c["cx"], my - c["cy"]) - c["radius"]) <= 0.4
+               and length <= 0.35 * c["diameter"] + 0.5 for c in circles):
+            continue
+        is_h = abs(y1 - y2) < 0.25
+        is_v = abs(x1 - x2) < 0.25
+        if is_v and abs(mx - w_mm / 2.0) <= 0.35 and length >= 0.85 * h_mm:
+            continue
+        if is_h and abs(my - h_mm / 2.0) <= 0.35 and length >= 0.85 * w_mm:
+            continue
+        if (is_h or is_v) and any(
+                (abs(my - c["cy"]) <= 0.3
+                 and min(x1, x2) - 0.3 <= c["cx"] <= max(x1, x2) + 0.3
+                 or abs(mx - c["cx"]) <= 0.3
+                 and min(y1, y2) - 0.3 <= c["cy"] <= max(y1, y2) + 0.3)
+                and max(math.hypot(x1 - c["cx"], y1 - c["cy"]),
+                        math.hypot(x2 - c["cx"], y2 - c["cy"])) > c["radius"] + 1.0
+                for c in circles):
+            continue
+        segs.append((round(x1, 3), round(y1, 3), round(x2, 3), round(y2, 3)))
+    if len(segs) < 4:
+        return None
+    nodes: Dict[Tuple[float, float], int] = {}
+    pts: List[Tuple[float, float]] = []
+
+    def _node(p: Tuple[float, float]) -> int:
+        if p not in nodes:
+            nodes[p] = len(pts)
+            pts.append(p)
+        return nodes[p]
+
+    edges = set()
+    for x1, y1, x2, y2 in segs:
+        u, v = _node((x1, y1)), _node((x2, y2))
+        if u != v:
+            edges.add((min(u, v), max(u, v)))
+    while True:
+        adj: Dict[int, List[int]] = {}
+        for u, v in edges:
+            adj.setdefault(u, []).append(v)
+            adj.setdefault(v, []).append(u)
+        leaves = {n for n, nb in adj.items() if len(nb) <= 1}
+        if not leaves:
+            break
+        new_edges = {(u, v) for u, v in edges
+                     if u not in leaves and v not in leaves}
+        if len(new_edges) == len(edges):
+            break
+        edges = new_edges
+    if len(edges) < 4:
+        return None
+    adj = {}
+    for u, v in edges:
+        adj.setdefault(u, []).append(v)
+        adj.setdefault(v, []).append(u)
+    comp_of: Dict[int, int] = {}
+    comps: List[List[int]] = []
+    for start in list(adj):
+        if start in comp_of:
+            continue
+        stack, comp = [start], []
+        comp_of[start] = len(comps)
+        while stack:
+            n = stack.pop()
+            comp.append(n)
+            for nb in adj[n]:
+                if nb not in comp_of:
+                    comp_of[nb] = len(comps)
+                    stack.append(nb)
+        comps.append(comp)
+
+    def _bbox_area(comp: List[int]) -> float:
+        xs = [pts[n][0] for n in comp]
+        ys = [pts[n][1] for n in comp]
+        return (max(xs) - min(xs)) * (max(ys) - min(ys))
+
+    outer_comp = max(range(len(comps)), key=lambda i: _bbox_area(comps[i]))
+    directed = [(u, v) for u, v in edges] + [(v, u) for u, v in edges]
+    visited = set()
+    faces = []
+    for d0 in directed:
+        if d0 in visited:
+            continue
+        walk = []
+        cur = d0
+        for _step in range(len(directed) + 2):
+            if cur in visited:
+                break
+            visited.add(cur)
+            walk.append(cur[0])
+            u, v = cur
+            nbrs = sorted(adj[v],
+                          key=lambda nb: math.atan2(pts[nb][1] - pts[v][1],
+                                                    pts[nb][0] - pts[v][0]))
+            cur = (v, nbrs[nbrs.index(u) - 1])
+            if cur == d0:
+                break
+        if len(walk) >= 3 and cur == d0:
+            poly = [pts[n] for n in walk]
+            faces.append((comp_of[walk[0]], poly, _poly_signed_area(poly)))
+    neg = [(poly, area) for ci, poly, area in faces
+           if ci == outer_comp and area < -1.0]
+    if not neg:
+        return None
+    outer_poly, outer_area = min(neg, key=lambda t: t[1])
+    polygon = _decimate_polygon(list(reversed(outer_poly)))
+    if len(polygon) < 4:
+        return None
+    xs = [p[0] for p in polygon]
+    ys = [p[1] for p in polygon]
+    origin = (min(xs), min(ys))
+    length = max(xs) - min(xs)
+    width = max(ys) - min(ys)
+    area = abs(_poly_signed_area(polygon))
+    if length < 5.0 or width < 5.0 or area < 25.0:
+        return None
+    if area / max(length * width, 1e-9) < 0.10:
+        return None
+    return {
+        "polygon": [(round(x - origin[0], 3), round(y - origin[1], 3))
+                    for x, y in polygon],
+        "origin": origin,
+        "length": round(length, 3),
+        "width": round(width, 3),
+        "area": round(area, 3),
+        "loops": [],
+        "segs": segs,
+        "raw_segs": _view_segs_mm(view, mm_per_pt),
+        "circles": circles,
+        "gap_corners": [],
+        "boundary_fallback": True,
+    }
+
+
+def _leg_face_profile(view: Dict[str, Any],
+                      mm_per_pt: float) -> Optional[Dict[str, Any]]:
+    profile = _extract_view_profile(view, mm_per_pt)
+    if profile is None:
+        return _outer_boundary_profile(view, mm_per_pt)
+    # Extracted profile cropped by bend strip lines (extents shrink
+    # well inside the view): the exact boundary is the leg face.
+    if profile["length"] < view["w"] * mm_per_pt - 1.0 \
+            or profile["width"] < view["h"] * mm_per_pt - 1.0:
+        boundary = _outer_boundary_profile(view, mm_per_pt)
+        if boundary is not None and boundary["area"] > profile["area"]:
+            return boundary
+    return profile
+
+
+def _circle_fit_deviation(chain: List[Tuple[float, float]],
+                          radius: float) -> Optional[float]:
+    """Algebraic (Kasa) circle fit; max radial deviation if R matches."""
+    n = len(chain)
+    if n < 5:
+        return None
+    sx = sum(p[0] for p in chain)
+    sy = sum(p[1] for p in chain)
+    sxx = sum(p[0] ** 2 for p in chain)
+    syy = sum(p[1] ** 2 for p in chain)
+    sxy = sum(p[0] * p[1] for p in chain)
+    sz = sum(p[0] ** 2 + p[1] ** 2 for p in chain)
+    sxz = sum(p[0] * (p[0] ** 2 + p[1] ** 2) for p in chain)
+    syz = sum(p[1] * (p[0] ** 2 + p[1] ** 2) for p in chain)
+    # Solve [sxx sxy sx; sxy syy sy; sx sy n] [a b c]^T = [sxz syz sz]
+    import copy as _copy
+    mat = [[sxx, sxy, sx, sxz], [sxy, syy, sy, syz], [sx, sy, float(n), sz]]
+    for col in range(3):
+        piv = max(range(col, 3), key=lambda r: abs(mat[r][col]))
+        if abs(mat[piv][col]) < 1e-9:
+            return None
+        mat[col], mat[piv] = mat[piv], mat[col]
+        div = mat[col][col]
+        mat[col] = [v / div for v in mat[col]]
+        for r in range(3):
+            if r != col and mat[r][col] != 0:
+                factor = mat[r][col]
+                mat[r] = [v - factor * w for v, w in zip(mat[r], mat[col])]
+    a, b, c = mat[0][3], mat[1][3], mat[2][3]
+    cx, cy = a / 2.0, b / 2.0
+    r_fit = math.sqrt(max(c + cx * cx + cy * cy, 0.0))
+    if abs(r_fit - radius) > 0.1:
+        return None
+    return max(abs(math.hypot(x - cx, y - cy) - radius) for x, y in chain)
+
+
+def _arc_windows_matching(poly: List[Tuple[float, float]],
+                          radius: float, needed: int) -> int:
+    """Count non-overlapping polygon arc windows fitting radius ±0.1 mm.
+
+    Scalloped stamped edges tessellate into many short chords; a
+    sliding window over the boundary points finds each scallop arc
+    without assuming where straight edges break the chain.
+    """
+    pts = list(poly)
+    n = len(pts)
+    if n < 8 or radius <= 0:
+        return 0
+    doubled = pts + pts
+    used = [False] * (2 * n)
+    count = 0
+    for start in range(n):
+        if used[start]:
+            continue
+        matched_end = None
+        # Every window size: chord density varies with the export's
+        # tessellation, and the smallest fitting window is one arc
+        # piece — a larger window can span into the next fillet and
+        # hide it.  Chord/turning floors keep near-straight runs
+        # from fitting a large radius by accident.
+        for size in range(5, 30):
+            if start + size > start + n:
+                break
+            window = doubled[start:start + size]
+            chord = math.hypot(window[-1][0] - window[0][0],
+                               window[-1][1] - window[0][1])
+            if chord > 2.05 * radius or chord < 1.0 * radius:
+                continue
+            angs = [math.atan2(window[i + 1][1] - window[i][1],
+                               window[i + 1][0] - window[i][0])
+                    for i in range(len(window) - 1)]
+            turn = sum(abs((b - a + math.pi) % (2.0 * math.pi) - math.pi)
+                       for a, b in zip(angs, angs[1:]))
+            if turn < math.radians(50.0):
+                continue
+            dev = _circle_fit_deviation(window, radius)
+            if dev is not None and dev <= 0.1:
+                matched_end = start + size
+                break
+        if matched_end is not None:
+            count += 1
+            for i in range(start, matched_end):
+                used[i] = True
+            if count >= needed:
+                break
+    return count
+
+
+def _merged_hv_lines(segs):
+    """Merge collinear H/V segment fragments into lines.
+
+    Returns [(orientation, level, start, end)] with orientation "H"
+    (level=y, start/end=x) or "V" (level=x, start/end=y).  Segmenters
+    may tessellate long strokes; strip/inner-face evidence must not
+    depend on stroke fragmentation.
+    """
+    raw = {"H": [], "V": []}
+    for x1, y1, x2, y2 in segs:
+        if abs(y1 - y2) < 0.25 and abs(x2 - x1) >= 0.3:
+            raw["H"].append((0.5 * (y1 + y2), min(x1, x2), max(x1, x2)))
+        elif abs(x1 - x2) < 0.25 and abs(y2 - y1) >= 0.3:
+            raw["V"].append((0.5 * (x1 + x2), min(y1, y2), max(y1, y2)))
+    out = []
+    for orient, items_all in raw.items():
+        # Cluster levels within 0.35 mm (tessellation jitter), then
+        # merge intervals across small gaps (crossing marks split
+        # long strokes into fragments).
+        clusters = []
+        for item in sorted(items_all):
+            if clusters and item[0] - clusters[-1][-1][0] <= 0.35:
+                clusters[-1].append(item)
+            else:
+                clusters.append([item])
+        for items in clusters:
+            levels = sorted(i[0] for i in items)
+            level = round(levels[len(levels) // 2], 3)
+            intervals = sorted((i[1], i[2]) for i in items)
+            merged = []
+            for a, b in intervals:
+                if merged and a - merged[-1][1] <= 2.5:
+                    merged[-1][1] = max(merged[-1][1], b)
+                else:
+                    merged.append([a, b])
+            for a, b in merged:
+                if b - a >= 1.0:
+                    out.append((orient, level, round(a, 3), round(b, 3)))
+    return out
+
+
+def _elevation_inner_lines(view: Dict[str, Any], mm_per_pt: float):
+    """Inner-face lines of an L elevation: (vertical, horizontal) lists
+    of (distance_from_nearest_edge, span, tangent_offset, side)."""
+    w_mm = view["w"] * mm_per_pt
+    h_mm = view["h"] * mm_per_pt
+    vert = []
+    horiz = []
+    segs = list(_view_segs_mm(view, mm_per_pt))
+    # The L-profile boundary polygon carries the inner-face edges
+    # even when segmenter stroke fragmentation drops their middles.
+    boundary = _outer_boundary_profile(view, mm_per_pt)
+    if boundary is not None:
+        ox, oy = boundary["origin"]
+        poly = boundary["polygon"]
+        for i in range(len(poly)):
+            x1, y1 = poly[i]
+            x2, y2 = poly[(i + 1) % len(poly)]
+            segs.append((x1 + ox, y1 + oy, x2 + ox, y2 + oy))
+    for orient, level, start, end in _merged_hv_lines(segs):
+        if orient == "V" and end - start >= 0.35 * h_mm:
+            dist, side = (level, "left") if level <= w_mm / 2.0 \
+                else (w_mm - level, "right")
+            if 0.5 < dist < 0.4 * min(w_mm, h_mm):
+                vert.append((round(dist, 3), round(end - start, 3),
+                             start, end, side))
+        if orient == "H" and end - start >= 0.35 * w_mm:
+            dist, side = (level, "bottom") if level <= h_mm / 2.0 \
+                else (h_mm - level, "top")
+            if 0.5 < dist < 0.4 * min(w_mm, h_mm):
+                horiz.append((round(dist, 3), round(end - start, 3),
+                              start, end, side))
+    return vert, horiz, w_mm, h_mm
+
+
+def _try_build_bent_sheet_bracket(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Two-leg bent sheet bracket: paired leg faces + L elevation.
+
+    Roles are assigned by extents (labels are heuristic): two leg face
+    profiles share the bracket width; the third view is the L-profile
+    elevation whose extents are the two leg lengths and whose inner
+    face lines give one sheet thickness, corroborated by a dimension
+    label.  Holes/slots are assigned from each leg face; side gussets
+    only when the elevation diagonal and symmetric strip lines in both
+    leg faces agree.  Plain rectangular leg faces with at most one
+    hole each are left to the generic L-bracket builder.
+    """
+    labels = _label_values(parsed)
+    leaders = parsed.get("leader_callouts") or []
+    bound_dias = tuple(
+        float(b["value_mm"]) for b in (parsed.get("_bound_callouts") or [])
+        if isinstance(b.get("value_mm"), (int, float)))
+    evidence_texts = tuple(
+        str(r.get("text") if isinstance(r, dict) else r)
+        for r in (parsed.get("remaining_callouts") or []))
+    view_items = [(vt, v) for vt, v in views_by_type.items()
+                  if v is not None and vt in ("top", "front", "side", "section")]
+    if len(view_items) < 3:
+        return None
+    profiles = {}
+    for vt, v in view_items:
+        p = _leg_face_profile(v, mm_per_pt)
+        if p is not None:
+            profiles[vt] = p
+
+    # Candidate assignments: elevation + two leg faces.
+    candidates = []
+    for e_vt, e_view in view_items:
+        e_w = e_view["w"] * mm_per_pt
+        e_h = e_view["h"] * mm_per_pt
+        face_items = [(vt, v) for vt, v in view_items
+                      if vt != e_vt and vt in profiles]
+        for i in range(len(face_items)):
+            for j in range(len(face_items)):
+                if i == j:
+                    continue
+                a_vt, _a_view = face_items[i]
+                b_vt, _b_view = face_items[j]
+                pa, pb = profiles[a_vt], profiles[b_vt]
+                for a_axis in (0, 1):
+                    for b_axis in (0, 1):
+                        wa = (pa["length"], pa["width"])[a_axis]
+                        wb = (pb["length"], pb["width"])[b_axis]
+                        if abs(wa - wb) > max(1.5, 0.03 * max(wa, wb)):
+                            continue
+                        leg_a = (pa["length"], pa["width"])[1 - a_axis]
+                        leg_b = (pb["length"], pb["width"])[1 - b_axis]
+                        # Elevation x = horizontal leg, y = vertical leg.
+                        if abs(e_w - leg_a) <= max(2.0, 0.04 * leg_a) \
+                                and abs(e_h - leg_b) <= max(2.0, 0.04 * leg_b):
+                            horiz = (a_vt, pa, a_axis, leg_a)
+                            vert = (b_vt, pb, b_axis, leg_b)
+                        elif abs(e_w - leg_b) <= max(2.0, 0.04 * leg_b) \
+                                and abs(e_h - leg_a) <= max(2.0, 0.04 * leg_a):
+                            horiz = (b_vt, pb, b_axis, leg_b)
+                            vert = (a_vt, pa, a_axis, leg_a)
+                        else:
+                            continue
+                        width = round(0.5 * (wa + wb), 3)
+                        # Preference: top-labelled horizontal leg,
+                        # elevation-flagged profile view, exact extents,
+                        # and an L-silhouette elevation (boundary area
+                        # well under its bbox, unlike a leg face).
+                        e_prof = profiles.get(e_vt)
+                        e_ratio = (e_prof["area"]
+                                   / max(e_prof["length"] * e_prof["width"], 1e-9)
+                                   if e_prof else 0.5)
+                        score = (0 if horiz[0] == "top" else 2) \
+                            + (0 if e_view.get("is_elevation") else 1) \
+                            + abs(wa - wb) / max(width, 1.0) \
+                            + 2.0 * e_ratio
+                        candidates.append((score, e_vt, e_view, horiz, vert,
+                                           width))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0])
+    _score, e_vt, e_view, horiz, vert, width = candidates[0]
+    h_vt, h_prof, h_waxis, leg_h = horiz
+    v_vt, v_prof, v_waxis, leg_v = vert
+    h_view = views_by_type[h_vt]
+    v_view = views_by_type[v_vt]
+    leg_h = round(leg_h, 3)
+    leg_v = round(leg_v, 3)
+    width = _snap_to_label(width, labels, tol=max(0.35, width * 0.01))
+    leg_h = _snap_to_label(leg_h, labels, tol=max(0.35, leg_h * 0.01))
+    leg_v = _snap_to_label(leg_v, labels, tol=max(0.35, leg_v * 0.01))
+
+    # Sheet thickness from elevation inner-face lines + label.
+    vert_lines, horiz_lines, e_w, e_h = _elevation_inner_lines(e_view, mm_per_pt)
+    # Bend corner: vertical inner line and horizontal inner line on
+    # adjacent sides (left+bottom or right+bottom etc.).  Thickness
+    # candidates must agree (one sheet) and match a dimension label.
+    thickness = None
+    bend_side_x = "left"
+    inner_v_line = None
+    inner_h_line = None
+    for vl in vert_lines:
+        for hl in horiz_lines:
+            if abs(vl[0] - hl[0]) > 0.4:
+                continue
+            t_cand = round(0.5 * (vl[0] + hl[0]), 3)
+            snapped = _snap_to_label(t_cand, labels, tol=0.35)
+            if abs(snapped - t_cand) > 0.35 or snapped >= 0.3 * min(leg_h, leg_v):
+                continue
+            thickness = snapped
+            bend_side_x = vl[4]
+            inner_v_line, inner_h_line = vl, hl
+            break
+        if thickness is not None:
+            break
+    if thickness is None:
+        return None
+    t = thickness
+    # Sheet-metal guard: a machined angle block (thick legs) is the
+    # generic L-bracket builder's class, and a counterbored-slot
+    # callout needs its nested-slot modeling.
+    if t > 0.12 * min(leg_h, leg_v) or t < 0.8:
+        return None
+    if any("COUNTERBORE" in txt.upper() and "SLOT" in txt.upper()
+           for txt in evidence_texts):
+        return None
+
+    # Bend inside radius from arc tangent offsets in the elevation:
+    # inner lines start one radius past the bend corner; outer lines
+    # start one (radius + t) past it.  No arc evidence -> precise
+    # question, sharp corner modeled.
+    bend_r = 0.0
+    tangent_cands = []
+    if inner_v_line is not None:
+        tangent_cands.append(inner_v_line[2] - t)
+    if inner_h_line is not None:
+        # Horizontal inner line x-range starts past the bend corner.
+        start = inner_h_line[2] if bend_side_x == "left" \
+            else e_w - inner_h_line[3]
+        tangent_cands.append(start - t)
+    tangent_cands = [c for c in tangent_cands if 0.2 < c < 0.4 * min(leg_h, leg_v)]
+    if tangent_cands and max(tangent_cands) - min(tangent_cands) <= 1.0:
+        bend_r = round(sorted(tangent_cands)[len(tangent_cands) // 2], 3)
+    if bend_r == 0.0:
+        # Outer bend arc in the elevation boundary: arc points near
+        # the bend corner lie on a circle of radius (bend_r + t)
+        # centred one radius from each outer face.  Solve the centre
+        # offset c from |p - (c, c)| = c per point; median is robust
+        # to gusset/diagonal points in the corner box.
+        boundary = _outer_boundary_profile(e_view, mm_per_pt)
+        if boundary is not None:
+            ox, oy = boundary["origin"]
+            box = t + 0.3 * min(leg_h, leg_v)
+            centres = []
+            for px, py in boundary["polygon"]:
+                x, y = px + ox, py + oy
+                if bend_side_x == "right":
+                    x = e_w - x
+                if 0.2 < x < box and 0.2 < y < box and x + y > t:
+                    # (x-c)^2 + (y-c)^2 = c^2  ->  c = (x+y) + sqrt(2xy)
+                    centres.append((x + y) + math.sqrt(2.0 * x * y))
+            centres = [c for c in centres if t + 0.2 < c < t + 0.4 * min(leg_h, leg_v)]
+            if len(centres) >= 3:
+                # RANSAC: the bend arc points agree on one centre;
+                # gusset diagonal / inner-arc points do not.
+                corner_pts = []
+                for px, py in boundary["polygon"]:
+                    x, y = px + ox, py + oy
+                    if bend_side_x == "right":
+                        x = e_w - x
+                    if 0.2 < x < box and 0.2 < y < box:
+                        corner_pts.append((x, y))
+                best_c, best_inliers = None, 0
+                for c in centres:
+                    inliers = sum(
+                        1 for x, y in corner_pts
+                        if abs(math.hypot(x - c, y - c) - c) <= 0.15)
+                    if inliers > best_inliers:
+                        best_c, best_inliers = c, inliers
+                if best_c is not None and best_inliers >= 4:
+                    bend_r = round(best_c - t, 3)
+
+    notes: List[str] = []
+    fillet_leaders = [lc for lc in leaders if lc["kind"] == "fillet_radius"]
+    if bend_r <= 0.2:
+        notes.append(
+            "Bent bracket bend inside radius is not dimensioned and no "
+            "bend arc is drawn in the elevation — confirm bend radius "
+            "before VERIFIED.")
+
+    # Per-leg face analysis: bend end, holes, slots, gusset strips.
+    def analyse_leg(vt, view, prof, w_axis, leg_len):
+        notes_leg: List[str] = []
+        holes = _assign_profile_circles(
+            prof, leaders, vt, notes_leg, note_counterbore=False,
+            evidence_texts=evidence_texts, snap_values=bound_dias,
+            thin_segs=_thin_segs_in_view(view, parsed, mm_per_pt),
+            pcd_values=_bound_pcd_values(parsed))
+        slots = []
+        for sl in _detect_slots_with_thin(view, parsed, mm_per_pt):
+            cx = sl["cx"] - prof["origin"][0]
+            cy = sl["cy"] - prof["origin"][1]
+            cand = {**sl, "cx": round(cx, 3), "cy": round(cy, 3)}
+            if _valid_interior_slot(cand, prof):
+                slots.append(cand)
+        # Coordinates in (width, leg) frame.
+        def to_wl(cx, cy):
+            return (cx, cy) if w_axis == 0 else (cy, cx)
+        # Bend end: full-width strip line at t..t+bend_r from an end,
+        # or far-end outline narrowing (rounded/chamfered tip).
+        strip_at = {0: False, 1: False}
+        gusset_strips = []  # (dist_from_width_edge, leg_start, leg_end)
+        rel_segs = [(x1 - prof["origin"][0], y1 - prof["origin"][1],
+                     x2 - prof["origin"][0], y2 - prof["origin"][1])
+                    for x1, y1, x2, y2 in prof["segs"]]
+        for orient, level, start, end in _merged_hv_lines(rel_segs):
+            # Map merged line to (width, leg) frame.
+            if w_axis == 0:
+                w_level, l_level = (level, None) if orient == "V" else (None, level)
+                w_span = (start, end) if orient == "H" else None
+                l_span = (start, end) if orient == "V" else None
+            else:
+                w_level, l_level = (level, None) if orient == "H" else (None, level)
+                w_span = (start, end) if orient == "V" else None
+                l_span = (start, end) if orient == "H" else None
+            if l_level is not None and w_span is not None \
+                    and w_span[1] - w_span[0] >= 0.7 * width:
+                for end_i in (0, 1):
+                    dist = l_level if end_i == 0 else leg_len - l_level
+                    if t - 0.35 <= dist <= t + bend_r + 0.75:
+                        strip_at[end_i] = True
+            if w_level is not None and l_span is not None \
+                    and l_span[1] - l_span[0] >= 4.0:
+                dist_edge = min(w_level, width - w_level)
+                if 0.5 < dist_edge < 0.25 * width:
+                    gusset_strips.append((round(dist_edge, 3),
+                                          round(l_span[0], 3),
+                                          round(l_span[1], 3)))
+        # Outline width near each leg end.
+        def outline_span(at_far):
+            lo = leg_len - 1.0 if at_far else 0.0
+            hi = leg_len if at_far else 1.0
+            ws = [to_wl(x, y)[0] for x, y in prof["polygon"]
+                  if lo - 0.1 <= to_wl(x, y)[1] <= hi + 0.1]
+            return (max(ws) - min(ws)) if len(ws) >= 2 else width
+        score = {0: 0.0, 1: 0.0}
+        for end in (0, 1):
+            if strip_at[end]:
+                score[end] += 2.0
+            if outline_span(at_far=(end == 0)) < width - 1.0:
+                score[end] += 1.0  # narrowed tip at opposite end
+        bend_at_far = score[1] > score[0]
+        if score[0] == score[1]:
+            # Fallback: holes/slots concentrated away from bend end.
+            bend_at_far = False
+        return {
+            "vt": vt, "view": view, "prof": prof, "w_axis": w_axis,
+            "leg_len": leg_len, "holes": holes, "slots": slots,
+            "notes": notes_leg, "bend_at_far": bend_at_far,
+            "gusset_strips": gusset_strips, "to_wl": to_wl,
+        }
+
+    leg_h_info = analyse_leg(h_vt, h_view, h_prof, h_waxis, leg_h)
+    leg_v_info = analyse_leg(v_vt, v_view, v_prof, v_waxis, leg_v)
+    notes.extend(leg_h_info["notes"])
+    notes.extend(leg_v_info["notes"])
+
+    # Plain rectangular faces, <=1 hole each, no slots/gussets: the
+    # generic L-bracket builder owns that class (tip rounding etc.).
+    def plain(info):
+        prof = info["prof"]
+        return prof["area"] >= 0.98 * prof["length"] * prof["width"] \
+            and len(info["holes"]) <= 1 and not info["slots"]
+    if plain(leg_h_info) and plain(leg_v_info):
+        return None
+
+    # Gussets: elevation diagonal + symmetric strips in both faces.
+    diagonal = None
+    for x1, y1, x2, y2 in _view_segs_mm(e_view, mm_per_pt):
+        if abs(x2 - x1) < 5.0 or abs(y2 - y1) < 5.0:
+            continue
+        length = math.hypot(x2 - x1, y2 - y1)
+        if length < 0.25 * min(e_w, e_h):
+            continue
+        # Endpoints near the two inner faces.
+        def near_inner(px, py):
+            dx = px - t if bend_side_x == "left" else (e_w - t) - px
+            return abs(dx) <= t + 2.0, abs(py - t) <= t + 2.0
+        a_v, a_h = near_inner(x1, y1)
+        b_v, b_h = near_inner(x2, y2)
+        if (a_v and b_h) or (a_h and b_v):
+            diagonal = (x1, y1, x2, y2)
+            break
+    gusset = None
+    strip_ds = []
+    for info in (leg_h_info, leg_v_info):
+        ds = sorted({d for d, _s, _e in info["gusset_strips"]})
+        # Symmetric pair: strip lines at the same distance from both
+        # width edges (recorded as distance-from-nearest-edge).
+        sym = [d for d in ds
+               if sum(1 for dd, _s, _e in info["gusset_strips"]
+                      if abs(dd - d) <= 0.3) >= 2]
+        strip_ds.append(sym)
+    if diagonal is not None and strip_ds[0] and strip_ds[1]:
+        g_cands = [d for d in strip_ds[0]
+                   if any(abs(d - other) <= 0.6 for other in strip_ds[1])]
+        if g_cands:
+            g = round(g_cands[0], 3)
+            extents = []
+            for info in (leg_h_info, leg_v_info):
+                ends = []
+                for d, s0, s1 in info["gusset_strips"]:
+                    if abs(d - g) > 0.6:
+                        continue
+                    # Extent from bend end along the leg.
+                    ends.append(info["leg_len"] - s0 if info["bend_at_far"]
+                                else s1)
+                extents.append(max(ends) if ends else 0.0)
+            if extents[0] > t + 3.0 and extents[1] > t + 3.0:
+                gusset = {"thickness": g, "extent_h": round(extents[0], 3),
+                          "extent_v": round(extents[1], 3)}
+    if diagonal is not None and gusset is None:
+        notes.append(
+            "Elevation diagonal indicates side gusset ribs, but gusset "
+            "thickness/extents are not determined by symmetric strip "
+            "lines in the leg faces — confirm gusset geometry before "
+            "VERIFIED.")
+    if gusset is not None and not _dim_matches(gusset["thickness"], labels) \
+            and not _dim_matches(width - 2.0 * gusset["thickness"], labels):
+        notes.append(
+            f"Gusset rib thickness {gusset['thickness']:g} mm from "
+            "calibrated drawn strip lines is not dimensioned — confirm "
+            "before VERIFIED.")
+
+    # Fillet/scallop callouts: arc windows in leg face outlines.
+    fillet_features = []
+    for lc in fillet_leaders:
+        r_call = float(lc["value_mm"])
+        qty = int(lc.get("quantity", 1) or 1)
+        found = 0
+        for info in (leg_h_info, leg_v_info):
+            found += _arc_windows_matching(info["prof"]["polygon"],
+                                           r_call, qty)
+            if found >= qty:
+                break
+        if found >= qty:
+            fillet_features.append({
+                "id": f"arc_fillet_r{r_call:g}", "feature_type": "fillet",
+                "source_view": lc.get("view_type") or h_vt,
+                "explicit_or_inferred": "explicit",
+                "params": {"radius_mm": round(r_call, 3),
+                           "arc_chain_count": found}})
+        elif abs(r_call - bend_r) <= 0.1 and bend_r > 0.2:
+            fillet_features.append({
+                "id": "bend_fillet", "feature_type": "fillet",
+                "source_view": e_vt, "explicit_or_inferred": "explicit",
+                "params": {"radius_mm": round(r_call, 3)}})
+        else:
+            notes.append(
+                f"Fillet radius callout '{lc.get('raw_text')}' "
+                f"(R{r_call:g} mm x{qty}) not modeled as exact fillets — "
+                f"only {found} profile arc chain(s) fit within ±0.1 mm; "
+                "confirm corner treatment.")
+
+    # Counterbore depth for concentric circles: not determined here.
+    for info in (leg_h_info, leg_v_info):
+        for h in info["holes"]:
+            _blocking_dias = _blocking_concentric_dias(h)
+            if _blocking_dias and not h.get("thread_depiction"):
+                notes.append(
+                    f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in _blocking_dias)} mm "
+                    f"around hole Ø{h['dias'][0]:g} mm in {info['vt']} leg "
+                    "face indicate a counterbore/step whose depth is not "
+                    "determined — confirm before VERIFIED.")
+
+    # Unexplained interior edges per leg face (bend strip + gusset
+    # strips explained).
+    for info in (leg_h_info, leg_v_info):
+        prof = info["prof"]
+        leg_len = info["leg_len"]
+        bend_span = t + bend_r + 1.0
+        if info["bend_at_far"]:
+            along_rect = (leg_len - bend_span, leg_len)
+        else:
+            along_rect = (0.0, bend_span)
+        explain = []
+        if info["w_axis"] == 0:
+            explain.append((0.0, along_rect[0], width, along_rect[1]))
+        else:
+            explain.append((along_rect[0], 0.0, along_rect[1], width))
+        if gusset is not None:
+            g = gusset["thickness"] + 0.6
+            extent = gusset["extent_h"] if info is leg_h_info \
+                else gusset["extent_v"]
+            if info["bend_at_far"]:
+                g_along = (leg_len - extent - 0.6, leg_len)
+            else:
+                g_along = (0.0, extent + 0.6)
+            for w_rect in ((0.0, g), (width - g, width)):
+                if info["w_axis"] == 0:
+                    explain.append((w_rect[0], g_along[0],
+                                    w_rect[1], g_along[1]))
+                else:
+                    explain.append((g_along[0], w_rect[0],
+                                    g_along[1], w_rect[1]))
+        unexplained_n, unexplained_len = _unexplained_interior_segs(
+            prof, info["holes"], info["slots"], [], explain_rects=explain)
+        if unexplained_n >= 2 or unexplained_len > width:
+            notes.append(
+                f"{unexplained_n} interior edge segment(s) "
+                f"({unexplained_len:g} mm) in {info['vt']} leg view not "
+                "assigned to modeled holes/slots/bend/gusset lines — "
+                "confirm unmodeled feature geometry.")
+
+    # ---- solid -------------------------------------------------------
+    # Frame: X width centred, Y depth (bend outer face -leg_h/2),
+    # Z from horizontal-leg bottom -t/2; vertical leg rises leg_v.
+    def leg_coords(info, cx, cy):
+        """Face coords -> (width_coord 0..W, leg_coord from bend end)."""
+        w_c, l_c = info["to_wl"](cx, cy)
+        if info["bend_at_far"]:
+            l_c = info["leg_len"] - l_c
+        return round(w_c, 3), round(l_c, 3)
+
+    def face_polygon_wl(info):
+        pts = []
+        for x, y in info["prof"]["polygon"]:
+            w_c, l_c = leg_coords(info, x, y)
+            pts.append((w_c - width / 2.0, l_c))
+        return pts
+
+    ops: List[Dict[str, Any]] = []
+    feats: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": e_vt, "explicit_or_inferred": "explicit",
+        "params": {"length_mm": width, "width_mm": leg_h,
+                   "height_mm": leg_v, "thickness_mm": t,
+                   **({"bend_radius_mm": bend_r} if bend_r > 0.2 else {}),
+                   **({"gusset_thickness_mm": gusset["thickness"]}
+                      if gusset else {})}}]
+    feats.extend(fillet_features)
+    if bend_r > 0.2 and not any(f["id"] == "bend_fillet"
+                                for f in fillet_features):
+        feats.append({"id": "bend_fillet", "feature_type": "fillet",
+                      "source_view": e_vt,
+                      "explicit_or_inferred": "explicit",
+                      "params": {"radius_mm": bend_r}})
+    # Vertical leg plate (boss in X-Z plane at back strip).
+    v_poly = [(round(x, 3), round(l_c - t / 2.0, 3))
+              for x, l_c in face_polygon_wl(leg_v_info)]
+    v_origin = [0.0, -leg_h / 2.0, 0.0]
+    v_pts = [_sketch_xy([x, -leg_h / 2.0, z], v_origin, [0, 1, 0], [1, 0, 0])
+             for x, z in v_poly]
+    ops.append({
+        "id": "vertical_leg",
+        "name": f"Vertical leg {width:g}x{leg_v:g}x{t:g} mm",
+        "op_type": "extrude_boss",
+        "sketch_plane": _face_plane(v_origin, [0, 1, 0], [1, 0, 0]),
+        "entities": _poly_line_entities("vertical_leg", v_pts),
+        "constraints": [],
+        "params": {"depth": t, "direction": "+", "both": False}})
+    feats.append({"id": "vertical_leg", "feature_type": "leg",
+                  "source_view": v_vt, "explicit_or_inferred": "explicit",
+                  "params": {"length_mm": width, "height_mm": leg_v,
+                             "thickness_mm": t}})
+    feats.append({"id": "horizontal_leg", "feature_type": "leg",
+                  "source_view": h_vt, "explicit_or_inferred": "explicit",
+                  "params": {"length_mm": width, "width_mm": leg_h,
+                             "thickness_mm": t}})
+    # Bend annulus sector across the width.
+    if bend_r > 0.2:
+        yc = -leg_h / 2.0 + t + bend_r
+        zc = -t / 2.0 + t + bend_r
+        sector = []
+        for k in range(9):
+            ang = math.radians(180.0 + 90.0 * k / 8.0)
+            sector.append((yc + bend_r * math.cos(ang),
+                           zc + bend_r * math.sin(ang)))
+        for k in range(8, -1, -1):
+            ang = math.radians(180.0 + 90.0 * k / 8.0)
+            sector.append((yc + (bend_r + t) * math.cos(ang),
+                           zc + (bend_r + t) * math.sin(ang)))
+        b_origin = [-width / 2.0, 0.0, 0.0]
+        b_pts = [_sketch_xy([-width / 2.0, y, z], b_origin,
+                            [1, 0, 0], [0, 1, 0]) for y, z in sector]
+        ops.append({
+            "id": "bend_sector",
+            "name": f"Bend R{bend_r:g} mm (t={t:g})",
+            "op_type": "extrude_boss",
+            "sketch_plane": _face_plane(b_origin, [1, 0, 0], [0, 1, 0]),
+            "entities": _poly_line_entities("bend_sector", b_pts),
+            "constraints": [],
+            "params": {"depth": width, "direction": "+", "both": False}})
+    # Gusset ribs at both width edges.
+    if gusset is not None:
+        g = gusset["thickness"]
+        tri = [(-leg_h / 2.0 + t, -t / 2.0 + t),
+               (-leg_h / 2.0 + gusset["extent_h"], -t / 2.0 + t),
+               (-leg_h / 2.0 + t, -t / 2.0 + gusset["extent_v"])]
+        for side_name, x_face in (("left", -width / 2.0),
+                                  ("right", width / 2.0 - g)):
+            origin = [x_face, 0.0, 0.0]
+            pts = [_sketch_xy([x_face, y, z], origin, [1, 0, 0], [0, 1, 0])
+                   for y, z in tri]
+            ops.append({
+                "id": f"gusset_{side_name}",
+                "name": f"Side gusset rib ({side_name}, t={g:g} mm)",
+                "op_type": "extrude_boss",
+                "sketch_plane": _face_plane(origin, [1, 0, 0], [0, 1, 0]),
+                "entities": _poly_line_entities(f"gusset_{side_name}", pts),
+                "constraints": [],
+                "params": {"depth": g, "direction": "+", "both": False}})
+            feats.append({"id": f"gusset_{side_name}",
+                          "feature_type": "rib", "source_view": e_vt,
+                          "explicit_or_inferred": "explicit",
+                          "params": {"thickness_mm": g,
+                                     "extent_h_mm": gusset["extent_h"],
+                                     "extent_v_mm": gusset["extent_v"]}})
+    # Holes and slots per leg.
+    for info, is_horiz in ((leg_h_info, True), (leg_v_info, False)):
+        for hi, h in enumerate(info["holes"]):
+            w_c, l_c = leg_coords(info, h["cx"], h["cy"])
+            hid = f"{info['vt']}_hole_{hi + 1}"
+            if is_horiz:
+                centre = [w_c - width / 2.0, -leg_h / 2.0 + l_c, -t / 2.0]
+                normal, x_dir = [0, 0, 1], [1, 0, 0]
+                pos = centre
+                orient = [0.0, 0.0, 1.0]
+            else:
+                centre = [w_c - width / 2.0, -leg_h / 2.0, -t / 2.0 + l_c]
+                normal, x_dir = [0, 1, 0], [1, 0, 0]
+                pos = centre
+                orient = [0.0, 1.0, 0.0]
+            ops.append(_circle_cut_op(
+                hid, f"Leg hole Ø{h['diameter']:g} mm ({info['vt']})",
+                centre, normal, x_dir, h["diameter"], t + 2.0))
+            feats.append({
+                "id": hid, "feature_type": "through_hole",
+                "position_mm": [round(v, 3) for v in pos],
+                "orientation": orient, "source_view": info["vt"],
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": h["diameter"], "depth_mm": t,
+                           "x_from_left_mm": round(w_c, 3),
+                           "y_from_bend_mm": round(l_c, 3),
+                           "x_from_centre_mm": round(abs(w_c - width / 2.0), 3),
+                           "y_from_centre_mm": round(abs(l_c - info["leg_len"] / 2.0), 3)}})
+        for si, sl in enumerate(info["slots"]):
+            w_c, l_c = leg_coords(info, sl["cx"], sl["cy"])
+            sid = f"{info['vt']}_slot_{si + 1}"
+            # Slot length direction in (width, leg) frame.
+            along_leg = (sl["angle_deg"] == 90.0) == (info["w_axis"] == 0)
+            angle = 90.0 if along_leg else 0.0
+            if is_horiz:
+                origin = [w_c - width / 2.0, -leg_h / 2.0 + l_c, t / 2.0 + 1.0]
+                plane = _face_plane(origin, [0, 0, 1], [1, 0, 0])
+                direction = "-"
+                pos = [origin[0], origin[1], 0.0]
+                orient = [0.0, 0.0, 1.0]
+            else:
+                origin = [w_c - width / 2.0, -leg_h / 2.0 - 1.0,
+                          -t / 2.0 + l_c]
+                plane = _face_plane(origin, [0, 1, 0], [1, 0, 0])
+                direction = "+"
+                pos = [origin[0], -leg_h / 2.0, origin[2]]
+                orient = [0.0, 1.0, 0.0]
+                # Sketch y = -Z for normal +Y / x_dir +X.
+                angle = -angle
+            ops.append({
+                "id": sid,
+                "name": f"Leg slot {sl['width']:g}x{sl['length']:g} mm ({info['vt']})",
+                "op_type": "extrude_cut", "sketch_plane": plane,
+                "entities": [{"id": f"{sid}_e", "kind": "slot", "cx": 0.0,
+                              "cy": 0.0, "length": sl["length"],
+                              "width": sl["width"], "angle_deg": angle}],
+                "constraints": [],
+                "params": {"depth": round(t + 2.0, 3),
+                           "direction": direction, "both": False}})
+            feats.append({
+                "id": sid, "feature_type": "slot",
+                "position_mm": [round(v, 3) for v in pos],
+                "orientation": orient, "source_view": info["vt"],
+                "explicit_or_inferred": "explicit",
+                "params": {"length_mm": sl["length"],
+                           "width_mm": sl["width"], "depth_mm": t,
+                           "centre_distance_mm": round(sl["length"] - sl["width"], 3),
+                           "x_from_left_mm": round(w_c, 3),
+                           "y_from_bend_mm": round(l_c, 3),
+                           "spacing_from_bend_mm": round(l_c, 3)}})
+        # Slot spacing across width (common bound dimension).
+        if len(info["slots"]) >= 2:
+            ws = sorted(leg_coords(info, sl["cx"], sl["cy"])[0]
+                        for sl in info["slots"])
+            feats.append({
+                "id": f"{info['vt']}_slot_spacing",
+                "feature_type": "slot_spacing", "source_view": info["vt"],
+                "explicit_or_inferred": "explicit",
+                "params": {"spacing_mm": round(ws[-1] - ws[0], 3)}})
+    h_poly = [(round(x, 3), round(-leg_h / 2.0 + l_c, 3))
+              for x, l_c in face_polygon_wl(leg_h_info)]
+    # Re-axis local (width, leg_h, leg_v) to the labeled views: when
+    # the labeled front view is the L elevation, leg_h must lie on X
+    # (front projection = L silhouette), not width.  Signs keep the
+    # bend corner on the side the elevation draws it.
+    _perm = _choose_axis_perm(
+        [(h_vt, (0, 1) if h_waxis == 0 else (1, 0)),
+         (v_vt, (0, 2) if v_waxis == 0 else (2, 0)),
+         (e_vt, (1, 2))],
+        prefer_up_axis=2)
+    _signs = _axis_signs(_perm, {
+        1: 1 if bend_side_x == "left" else -1,
+        2: 1 if inner_h_line is None or inner_h_line[4] == "bottom"
+        else -1})
+    _plane, _uv, _trans = _profile_plane_frame(
+        _perm, _signs, (0, 1), (0.0, 0.0, 0.0), t)
+    _reorient_ops_feats(ops, feats, _perm, _signs, _trans)
+    _extents = (width, leg_h, leg_v)
+    _env = _envelope_drawing_axes(_perm, _extents)
+    for _f in feats:
+        if _f.get("feature_type") == "outer_envelope":
+            _f["params"].update({"length_mm": _env[0],
+                                 "width_mm": _env[1],
+                                 "height_mm": _env[2]})
+    _poly_uv = [[round(_signs[_uv[0]] * p[_uv[0]], 3),
+                 round(_signs[_uv[1]] * p[_uv[1]], 3)] for p in h_poly]
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"Bent Sheet Bracket ({width:g}x{leg_h:g}x{leg_v:g} mm, "
+                   f"t={t:g})"),
+        units="mm", projection=projection,
+        length=_extents[_uv[0]], width=_extents[_uv[1]], height=t,
+        profile_polygon=_poly_uv,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops,
+        feature_graph={"source": "vector_pdf_bent_sheet_bracket",
+                       "profile_plane": _plane, "profile_view": h_vt,
+                       "thickness_mm": t,
+                       "envelope_mm": _env,
+                       **({"bend_radius_mm": bend_r} if bend_r > 0.2 else {}),
+                       **({"gusset_thickness_mm": gusset["thickness"]}
+                          if gusset else {})},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, feats
+
+
+
+def _try_build_cast_motor_bracket(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Cast L bracket: base plate + vertical wall with large bore +
+    side gusset ribs (motor mounting bracket class).
+
+    Roles by extents: wall face (large bore circle, W x H), plan
+    (W x D footprint), side elevation (D x H L/gusset silhouette).
+    Wall/base thicknesses from elevation profile edges corroborated
+    by dimension labels; gusset thickness from strip lines outside
+    the wall width in the wall face; counterbore modeled only with
+    depth evidence in the elevation, else one precise question.
+    Threaded holes with no assigned circles block by name.
+    """
+    labels = _label_values(parsed)
+    leaders = parsed.get("leader_callouts") or []
+
+    def snap_label(value, tol):
+        # Prefer the printed (round) dimension over a bracketed
+        # inch-conversion value that happens to lie marginally closer.
+        cands = [v for v in labels if abs(v - value) <= tol]
+        if not cands:
+            return round(value, 3)
+        def penalty(v):
+            decimals = len(f"{v:.3f}".rstrip("0").split(".")[1]) \
+                if "." in f"{v:.3f}".rstrip("0") else 0
+            return abs(v - value) + 0.04 * decimals
+        return round(min(cands, key=penalty), 3)
+
+    view_items = [(vt, v) for vt, v in views_by_type.items()
+                  if v is not None and vt in ("top", "front", "side", "section")]
+    if len(view_items) < 3:
+        return None
+    profiles = {}
+    for vt, v in view_items:
+        p = _extract_view_profile(v, mm_per_pt)
+        if p is not None:
+            profiles[vt] = p
+    # Wall face: large bore circle.
+    wall = None
+    for vt, v in view_items:
+        if vt not in profiles:
+            continue
+        prof = profiles[vt]
+        circles = [c for c in _view_circles_mm(v, mm_per_pt)
+                   if c["diameter"] >= 0.3 * min(prof["length"], prof["width"])]
+        if not circles:
+            continue
+        bore = max(circles, key=lambda c: c["diameter"])
+        wall = (vt, v, prof, bore)
+        break
+    if wall is None:
+        return None
+    w_vt, w_view, w_prof, bore_c = wall
+    # Wall face axes: width = longer extent matching plan width.
+    plan = None
+    elev = None
+    for vt, v in view_items:
+        if vt == w_vt or vt not in profiles:
+            continue
+        prof = profiles[vt]
+        for w_axis in (0, 1):
+            width = (w_prof["length"], w_prof["width"])[w_axis]
+            height = (w_prof["length"], w_prof["width"])[1 - w_axis]
+            for p_axis in (0, 1):
+                p_width = (prof["length"], prof["width"])[p_axis]
+                depth = (prof["length"], prof["width"])[1 - p_axis]
+                if abs(p_width - width) > max(2.0, 0.03 * width):
+                    continue
+                # Elevation is the remaining view: D x H.
+                for e_vt, e_view in view_items:
+                    if e_vt in (w_vt, vt):
+                        continue
+                    e_w = e_view["w"] * mm_per_pt
+                    e_h = e_view["h"] * mm_per_pt
+                    if abs(e_w - depth) <= max(2.5, 0.04 * depth) \
+                            and abs(e_h - height) <= max(2.5, 0.04 * height):
+                        plan = (vt, v, prof, p_axis, depth)
+                        elev = (e_vt, e_view)
+                        wall_axis = w_axis
+                        break
+                if plan:
+                    break
+            if plan:
+                break
+        if plan:
+            break
+    if plan is None or elev is None:
+        return None
+    p_vt, p_view, p_prof, p_axis, depth = plan
+    e_vt, e_view = elev
+    width = (w_prof["length"], w_prof["width"])[wall_axis]
+    height = (w_prof["length"], w_prof["width"])[1 - wall_axis]
+    width = snap_label(round(width, 3), tol=max(0.35, width * 0.01))
+    height = snap_label(round(height, 3), tol=max(0.35, height * 0.01))
+    depth = snap_label(round(depth, 3), tol=max(0.35, depth * 0.01))
+    if min(width, height, depth) < 15.0:
+        return None
+
+    # Thicknesses from elevation profile edges + labels.
+    e_prof = profiles.get(e_vt) or _outer_boundary_profile(e_view, mm_per_pt)
+    if e_prof is None:
+        return None
+    e_poly = e_prof["polygon"]
+    # Elevation coords: x = depth from wall outer face, y = height.
+    # (Mirror if wall is on the right: wall strip at high x.)
+    top_xs = [x for x, y in e_poly if y >= height - 1.0]
+    wall_on_left = (sum(top_xs) / len(top_xs) < depth / 2.0) if top_xs else True
+
+    def ex(x):
+        return x if wall_on_left else depth - x
+
+    t_wall = None
+    t_base = None
+    for i in range(len(e_poly)):
+        x1, y1 = e_poly[i]
+        x2, y2 = e_poly[(i + 1) % len(e_poly)]
+        x1, x2 = ex(x1), ex(x2)
+        # Vertical inner wall face edge.
+        if abs(x1 - x2) < 0.4 and abs(y2 - y1) > 0.25 * height \
+                and 0.5 < x1 < 0.35 * depth:
+            snapped = snap_label(round(x1, 3), tol=0.6)
+            if abs(snapped - x1) <= 0.6:
+                t_wall = snapped
+        # Horizontal base top edge.
+        if abs(y1 - y2) < max(0.4, 0.03 * abs(x2 - x1)) \
+                and abs(x2 - x1) > 0.3 * depth \
+                and 0.5 < y1 < 0.35 * height:
+            level = round(0.5 * (y1 + y2), 3)
+            snapped = snap_label(level, tol=0.6)
+            if abs(snapped - level) <= 0.6:
+                t_base = snapped
+    if t_wall is None or t_base is None:
+        return None
+    if abs(t_wall - t_base) <= 0.4:
+        return None  # equal sheet thickness: bent builder territory
+
+    notes: List[str] = []
+    # Wall width / gusset strips from wall face profile (width, height frame).
+    def w_wl(x, y):
+        return (x, y) if wall_axis == 0 else (y, x)
+
+    top_pts = [(w_wl(x, y)[0], w_wl(x, y)[1]) for x, y in w_prof["polygon"]
+               if w_wl(x, y)[1] >= height - 1.0]
+    if not top_pts:
+        return None
+    wall_x0 = min(p[0] for p in top_pts)
+    wall_x1 = max(p[0] for p in top_pts)
+    wall_w = round(wall_x1 - wall_x0, 3)
+    wall_w = snap_label(wall_w, tol=max(0.35, wall_w * 0.01))
+    wall_x0 = round((width - wall_w) / 2.0, 3)
+    wall_x1 = round(wall_x0 + wall_w, 3)
+    # Gusset outer faces: profile extent at mid height outside wall.
+    mid_xs = [w_wl(x, y)[0] for x, y in w_prof["polygon"]
+              if 0.25 * height <= w_wl(x, y)[1] <= 0.75 * height]
+    gusset = None
+    if mid_xs:
+        g_left = wall_x0 - min(mid_xs)
+        g_right = max(mid_xs) - wall_x1
+        if g_left > 1.0 and g_right > 1.0 and abs(g_left - g_right) <= 1.0:
+            g = round(0.5 * (g_left + g_right), 3)
+            g_snapped = snap_label(g, tol=0.6)
+            if abs(g_snapped - g) <= 0.6:
+                g = g_snapped
+            else:
+                notes.append(
+                    f"Gusset rib thickness {g:g} mm from calibrated drawn "
+                    "strip lines is not dimensioned — confirm before "
+                    "VERIFIED.")
+            gusset = {"thickness": g,
+                      "x_left": round(wall_x0 - g, 3),
+                      "x_right": round(wall_x1, 3)}
+    # Gusset diagonal extents from elevation profile.
+    diag = None
+    for i in range(len(e_poly)):
+        x1, y1 = e_poly[i]
+        x2, y2 = e_poly[(i + 1) % len(e_poly)]
+        x1, x2 = ex(x1), ex(x2)
+        if abs(x2 - x1) > 0.15 * depth and abs(y2 - y1) > 0.15 * height:
+            diag = (x1, y1, x2, y2)
+            break
+    if gusset is not None and diag is not None:
+        gusset["extent_h"] = round(max(diag[0], diag[2]), 3)
+        gusset["extent_v"] = round(max(diag[1], diag[3]), 3)
+    elif gusset is not None:
+        notes.append(
+            "Side gusset ribs indicated by strip lines, but gusset "
+            "diagonal extents are not determined in the elevation — "
+            "confirm gusset geometry before VERIFIED.")
+        gusset = None
+    elif diag is not None:
+        notes.append(
+            "Elevation diagonal indicates side gusset ribs, but gusset "
+            "thickness is not determined by strip lines in the wall "
+            "face — confirm gusset geometry before VERIFIED.")
+
+    # Bore + counterbore.
+    bore_dia = round(bore_c["diameter"], 3)
+    leader_dias = sorted({float(lc["value_mm"]) for lc in leaders
+                          if lc["kind"] == "diameter"
+                          and isinstance(lc.get("value_mm"), (int, float))})
+    for d in leader_dias:
+        if abs(d - bore_dia) <= max(0.35, bore_dia * 0.012):
+            bore_dia = round(d, 3)
+    bore_w, bore_h = w_wl(bore_c["cx"] - w_prof["origin"][0],
+                          bore_c["cy"] - w_prof["origin"][1])
+    cb_dia = None
+    for d in leader_dias:
+        if bore_dia + 0.3 < d <= bore_dia * 1.25:
+            cb_dia = round(d, 3)
+    cb_depth = None
+    if cb_dia is not None:
+        # Depth evidence: elevation vertical line inside the wall
+        # thickness at a dimensioned distance from a wall face.
+        vert_lines, _hl, _ew, _eh = _elevation_inner_lines(e_view, mm_per_pt)
+        for dist, span, _s, _e, side in vert_lines:
+            for cand in (dist, t_wall - dist):
+                if 0.5 < cand < t_wall - 0.3:
+                    snapped = snap_label(round(cand, 3), tol=0.35)
+                    if abs(snapped - cand) <= 0.35:
+                        cb_depth = snapped
+        if cb_depth is None:
+            notes.append(
+                f"Counterbore Ø{cb_dia:g} mm around bore Ø{bore_dia:g} mm "
+                "— counterbore depth not determined by callout or "
+                "elevation; confirm depth before VERIFIED.")
+
+    # Other circles in wall/plan faces: through holes.
+    def face_holes(vt, view, prof, axis, skip_bore=False):
+        holes = []
+        for c in _view_circles_mm(view, mm_per_pt):
+            cx = c["cx"] - prof["origin"][0]
+            cy = c["cy"] - prof["origin"][1]
+            if skip_bore and math.hypot(cx - (bore_c["cx"] - w_prof["origin"][0]),
+                                        cy - (bore_c["cy"] - w_prof["origin"][1])) <= 0.6:
+                continue
+            if c["diameter"] < 1.0:
+                continue
+            w_c, l_c = (cx, cy) if axis == 0 else (cy, cx)
+            holes.append({"w": round(w_c, 3), "l": round(l_c, 3),
+                          "diameter": round(c["diameter"], 3)})
+        return holes
+
+    wall_holes = face_holes(w_vt, w_view, w_prof, wall_axis, skip_bore=True)
+    plan_holes = face_holes(p_vt, p_view, p_prof, p_axis)
+
+    # Base mounting slots: identical obround loops in the plan view
+    # (closed chord components with a slot aspect), snapped to the
+    # bound slot size/position dimensions.  A fourth corner merged
+    # with a centreline is completed only from three identical slots
+    # on a rectangle (pattern symmetry is the evidence).
+    base_slots: List[Dict[str, Any]] = []
+    _slot_comps = []
+    _psegs = [s for s in _view_segs_mm(p_view, mm_per_pt)
+              if 0.05 <= math.hypot(s[2] - s[0], s[3] - s[1])
+              <= max(6.0, 0.2 * max(width, depth))]
+    if len(_psegs) >= 12:
+        from collections import defaultdict as _dd
+        _parent = list(range(len(_psegs)))
+
+        def _find(a):
+            while _parent[a] != a:
+                _parent[a] = _parent[_parent[a]]
+                a = _parent[a]
+            return a
+
+        _grid = _dd(list)
+        _pts = []
+        for s in _psegs:
+            _pts += [(s[0], s[1]), (s[2], s[3])]
+        for i, (x, y) in enumerate(_pts):
+            _grid[(int(x // 0.4), int(y // 0.4))].append(i)
+        for i, (x, y) in enumerate(_pts):
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    for j in _grid.get((int(x // 0.4) + dx,
+                                        int(y // 0.4) + dy), []):
+                        if j > i and math.hypot(
+                                x - _pts[j][0], y - _pts[j][1]) <= 0.4:
+                            a, b = _find(i // 2), _find(j // 2)
+                            if a != b:
+                                _parent[a] = b
+        _comps = _dd(list)
+        for i, s in enumerate(_psegs):
+            _comps[_find(i)].append(s)
+        for comp in _comps.values():
+            if len(comp) < 12:
+                continue
+            xs = [s[0] for s in comp] + [s[2] for s in comp]
+            ys = [s[1] for s in comp] + [s[3] for s in comp]
+            bw, bh = max(xs) - min(xs), max(ys) - min(ys)
+            if min(bw, bh) < 2.5 or not 1.25 <= max(bw, bh) / min(bw, bh) <= 2.6:
+                continue
+            if max(bw, bh) > 0.3 * max(width, depth):
+                continue
+            _slot_comps.append({
+                "cx": round(0.5 * (min(xs) + max(xs)), 3),
+                "cy": round(0.5 * (min(ys) + max(ys)), 3),
+                "bw": round(bw, 3), "bh": round(bh, 3)})
+    _slot_groups: List[List[Dict[str, Any]]] = []
+    for comp in _slot_comps:
+        grp = next((g for g in _slot_groups
+                    if abs(g[0]["bw"] - comp["bw"]) <= 0.15
+                    and abs(g[0]["bh"] - comp["bh"]) <= 0.15), None)
+        if grp is None:
+            grp = []
+            _slot_groups.append(grp)
+        grp.append(comp)
+    _slot_groups = [g for g in _slot_groups if len(g) >= 2]
+    if _slot_groups:
+        grp = max(_slot_groups, key=len)
+        # Rectangle completion from three identical corner slots.
+        if len(grp) == 3:
+            xs = sorted({round(c["cx"], 1) for c in grp})
+            ys = sorted({round(c["cy"], 1) for c in grp})
+            if len(xs) == 2 and len(ys) == 2:
+                have = {(round(c["cx"], 1), round(c["cy"], 1)) for c in grp}
+                missing_corner = [(x, y) for x in xs for y in ys
+                                  if (x, y) not in have]
+                if len(missing_corner) == 1:
+                    grp = grp + [{**grp[0],
+                                  "cx": missing_corner[0][0],
+                                  "cy": missing_corner[0][1]}]
+        for comp in grp:
+            length_s = snap_label(round(max(comp["bw"], comp["bh"]), 3),
+                                  tol=0.35)
+            width_s = snap_label(round(min(comp["bw"], comp["bh"]), 3),
+                                 tol=0.35)
+            along_width = (comp["bw"] >= comp["bh"]) == (p_axis == 0)
+            w_c = comp["cx"] if p_axis == 0 else comp["cy"]
+            d_c = comp["cy"] if p_axis == 0 else comp["cx"]
+            base_slots.append({
+                "w": snap_label(round(w_c, 3), tol=0.2),
+                "l": snap_label(round(d_c, 3), tol=0.2),
+                "length": length_s, "width": width_s,
+                "along_width": along_width})
+        base_slots.sort(key=lambda s: (s["l"], s["w"]))
+
+    # Threaded holes: tessellated depiction circles in the wall/plan
+    # faces (segmenter circle detector rejects them at catalog
+    # scale).  An identical-diameter group matching the callout
+    # quantity is modeled at the tap-drill (or major, when no pitch
+    # is stated) diameter through its face; threaded depth itself
+    # remains one precise question.
+    def recovered_groups(prof, axis, face_w, face_l, skip_centre=None):
+        groups: List[List[Dict[str, Any]]] = []
+        for c in _recover_tessellated_circles(prof):
+            w_c = c["cx"] if axis == 0 else c["cy"]
+            l_c = c["cy"] if axis == 0 else c["cx"]
+            if not (0.5 < w_c < face_w - 0.5 and 0.5 < l_c < face_l - 0.5):
+                continue
+            if skip_centre is not None and math.hypot(
+                    w_c - skip_centre[0], l_c - skip_centre[1]) <= 0.6:
+                continue
+            hole = {"w": round(w_c, 3), "l": round(l_c, 3),
+                    "diameter": round(c["diameter"], 3)}
+            grp = next((g for g in groups
+                        if abs(g[0]["diameter"] - hole["diameter"]) <= 0.15),
+                       None)
+            if grp is None:
+                grp = []
+                groups.append(grp)
+            grp.append(hole)
+        return groups
+
+    _rec_wall = recovered_groups(w_prof, wall_axis, width, height,
+                                 skip_centre=(bore_w, bore_h))
+    _rec_plan = recovered_groups(p_prof, p_axis, width, depth)
+    thread_questions = []
+    thread_holes: List[Dict[str, Any]] = []  # {face, holes, pt, dia}
+    assigned_dias = [h["diameter"] for h in wall_holes + plan_holes]
+    for rec in parsed.get("_bound_callouts") or []:
+        if rec.get("kind") != "thread_callout":
+            continue
+        pt = _parse_thread_callout(rec)
+        if pt is None or pt["designation"] in thread_questions:
+            continue
+        lo = (pt["tap_drill_mm"] - 0.4 if pt.get("tap_drill_mm") is not None
+              else pt["major_mm"] - 0.15)
+        matched = [d for d in assigned_dias if lo <= d <= pt["major_mm"] + 0.4]
+        if len(matched) >= pt["quantity"]:
+            continue
+        # Depiction group: exact quantity, drawn diameter below the
+        # major (minor/tap depiction), not a coincidental big circle.
+        found = None
+        for face, groups in (("wall", _rec_wall), ("plan", _rec_plan)):
+            for grp in groups:
+                if len(grp) == pt["quantity"] and \
+                        0.4 * pt["major_mm"] <= grp[0]["diameter"] \
+                        <= pt["major_mm"] + 0.4:
+                    found = (face, grp)
+                    break
+            if found:
+                break
+        if found is not None:
+            face, grp = found
+            dia = pt["tap_drill_mm"] if pt.get("tap_drill_mm") else pt["major_mm"]
+            thread_holes.append({"face": face, "holes": grp,
+                                 "pt": pt, "diameter": round(float(dia), 3)})
+            thread_questions.append(pt["designation"])
+            face_t = t_wall if face == "wall" else t_base
+            notes.append(
+                f"{pt['quantity']}x thread {pt['designation']} modeled at "
+                f"{'tap-drill' if pt.get('tap_drill_mm') else 'major'} "
+                f"Ø{dia:g} mm through the {face} (t={face_t:g} mm) at the "
+                f"drawn Ø{grp[0]['diameter']:g} mm depiction pattern "
+                "positions — confirm threaded depth (through vs blind) "
+                "before VERIFIED.")
+            continue
+        thread_questions.append(pt["designation"])
+        notes.append(
+            f"{pt['quantity']}x thread {pt['designation']} not modeled: "
+            "no assigned hole circles at the thread major/tap diameter "
+            "in the wall/plan faces — confirm threaded hole positions "
+            "and depth before VERIFIED.")
+
+    # ---- solid -------------------------------------------------------
+    # Frame: X width centred, Y depth (wall outer face -depth/2),
+    # Z base bottom -t_base/2.
+    def p_wl(x, y):
+        return (x, y) if p_axis == 0 else (y, x)
+
+    # Base footprint: convex hull of plan profile (chamfered corners),
+    # oriented so wall strip is at the back (plan l=0 side checked by
+    # wall strip line level; hull is symmetric enough for footprint).
+    hull_pts = [(p_wl(x, y)[0] - width / 2.0, p_wl(x, y)[1] - depth / 2.0)
+                for x, y in p_prof["polygon"]]
+    hull_pts = sorted(set((round(x, 3), round(y, 3)) for x, y in hull_pts))
+
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+
+    lower = []
+    for p in hull_pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(hull_pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = lower[:-1] + upper[:-1]
+    if len(hull) < 4:
+        return None
+    ops: List[Dict[str, Any]] = []
+    feats: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": e_vt, "explicit_or_inferred": "explicit",
+        "params": {"length_mm": width, "width_mm": depth,
+                   "height_mm": height, "wall_thickness_mm": t_wall,
+                   "base_thickness_mm": t_base,
+                   "wall_width_mm": wall_w,
+                   **({"gusset_thickness_mm": gusset["thickness"]}
+                      if gusset else {})}}]
+    # Wall plate with top outline from wall face profile.
+    wall_top = []
+    for x, y in w_prof["polygon"]:
+        w_c, h_c = w_wl(x, y)
+        if h_c >= 0.75 * height and wall_x0 - 1.0 <= w_c <= wall_x1 + 1.0:
+            wall_top.append((round(w_c - width / 2.0, 3),
+                             round(h_c - t_base / 2.0, 3)))
+    wall_top = sorted(set(wall_top))
+    wall_poly = [(wall_x0 - width / 2.0, -t_base / 2.0),
+                 (wall_x1 - width / 2.0, -t_base / 2.0)]
+    # Top edge right-to-left along extracted outline.
+    wall_poly += [(x, z) for x, z in reversed(wall_top)
+                  if z > height - t_base / 2.0 - 0.25 * height]
+    if len(wall_poly) < 4:
+        wall_poly = [(wall_x0 - width / 2.0, -t_base / 2.0),
+                     (wall_x1 - width / 2.0, -t_base / 2.0),
+                     (wall_x1 - width / 2.0, height - t_base / 2.0),
+                     (wall_x0 - width / 2.0, height - t_base / 2.0)]
+    wall_poly = _decimate_polygon(wall_poly, min_spacing=0.2)
+    v_origin = [0.0, -depth / 2.0, 0.0]
+    v_pts = [_sketch_xy([x, -depth / 2.0, z], v_origin, [0, 1, 0], [1, 0, 0])
+             for x, z in wall_poly]
+    ops.append({
+        "id": "vertical_wall",
+        "name": f"Vertical wall {wall_w:g}x{height:g}x{t_wall:g} mm",
+        "op_type": "extrude_boss",
+        "sketch_plane": _face_plane(v_origin, [0, 1, 0], [1, 0, 0]),
+        "entities": _poly_line_entities("vertical_wall", v_pts),
+        "constraints": [],
+        "params": {"depth": t_wall, "direction": "+", "both": False}})
+    feats.append({"id": "vertical_wall", "feature_type": "leg",
+                  "source_view": w_vt, "explicit_or_inferred": "explicit",
+                  "params": {"length_mm": wall_w, "height_mm": height,
+                             "thickness_mm": t_wall}})
+    feats.append({"id": "base_plate", "feature_type": "leg",
+                  "source_view": p_vt, "explicit_or_inferred": "explicit",
+                  "params": {"length_mm": width, "width_mm": depth,
+                             "thickness_mm": t_base}})
+    if gusset is not None:
+        g = gusset["thickness"]
+        tri = [(-depth / 2.0 + t_wall, -t_base / 2.0 + t_base),
+               (-depth / 2.0 + gusset["extent_h"], -t_base / 2.0 + t_base),
+               (-depth / 2.0 + t_wall, -t_base / 2.0 + gusset["extent_v"])]
+        for side_name, x_face in (("left", gusset["x_left"] - width / 2.0),
+                                  ("right", gusset["x_right"] - width / 2.0)):
+            origin = [x_face, 0.0, 0.0]
+            pts = [_sketch_xy([x_face, y, z], origin, [1, 0, 0], [0, 1, 0])
+                   for y, z in tri]
+            ops.append({
+                "id": f"gusset_{side_name}",
+                "name": f"Side gusset rib ({side_name}, t={g:g} mm)",
+                "op_type": "extrude_boss",
+                "sketch_plane": _face_plane(origin, [1, 0, 0], [0, 1, 0]),
+                "entities": _poly_line_entities(f"gusset_{side_name}", pts),
+                "constraints": [],
+                "params": {"depth": g, "direction": "+", "both": False}})
+            feats.append({"id": f"gusset_{side_name}",
+                          "feature_type": "rib", "source_view": e_vt,
+                          "explicit_or_inferred": "explicit",
+                          "params": {"thickness_mm": g,
+                                     "extent_h_mm": gusset["extent_h"],
+                                     "extent_from_wall_face_mm": round(
+                                         gusset["extent_h"] - t_wall, 3),
+                                     "extent_v_mm": gusset["extent_v"],
+                                     "gusset_span_mm": round(
+                                         gusset["x_right"] + g
+                                         - gusset["x_left"], 3)}})
+    # Bore + counterbore through wall.
+    bore_centre = [bore_w - width / 2.0, -depth / 2.0,
+                   bore_h - t_base / 2.0]
+    ops.append(_circle_cut_op(
+        "bore", f"Bore Ø{bore_dia:g} mm", bore_centre,
+        [0, 1, 0], [1, 0, 0], bore_dia, t_wall + 2.0))
+    feats.append({"id": "bore", "feature_type": "through_hole",
+                  "position_mm": [round(v, 3) for v in bore_centre],
+                  "orientation": [0.0, 1.0, 0.0], "source_view": w_vt,
+                  "explicit_or_inferred": "explicit",
+                  "params": {"diameter_mm": bore_dia, "depth_mm": t_wall,
+                             "x_from_left_mm": round(bore_w, 3),
+                             "y_from_bottom_mm": round(bore_h, 3),
+                             "height_mm": round(bore_h, 3)}})
+    if cb_dia is not None and cb_depth is not None:
+        ops.append(_circle_cut_op(
+            "bore_counterbore",
+            f"Counterbore Ø{cb_dia:g}x{cb_depth:g} mm", bore_centre,
+            [0, 1, 0], [1, 0, 0], cb_dia, cb_depth + 1.0))
+        feats.append({"id": "bore_counterbore",
+                      "feature_type": "counterbore",
+                      "position_mm": [round(v, 3) for v in bore_centre],
+                      "orientation": [0.0, 1.0, 0.0], "source_view": e_vt,
+                      "explicit_or_inferred": "explicit",
+                      "params": {"diameter_mm": cb_dia,
+                                 "depth_mm": cb_depth,
+                                 "counterbore_depth_mm": cb_depth}})
+    elif cb_dia is not None:
+        feats.append({"id": "bore_counterbore",
+                      "feature_type": "counterbore",
+                      "position_mm": [round(v, 3) for v in bore_centre],
+                      "orientation": [0.0, 1.0, 0.0], "source_view": w_vt,
+                      "explicit_or_inferred": "explicit",
+                      "params": {"diameter_mm": cb_dia,
+                                 "counterbore_diameter_mm": cb_dia}})
+    for hi, h in enumerate(wall_holes):
+        hid = f"wall_hole_{hi + 1}"
+        centre = [h["w"] - width / 2.0, -depth / 2.0, h["l"] - t_base / 2.0]
+        ops.append(_circle_cut_op(
+            hid, f"Wall hole Ø{h['diameter']:g} mm", centre,
+            [0, 1, 0], [1, 0, 0], h["diameter"], t_wall + 2.0))
+        feats.append({"id": hid, "feature_type": "through_hole",
+                      "position_mm": [round(v, 3) for v in centre],
+                      "orientation": [0.0, 1.0, 0.0], "source_view": w_vt,
+                      "explicit_or_inferred": "explicit",
+                      "params": {"diameter_mm": h["diameter"],
+                                 "depth_mm": t_wall,
+                                 "x_from_left_mm": h["w"],
+                                 "y_from_bottom_mm": h["l"]}})
+    for hi, h in enumerate(plan_holes):
+        hid = f"base_hole_{hi + 1}"
+        centre = [h["w"] - width / 2.0, h["l"] - depth / 2.0, -t_base / 2.0]
+        ops.append(_circle_cut_op(
+            hid, f"Base hole Ø{h['diameter']:g} mm", centre,
+            [0, 0, 1], [1, 0, 0], h["diameter"], t_base + 2.0))
+        feats.append({"id": hid, "feature_type": "through_hole",
+                      "position_mm": [round(v, 3) for v in centre],
+                      "orientation": [0.0, 0.0, 1.0], "source_view": p_vt,
+                      "explicit_or_inferred": "explicit",
+                      "params": {"diameter_mm": h["diameter"],
+                                 "depth_mm": t_base,
+                                 "x_from_left_mm": h["w"],
+                                 "y_from_back_mm": h["l"]}})
+    # Base mounting slots through the base plate.
+    if base_slots:
+        _sx = sorted({s["w"] for s in base_slots})
+        _sy = sorted({s["l"] for s in base_slots})
+        _spacing_x = round(_sx[-1] - _sx[0], 3) if len(_sx) > 1 else None
+        _spacing_y = round(_sy[-1] - _sy[0], 3) if len(_sy) > 1 else None
+        for si, sl in enumerate(base_slots):
+            sid = f"base_slot_{si + 1}"
+            centre = [sl["w"] - width / 2.0, sl["l"] - depth / 2.0,
+                      t_base / 2.0 + 1.0]
+            ops.append({
+                "id": sid,
+                "name": f"Base slot {sl['width']:g}x{sl['length']:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": _face_plane(centre, [0, 0, 1], [1, 0, 0]),
+                "entities": [{"id": f"{sid}_e", "kind": "slot", "cx": 0.0,
+                              "cy": 0.0, "length": sl["length"],
+                              "width": sl["width"],
+                              "angle_deg": 0.0 if sl["along_width"] else 90.0}],
+                "constraints": [],
+                "params": {"depth": round(t_base + 2.0, 3),
+                           "direction": "-", "both": False}})
+            feats.append({
+                "id": sid, "feature_type": "slot",
+                "position_mm": [round(centre[0], 3), round(centre[1], 3), 0.0],
+                "orientation": [0.0, 0.0, 1.0], "source_view": p_vt,
+                "explicit_or_inferred": "explicit",
+                "params": {"length_mm": sl["length"],
+                           "width_mm": sl["width"],
+                           "depth_mm": t_base,
+                           "centre_distance_mm": round(
+                               sl["length"] - sl["width"], 3),
+                           "x_from_left_mm": sl["w"],
+                           "y_from_back_mm": sl["l"],
+                           **({"spacing_x_mm": _spacing_x}
+                              if _spacing_x else {}),
+                           **({"spacing_y_mm": _spacing_y}
+                              if _spacing_y else {})}})
+    # Threaded holes at depiction pattern positions.
+    for th in thread_holes:
+        holes = th["holes"]
+        _hx = sorted({h["w"] for h in holes})
+        _hy = sorted({h["l"] for h in holes})
+        _sp_x = round(_hx[-1] - _hx[0], 3) if len(_hx) > 1 else None
+        _sp_y = round(_hy[-1] - _hy[0], 3) if len(_hy) > 1 else None
+        for hi, h in enumerate(holes):
+            hid = f"thread_hole_{hi + 1}"
+            if th["face"] == "wall":
+                centre = [h["w"] - width / 2.0, -depth / 2.0,
+                          h["l"] - t_base / 2.0]
+                normal, orient, face_t, src = \
+                    [0, 1, 0], [0.0, 1.0, 0.0], t_wall, w_vt
+            else:
+                centre = [h["w"] - width / 2.0, h["l"] - depth / 2.0,
+                          -t_base / 2.0]
+                normal, orient, face_t, src = \
+                    [0, 0, 1], [0.0, 0.0, 1.0], t_base, p_vt
+            ops.append(_circle_cut_op(
+                hid,
+                f"Thread hole {th['pt']['designation']} "
+                f"Ø{th['diameter']:g} mm",
+                centre, normal, [1, 0, 0], th["diameter"], face_t + 2.0))
+            feats.append({
+                "id": hid, "feature_type": "through_hole",
+                "position_mm": [round(v, 3) for v in centre],
+                "orientation": orient, "source_view": src,
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": th["diameter"],
+                           "depth_mm": face_t,
+                           "depiction_diameter_mm": h["diameter"],
+                           "thread_major_mm": th["pt"]["major_mm"],
+                           "x_from_left_mm": h["w"],
+                           "y_from_bottom_mm": h["l"],
+                           **({"pattern_spacing_x_mm": _sp_x}
+                              if _sp_x else {}),
+                           **({"pattern_spacing_y_mm": _sp_y}
+                              if _sp_y else {}),
+                           **({"pattern_diagonal_mm": round(
+                               math.hypot(_sp_x, _sp_y), 3)}
+                              if _sp_x and _sp_y else {})}})
+    # Re-axis local (width, depth, height) to the labeled views
+    # (catalog sheets label the wall face top / plan front, so the
+    # front projection is the plan, not the wall silhouette).
+    _perm = _choose_axis_perm(
+        [(w_vt, (0, 2) if wall_axis == 0 else (2, 0)),
+         (p_vt, (0, 1) if p_axis == 0 else (1, 0)),
+         (e_vt, (1, 2))],
+        prefer_up_axis=2)
+    _signs = _axis_signs(_perm, {1: 1 if wall_on_left else -1, 2: 1})
+    _plane, _uv, _trans = _profile_plane_frame(
+        _perm, _signs, (0, 1), (0.0, 0.0, 0.0), t_base)
+    _reorient_ops_feats(ops, feats, _perm, _signs, _trans)
+    _extents = (width, depth, height)
+    _env = _envelope_drawing_axes(_perm, _extents)
+    for _f in feats:
+        if _f.get("feature_type") == "outer_envelope":
+            _f["params"].update({"length_mm": _env[0],
+                                 "width_mm": _env[1],
+                                 "height_mm": _env[2]})
+    _poly_uv = [[round(_signs[_uv[0]] * p[_uv[0]], 3),
+                 round(_signs[_uv[1]] * p[_uv[1]], 3)] for p in hull]
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"Cast Mounting Bracket ({width:g}x{depth:g}x{height:g} mm, "
+                   f"wall t={t_wall:g}, base t={t_base:g})"),
+        units="mm", projection=projection,
+        length=_extents[_uv[0]], width=_extents[_uv[1]], height=t_base,
+        profile_polygon=_poly_uv,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops,
+        feature_graph={"source": "vector_pdf_cast_motor_bracket",
+                       "profile_plane": _plane, "profile_view": p_vt,
+                       "wall_thickness_mm": t_wall,
+                       "base_thickness_mm": t_base,
+                       "envelope_mm": _env,
+                       **({"thread_unmodeled_questions": thread_questions}
+                          if thread_questions else {})},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, feats
+
+
 def _try_build_hex_coupler(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -6421,7 +12401,8 @@ def _try_build_hex_coupler(
     callout only) so those holes are positioned in metadata but NOT
     cut — no guessed diameters/depths.
     """
-    views = [v for v in views_by_type.values() if v is not None]
+    views = [v for k, v in views_by_type.items()
+             if v is not None and k in ("top", "front", "side", "detail")]
     if len(views) < 3:
         return None
     labels = _label_values(parsed)
@@ -7333,6 +13314,3022 @@ def _try_build_sheet_metal_housing(
     return spec, feats
 
 
+def _profile_slice_intervals(poly, axis, value):
+    """Intervals of the other axis where polygon crosses axis=value."""
+    hits = []
+    for i in range(len(poly)):
+        a, b = poly[i], poly[(i + 1) % len(poly)]
+        if (a[axis] - value) * (b[axis] - value) < 0:
+            t = (value - a[axis]) / (b[axis] - a[axis])
+            hits.append(a[1 - axis] + t * (b[1 - axis] - a[1 - axis]))
+    hits.sort()
+    return [(hits[i], hits[i + 1]) for i in range(0, len(hits) - 1, 2)]
+
+
+def _try_build_bent_profile_bracket(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Multi-bend sheet bracket: bent-strip profile extruded by width.
+
+    Signature: stock thickness callout; a side/front profile whose
+    polygon is a thin bent strip (area well under its bbox, HV level
+    pairs one stock thickness apart); companion plan/elevation views
+    sharing the profile extents, with an inner width dimension
+    matching a companion level pair (the extrusion width, narrower
+    than the overall width when a base flange wing extends past the
+    strip).  Plan-view wing rectangles, evidenced face holes and
+    base slots are modeled; anything else blocks by name/bound dim.
+    """
+    stock = [float(e["value_mm"])
+             for e in (parsed.get("thickness_evidence") or [])
+             if isinstance(e, dict)
+             and isinstance(e.get("value_mm"), (int, float))]
+    if len(set(stock)) != 1:
+        return None
+    t = stock[0]
+    labels = _label_values(parsed)
+    leaders = parsed.get("leader_callouts") or []
+    for profile_type in ("side", "front"):
+        view = views_by_type.get(profile_type)
+        if view is None or "top" not in views_by_type:
+            continue
+        profile = _extract_view_profile(view, mm_per_pt)
+        if profile is None:
+            continue
+        leg_a = _snap_to_label(view["w"] * mm_per_pt, labels, tol=0.4)
+        leg_b = _snap_to_label(view["h"] * mm_per_pt, labels, tol=0.4)
+        if profile["area"] > 0.4 * leg_a * leg_b:
+            continue
+        h_lvls, v_lvls = _view_hv_levels(view, mm_per_pt)
+        level_pairs = sum(
+            1 for lvls in (h_lvls, v_lvls)
+            for i, a in enumerate(lvls) for b in lvls[i + 1:]
+            if abs((b - a) - t) <= 0.35)
+        if level_pairs < 2:
+            continue
+        # Plain two-leg L profiles belong to the generic L builder;
+        # multi-bend strips have more HV levels (extra legs/bends).
+        if len(h_lvls) + len(v_lvls) < 8:
+            continue
+        # Companion extents: overall width + extrusion width.
+        top_view = views_by_type["top"]
+        top_profile = _extract_view_profile(top_view, mm_per_pt)
+        if top_profile is None:
+            continue
+        # Plan axes: one extent matches a profile extent (depth),
+        # the other is the overall width.
+        plan = [(top_profile["length"], top_profile["width"]),
+                (top_view["w"] * mm_per_pt, top_view["h"] * mm_per_pt)]
+        overall = None
+        for a, b in plan:
+            for major, minor in ((a, b), (b, a)):
+                if abs(minor - leg_a) <= max(1.0, leg_a * 0.03) \
+                        and major > t * 4:
+                    overall = _snap_to_label(major, labels, tol=0.4)
+        if overall is None:
+            continue
+        # Extrusion width: a linear dim matching a companion level
+        # pair, narrower than overall, not a profile extent.
+        width = None
+        comp_levels = []
+        for vt, cv in views_by_type.items():
+            if vt == profile_type or vt not in ("top", "front", "side"):
+                continue
+            _hl, _vl = _view_hv_levels(cv, mm_per_pt)
+            comp_levels += [_hl, _vl]
+        for d in (parsed.get("linear_dims") or []):
+            val = float(d["value_mm"])
+            if not (0.5 * overall <= val < overall - 0.5):
+                continue
+            if any(abs(val - ext) <= 0.35 for ext in (leg_a, leg_b)):
+                continue
+            if any(abs((b - a) - val) <= 0.15
+                   for lvls in comp_levels
+                   for i, a in enumerate(lvls) for b in lvls[i + 1:]):
+                width = round(val, 3)
+                break
+        if width is None:
+            width = overall
+        # Rescale profile polygon to exact extents.
+        fx = leg_a / profile["length"]
+        fy = leg_b / profile["width"]
+        poly = [(round(x * fx, 3), round(y * fy, 3))
+                for x, y in profile["polygon"]]
+        notes: List[str] = []
+        ops: List[Dict[str, Any]] = []
+        features_meta: List[Dict[str, Any]] = [{
+            "id": "outer_envelope", "feature_type": "outer_envelope",
+            "source_view": profile_type, "explicit_or_inferred": "explicit",
+            "params": {"length_mm": overall, "width_mm": leg_a,
+                       "height_mm": leg_b, "thickness_mm": t,
+                       "extrusion_width_mm": width},
+        }]
+        # Profile levels as modeled positions (bound dims dimension
+        # bend/leg levels, e.g. inner height = leg_b - t).
+        for i, lv in enumerate(sorted({round(y, 3) for _x, y in poly
+                                       if 0.05 < y < leg_b - 0.05})):
+            features_meta[0]["params"][f"profile_v_level_{i + 1}_mm"] = lv
+        for i, lv in enumerate(sorted({round(x, 3) for x, _y in poly
+                                       if 0.05 < x < leg_a - 0.05})):
+            features_meta[0]["params"][f"profile_u_level_{i + 1}_mm"] = lv
+        wall_x0 = (overall - width) / 2.0
+        # Plan-view wings: plan bands wider than the extrusion width.
+        wing_ops = 0
+        _wing_rects = []
+        if width < overall - 0.5:
+            tpoly = top_profile["polygon"]
+            # Plan u axis = overall width axis; find its orientation
+            # by which plan extent matches overall.
+            u_is_x = abs(top_profile["length"] - overall) \
+                <= abs(top_profile["width"] - overall)
+            v_levels = sorted({round(p[1] if u_is_x else p[0], 3)
+                               for p in tpoly})
+            for v0, v1 in zip(v_levels, v_levels[1:]):
+                if v1 - v0 < 2.0:
+                    continue
+                vmid = 0.5 * (v0 + v1)
+                intervals = _profile_slice_intervals(
+                    tpoly, 1 if u_is_x else 0, vmid)
+                if not intervals:
+                    continue
+                u0 = min(a for a, _b in intervals)
+                u1 = max(b for _a, b in intervals)
+                if u1 - u0 <= width + 1.0:
+                    continue
+                # Wing depth band in profile-u coordinates: plan v
+                # axis is the profile depth axis.
+                depth0, depth1 = v0, v1
+                if abs((top_profile["width"] if u_is_x
+                        else top_profile["length"]) - leg_a) > 1.0:
+                    continue
+                z_intervals = _profile_slice_intervals(
+                    poly, 0, 0.5 * (depth0 + depth1))
+                z_intervals = [(a, b) for a, b in z_intervals
+                               if abs((b - a) - t) <= 0.6]
+                if not z_intervals:
+                    notes.append(
+                        "Plan-view flange wing wider than the bent strip "
+                        "has no matching stock-thickness profile segment "
+                        "— confirm wing geometry before VERIFIED.")
+                    continue
+                z0, z1 = z_intervals[0]
+                for wx0, wx1 in ((u0, wall_x0), (wall_x0 + width, u1)):
+                    if wx1 - wx0 < 0.5:
+                        continue
+                    _wing_rects.append([wx0, wx1, depth0, depth1, z0, z1])
+            # Merge adjacent bands with identical x/z spans.
+            _merged = []
+            for rect in sorted(_wing_rects, key=lambda r: (r[0], r[2])):
+                if _merged and abs(rect[0] - _merged[-1][0]) <= 0.35 \
+                        and abs(rect[1] - _merged[-1][1]) <= 0.35 \
+                        and abs(rect[4] - _merged[-1][4]) <= 0.35 \
+                        and abs(rect[5] - _merged[-1][5]) <= 0.35 \
+                        and abs(rect[2] - _merged[-1][3]) <= 0.35:
+                    _merged[-1][3] = rect[3]
+                else:
+                    _merged.append(list(rect))
+            for wx0, wx1, depth0, depth1, z0, z1 in _merged:
+                wing_ops += 1
+                ops.append({
+                    "id": f"flange_wing_{wing_ops}",
+                    "name": "Base flange wing",
+                    "op_type": "extrude_boss",
+                    "sketch_plane": {
+                        "kind": "plane", "plane": "XY",
+                        "offset": round(z0 - leg_b / 2.0, 3),
+                        "origin": [0, 0, round(z0 - leg_b / 2.0, 3)],
+                        "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+                    "entities": [{
+                        "id": f"flange_wing_{wing_ops}_e", "kind": "rect",
+                        "cx": round(0.5 * (wx0 + wx1) - overall / 2.0, 3),
+                        "cy": round(0.5 * (depth0 + depth1) - leg_a / 2.0, 3),
+                        "w": round(wx1 - wx0, 3),
+                        "h": round(depth1 - depth0, 3)}],
+                    "constraints": [],
+                    "params": {"depth": round(z1 - z0, 3),
+                               "direction": "+", "both": False},
+                })
+                features_meta.append({
+                    "id": f"flange_wing_{wing_ops}",
+                    "feature_type": "flange_wing", "source_view": "top",
+                    "explicit_or_inferred": "explicit",
+                    "params": {"width_mm": round(wx1 - wx0, 3),
+                               "length_mm": round(depth1 - depth0, 3),
+                               "thickness_mm": round(z1 - z0, 3),
+                               "x_from_left_mm": round(wx0, 3),
+                               "y_from_bottom_mm": round(depth0, 3)},
+                })
+        # Face holes: evidenced circles in the elevation companion
+        # (front when profile is side), cut through the vertical
+        # strip segment at that height.
+        face_type = "front" if profile_type == "side" else "side"
+        face_view = views_by_type.get(face_type)
+        if face_view is not None:
+            face_profile = _extract_view_profile(face_view, mm_per_pt)
+            if face_profile is not None:
+                hole_notes: List[str] = []
+                holes = _assign_profile_circles(
+                    face_profile, leaders, face_type, hole_notes,
+                    note_counterbore=False,
+                    evidence_texts=tuple(
+                        str(r.get("text") if isinstance(r, dict) else r)
+                        for r in (parsed.get("remaining_callouts") or [])),
+                    thin_segs=_thin_segs_in_view(face_view, parsed,
+                                                 mm_per_pt),
+                    pcd_values=_bound_pcd_values(parsed))
+                notes.extend(hole_notes)
+                for hi, h in enumerate(holes):
+                    # Face x aligns with overall width from the left
+                    # edge; face y is profile v (height).
+                    hx = h["cx"] + face_profile["origin"][0]
+                    hz = h["cy"] + face_profile["origin"][1]
+                    u_intervals = [(a, b) for a, b in
+                                   _profile_slice_intervals(poly, 1, hz)
+                                   if abs((b - a) - t) <= 0.6]
+                    if not u_intervals:
+                        notes.append(
+                            f"Hole Ø{h['diameter']:g} mm at height "
+                            f"{hz:g} mm has no stock-thickness strip "
+                            "segment at that height — not cut.")
+                        continue
+                    u0, u1 = u_intervals[0]
+                    hid = f"{face_type}_hole_{hi + 1}"
+                    centre = [round(hx - overall / 2.0, 3),
+                              round(u0 - leg_a / 2.0, 3),
+                              round(hz - leg_b / 2.0, 3)]
+                    ops.append(_circle_cut_op(
+                        hid, f"Wall Hole Ø{h['diameter']:g} mm", centre,
+                        (0.0, 1.0, 0.0), (1.0, 0.0, 0.0),
+                        h["diameter"], (u1 - u0) + 2.0))
+                    features_meta.append({
+                        "id": hid, "feature_type": "through_hole",
+                        "source_view": face_type,
+                        "explicit_or_inferred": "explicit",
+                        "params": {"diameter_mm": h["diameter"],
+                                   "depth_mm": t,
+                                   "x_from_left_mm": round(hx, 3),
+                                   "y_from_bottom_mm": round(hz, 3)},
+                    })
+        # Base slots from the plan view (evidenced thin slots).
+        for si, sl in enumerate(_detect_slots_with_thin(
+                top_view, parsed, mm_per_pt)):
+            cand = {**sl, "cx": round(sl["cx"] - top_profile["origin"][0], 3),
+                    "cy": round(sl["cy"] - top_profile["origin"][1], 3)}
+            if not _valid_interior_slot(cand, top_profile):
+                continue
+            u_is_x = abs(top_profile["length"] - overall) \
+                <= abs(top_profile["width"] - overall)
+            sx, sy = (cand["cx"], cand["cy"]) if u_is_x \
+                else (cand["cy"], cand["cx"])
+            z_intervals = [(a, b) for a, b in
+                           _profile_slice_intervals(poly, 0, sy)
+                           if abs((b - a) - t) <= 0.6]
+            if not z_intervals:
+                continue
+            z0, z1 = z_intervals[0]
+            sid = f"top_slot_{si + 1}"
+            angle = cand["angle_deg"] if u_is_x else 90.0 - cand["angle_deg"]
+            ops.append({
+                "id": sid,
+                "name": f"Base Slot {cand['width']:g}×{cand['length']:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": {"kind": "plane", "plane": "XY",
+                                 "offset": round(z1 - leg_b / 2.0 + 1.0, 3),
+                                 "origin": [0, 0,
+                                            round(z1 - leg_b / 2.0 + 1.0, 3)],
+                                 "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+                "entities": [{"id": f"{sid}_e", "kind": "slot",
+                              "cx": round(sx - overall / 2.0, 3),
+                              "cy": round(sy - leg_a / 2.0, 3),
+                              "length": cand["length"],
+                              "width": cand["width"], "angle_deg": angle}],
+                "constraints": [],
+                "params": {"depth": round((z1 - z0) + 2.0, 3),
+                           "direction": "-", "both": False},
+            })
+            features_meta.append({
+                "id": sid, "feature_type": "slot", "source_view": "top",
+                "explicit_or_inferred": "explicit",
+                "params": {"length_mm": cand["length"],
+                           "width_mm": cand["width"], "depth_mm": t,
+                           "x_from_left_mm": round(sx, 3),
+                           "y_from_bottom_mm": round(sy, 3)},
+            })
+        # Bend radii: small R leaders matching profile arc chains.
+        for lc in leaders:
+            if lc["kind"] != "fillet_radius":
+                continue
+            r_call = float(lc["value_mm"])
+            if r_call > max(2.5 * t, 0.2 * min(leg_a, leg_b)):
+                continue
+            if any((_arc_chain_radius_deviation(chain, r_call) or 1.0) <= 0.15
+                   for chain in _polygon_arc_chains(poly)):
+                features_meta.append({
+                    "id": f"bend_fillet_r{r_call:g}",
+                    "feature_type": "fillet", "source_view": profile_type,
+                    "explicit_or_inferred": "explicit",
+                    "params": {"radius_mm": round(r_call, 3),
+                               "outer_bend_radius_mm": round(r_call + t, 3)},
+                })
+                break
+        missing_info.extend(dict.fromkeys(notes))
+        spec = ParametricModelSpec(
+            part_type="custom_profile",
+            part_name=f"Bent Profile Bracket ({overall:g}×{leg_a:g}×"
+                      f"{leg_b:g} mm, t={t:g})",
+            units="mm", projection=projection,
+            length=leg_a, width=leg_b, height=width,
+            profile_polygon=[[round(x - leg_a / 2.0, 3),
+                              round(y - leg_b / 2.0, 3)] for x, y in poly],
+            hole_pattern_type="none", hole_pattern_count=0,
+            operations=ops,
+            feature_graph={"source": "vector_pdf_bent_profile_bracket",
+                           "profile_plane": "YZ" if profile_type == "side"
+                           else "XZ",
+                           "profile_view": profile_type,
+                           "thickness_mm": t,
+                           "envelope_mm": [overall, leg_a, leg_b]},
+        )
+        return spec, features_meta
+    return None
+
+
+def _try_build_extrusion_profile(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Constant cross-section extrusion (aluminium profile class).
+
+    Evidence, either:
+    - three ortho views: one complex closed cross-section profile
+      plus two companion elevations whose extents are (length x
+      profile extent) and whose interior line levels are the
+      profile's vertex levels projected along the extrusion; or
+    - a single complex cross-section view plus an explicit stock/
+      delivery length in text ("length 6000 mm"), which blocks as
+      a cut-length confirmation rather than silently assuming the
+      delivered stock length is the part length.
+    The profile polygon (with its interior loops as voids and any
+    centre circle as the through bore) is extruded by the length;
+    nothing about the cross-section is invented.
+    """
+    ortho = [vt for vt in ("top", "front", "side") if vt in views_by_type]
+    if not ortho:
+        return None
+    leaders = parsed.get("leader_callouts") or []
+    texts = [str(r.get("text") if isinstance(r, dict) else r)
+             for r in (parsed.get("remaining_callouts") or [])]
+    texts += [str(b.get("text") or "")
+              for b in (parsed.get("_bound_callouts") or [])]
+    for vt in ortho:
+        view = views_by_type[vt]
+        profile = _extract_view_profile(view, mm_per_pt)
+        if profile is None or profile.get("circular"):
+            continue
+        poly = profile["polygon"]
+        length_u, width_v = profile["length"], profile["width"]
+        if min(length_u, width_v) < 8.0 or len(poly) < 10:
+            continue
+        if not (0.20 <= profile["area"] / (length_u * width_v) <= 0.97):
+            continue
+        u_levels = sorted({round(p[0], 3) for p in poly})
+        v_levels = sorted({round(p[1], 3) for p in poly})
+        if len(u_levels) < 5 or len(v_levels) < 5:
+            continue  # simple plate outline, not a cross-section
+        notes: List[str] = []
+        _slot_candidates: List[Dict[str, Any]] = []
+        extr_len: Optional[float] = None
+        evidence = ""
+        snap_u, snap_v = length_u, width_v
+        companions = [o for o in ortho if o != vt]
+        if len(companions) == 2:
+            matched = []
+            for o in companions:
+                ov = views_by_type[o]
+                ow, oh = ov["w"] * mm_per_pt, ov["h"] * mm_per_pt
+                # Minor axis of the companion is one profile axis:
+                # its interior lines sit at that axis's levels.
+                for major, minor, levels, ext in (
+                        (ow, oh, u_levels, length_u),
+                        (ow, oh, v_levels, width_v),
+                        (oh, ow, u_levels, length_u),
+                        (oh, ow, v_levels, width_v)):
+                    if abs(minor - ext) <= max(0.8, ext * 0.04) \
+                            and major >= 1.25 * max(length_u, width_v):
+                        matched.append((o, ov, ow, oh, major, minor,
+                                        levels))
+                        break
+            if len(matched) != 2:
+                continue
+            ls = [m[4] for m in matched]
+            if abs(ls[0] - ls[1]) > max(0.8, ls[0] * 0.02):
+                continue
+            if {id(m[6]) for m in matched} != {id(u_levels), id(v_levels)}:
+                continue
+            unexplained = 0.0
+            explained = 0.0
+            _labels_ext = _label_values(parsed)
+            for o, ov, ow, oh, major, minor, levels in matched:
+                _axis = 1 if levels is v_levels else 0
+                ext = width_v if levels is v_levels else length_u
+                inset = max(0.0, (minor - ext) / 2.0)
+                _horiz = abs(oh - minor) < 1e-6
+                # Cluster long interior lines by level, unioning
+                # intervals (duplicate strokes / interrupted spans).
+                _clusters: List[Dict[str, Any]] = []
+                for x1, y1, x2, y2 in _view_segs_mm(ov, mm_per_pt):
+                    if _horiz and abs(y1 - y2) < 0.25 \
+                            and abs(x2 - x1) >= 0.25 * major:
+                        lv = 0.5 * (y1 + y2)
+                        iv = (min(x1, x2), max(x1, x2))
+                    elif not _horiz and abs(x1 - x2) < 0.25 \
+                            and abs(y2 - y1) >= 0.25 * major:
+                        lv = 0.5 * (x1 + x2)
+                        iv = (min(y1, y2), max(y1, y2))
+                    else:
+                        continue
+                    if lv <= 0.4 or lv >= minor - 0.4:
+                        continue  # outline edge
+                    _cl = next((c for c in _clusters
+                                if abs(c["level"] - lv) <= 0.22), None)
+                    if _cl is None:
+                        _clusters.append({"level": lv, "intervals": [iv]})
+                    else:
+                        _cl["intervals"].append(iv)
+                _lines = []
+                for _cl in _clusters:
+                    _ivs = sorted(_cl["intervals"])
+                    _merged_iv: List[Tuple[float, float]] = []
+                    for _a, _b in _ivs:
+                        if _merged_iv and _a <= _merged_iv[-1][1] + 0.3:
+                            _merged_iv[-1] = (_merged_iv[-1][0],
+                                              max(_merged_iv[-1][1], _b))
+                        else:
+                            _merged_iv.append((_a, _b))
+                    _span = sum(_b - _a for _a, _b in _merged_iv)
+                    if _span >= 0.4 * major:
+                        _lines.append({
+                            "level": round(_cl["level"], 3),
+                            "span": round(_span, 3),
+                            "intervals": _merged_iv,
+                            "major_extent": major})
+                # Face spans along this profile axis: polygon edges
+                # parallel to the axis (their midpoints are legitimate
+                # centreline levels; symmetric pairs about them are
+                # groove/hidden features).
+                _face_spans = []
+                for _i in range(len(poly)):
+                    _p, _q = poly[_i], poly[(_i + 1) % len(poly)]
+                    if abs(_p[1 - _axis] - _q[1 - _axis]) < 0.25 \
+                            and abs(_p[_axis] - _q[_axis]) > 1.5:
+                        _face_spans.append((min(_p[_axis], _q[_axis]),
+                                            max(_p[_axis], _q[_axis])))
+                _cls = classify_companion_interior_lines(
+                    _lines, levels, minor, inset=inset,
+                    label_values=_labels_ext, face_spans=_face_spans)
+                # A groove pair is a narrow symmetric pair; a wide
+                # symmetric pairing across a broad face is two
+                # unrelated profile/centre lines.  Reclassify those
+                # lines on their own evidence.
+                _wide = [e for e in _cls["detected_unmodeled"]
+                         if e["kind"] == "groove_pair"
+                         and e["pair_spacing_mm"] > 2.5]
+                if _wide:
+                    _cls["detected_unmodeled"] = [
+                        e for e in _cls["detected_unmodeled"]
+                        if e not in _wide]
+                    for _e in _wide:
+                        _single = classify_companion_interior_lines(
+                            [{k: _e[k] for k in
+                              ("level", "span", "intervals",
+                               "major_extent")}],
+                            levels, minor, inset=inset,
+                            label_values=_labels_ext,
+                            face_spans=_face_spans)
+                        for _k in _cls:
+                            _cls[_k].extend(_single[_k])
+                # Narrow groove pair the broad-face pairing may have
+                # masked (groove edges also interrupted by a slot).
+                _non_explained = (_cls["detected_unmodeled"]
+                                  + _cls["unexplained"])
+                for _i1 in range(len(_non_explained)):
+                    for _i2 in range(_i1 + 1, len(_non_explained)):
+                        _e1, _e2 = (_non_explained[_i1],
+                                    _non_explained[_i2])
+                        _spacing = abs(_e1["level"] - _e2["level"])
+                        if not (0.2 < _spacing <= 2.5):
+                            continue
+                        _centre = 0.5 * (_e1["level"] + _e2["level"])
+                        _face = next(
+                            ((lo, hi) for lo, hi in _face_spans
+                             if any(abs(_centre - _m) <= 0.25 for _m in
+                                    (inset + 0.5 * (lo + hi),
+                                     minor - inset - 0.5 * (lo + hi)))),
+                            None)
+                        if _face is None:
+                            continue
+                        if any(e["kind"] == "groove_pair"
+                               and abs(e["level"] - _e1["level"]) <= 0.01
+                               for e in _cls["detected_unmodeled"]):
+                            continue
+                        notes.append(
+                            f"Groove/hidden feature in {o} companion "
+                            f"elevation: symmetric line pair spacing "
+                            f"{_spacing:g} mm about profile face centre "
+                            f"(face {_face[0]:g}–{_face[1]:g} mm) — "
+                            "groove depth/profile not dimensioned; "
+                            "confirm before VERIFIED.")
+                        _cls["unexplained"] = [
+                            e for e in _cls["unexplained"]
+                            if e not in (_e1, _e2)]
+                explained += sum(e["span"] for e in _cls["explained"])
+                unexplained += sum(e["span"]
+                                   for e in _cls["unexplained"])
+                unexplained += sum(e["span"]
+                                   for e in _cls["detected_unmodeled"])
+                # Orientation: direct vs mirrored profile mapping,
+                # by explained-line agreement.
+                _direct = sum(
+                    1 for e in _cls["explained"]
+                    if any(abs(e["level"] - (inset + pl)) <= 0.45
+                           for pl in levels))
+                _mirror = sum(
+                    1 for e in _cls["explained"]
+                    if any(abs(e["level"] - (minor - inset - pl)) <= 0.45
+                           for pl in levels))
+                for _det in _cls["detected_unmodeled"]:
+                    if _det["kind"] == "groove_pair":
+                        notes.append(
+                            f"Groove/hidden feature in {o} companion "
+                            f"elevation: symmetric line pair spacing "
+                            f"{_det['pair_spacing_mm']:g} mm about profile "
+                            f"face centre (face {_det['face_span'][0]:g}–"
+                            f"{_det['face_span'][1]:g} mm) — groove depth/"
+                            "profile not dimensioned; confirm before "
+                            "VERIFIED.")
+                    elif _det["kind"] == "dimensioned_notch_edge":
+                        # Open slot in a profile strip: transverse
+                        # lines at the gap ends running from a minor
+                        # edge inward, depth = edge label, width =
+                        # gap label.  Model only with that evidence;
+                        # otherwise the detected blocker stands.
+                        _ivs = sorted(_det["intervals"])
+                        _gap = None
+                        for _k in range(len(_ivs) - 1):
+                            if abs((_ivs[_k + 1][0] - _ivs[_k][1])
+                                   - _det["gap_label_mm"]) <= 0.35:
+                                _gap = (_ivs[_k][1], _ivs[_k + 1][0])
+                                break
+                        _depth = float(_det["edge_label_mm"])
+                        _width = float(_det["gap_label_mm"])
+                        _edge_side = None
+                        if _gap is not None:
+                            for _side in (0.0, minor):
+                                _ok = True
+                                for _gx in _gap:
+                                    _tivs = []
+                                    for x1, y1, x2, y2 in \
+                                            _view_segs_mm(ov, mm_per_pt):
+                                        if _horiz:
+                                            _along, _lvl1, _lvl2 = \
+                                                0.5 * (x1 + x2), y1, y2
+                                            _perp = abs(x1 - x2) < 0.25
+                                        else:
+                                            _along, _lvl1, _lvl2 = \
+                                                0.5 * (y1 + y2), x1, x2
+                                            _perp = abs(y1 - y2) < 0.25
+                                        if _perp and abs(_along - _gx) <= 0.6:
+                                            _tivs.append((min(_lvl1, _lvl2),
+                                                          max(_lvl1, _lvl2)))
+                                    _reach = 0.0
+                                    for _ta, _tb in sorted(_tivs):
+                                        if min(abs(_ta - _side),
+                                               abs(_tb - _side)) <= 0.8 \
+                                                or (_reach > 0 and min(
+                                                    abs(_ta - _side),
+                                                    abs(_tb - _side))
+                                                    <= _reach + 0.8):
+                                            _reach = max(
+                                                _reach,
+                                                abs(_ta - _side),
+                                                abs(_tb - _side))
+                                    if _reach < _depth - _width / 2.0 - 0.8:
+                                        _ok = False
+                                if _ok:
+                                    _edge_side = _side
+                                    break
+                        if _gap is not None and _edge_side is not None:
+                            _slot_candidates.append({
+                                "axis": _axis, "view": o,
+                                "gap": _gap, "width": _width,
+                                "depth": _depth, "minor": minor,
+                                "ext": ext, "inset": inset,
+                                "edge_side": _edge_side,
+                                "mirrored": _mirror > _direct})
+                        else:
+                            notes.append(
+                                f"Dimensioned notch/slot in {o} companion "
+                                f"elevation: {_det['evidence']} — slot "
+                                "end/edge geometry not determined; "
+                                "confirm before VERIFIED.")
+                if _cls["unexplained"]:
+                    _lvls = ", ".join(
+                        f"{e['level']:g}" for e in _cls["unexplained"])
+                    notes.append(
+                        f"Companion {o} elevation interior line level(s) "
+                        f"{_lvls} mm do not match cross-section profile "
+                        "levels, face centrelines, a dimensioned notch "
+                        "or a groove pair — confirm unmodeled feature "
+                        "geometry before VERIFIED.")
+            # Hidden/centre lines in companions need not sit at
+            # profile levels; extent consistency + a complex
+            # profile is the acceptance evidence, unexplained
+            # lines block via the notes above.
+            if explained <= 0 or unexplained > 1.5 * explained:
+                continue
+            extr_len = round(_snap_to_label(
+                0.5 * (ls[0] + ls[1]), _label_values(parsed),
+                tol=0.35), 3)
+            for _o, _ov, _ow, _oh, _major, minor, levels in matched:
+                if levels is u_levels:
+                    snap_u = round(minor, 3)
+                else:
+                    snap_v = round(minor, 3)
+            evidence = ("companion elevations "
+                        + "/".join(m[0] for m in matched)
+                        + " with profile-level interior lines")
+        elif len(ortho) == 1:
+            m = None
+            for txt in texts:
+                m = _re.search(
+                    r"\blength\s*[:=]?\s*(\d[\d,]*(?:\.\d+)?)\s*mm\b",
+                    txt, _re.I)
+                if m:
+                    break
+            if not m:
+                continue
+            extr_len = float(m.group(1).replace(",", ""))
+            if extr_len < 2.0 * max(length_u, width_v):
+                continue
+            evidence = f"stock/delivery length text '{m.group(0)}'"
+            notes.append(
+                f"Extrusion length {extr_len:g} mm taken from "
+                "stock/delivery text, not a dimensioned view — "
+                "confirm the cut part length before VERIFIED.")
+            labels = _label_values(parsed) + [
+                float(b["value_mm"])
+                for b in (parsed.get("_bound_callouts") or [])
+                if isinstance(b.get("value_mm"), (int, float))]
+            snap_u = round(_snap_to_label(
+                length_u, labels, tol=max(0.35, length_u * 0.02)), 3)
+            snap_v = round(_snap_to_label(
+                width_v, labels, tol=max(0.35, width_v * 0.02)), 3)
+        else:
+            continue
+        if extr_len is None or extr_len < 2.0:
+            continue
+        fu = snap_u / length_u if length_u else 1.0
+        fv = snap_v / width_v if width_v else 1.0
+        poly_s = [(round(x * fu, 3), round(y * fv, 3)) for x, y in poly]
+        holes = _assign_profile_circles(
+            profile, leaders, vt, notes, note_counterbore=False,
+            evidence_texts=tuple(texts),
+            snap_values=tuple(
+                float(b["value_mm"])
+                for b in (parsed.get("_bound_callouts") or [])
+                if isinstance(b.get("value_mm"), (int, float))),
+            thin_segs=_thin_segs_in_view(view, parsed, mm_per_pt),
+            pcd_values=_bound_pcd_values(parsed))
+        for h in holes:
+            _blocking_dias = _blocking_concentric_dias(h)
+            if _blocking_dias:
+                notes.append(
+                    f"Concentric circle(s) Ø{', Ø'.join(f'{d:g}' for d in _blocking_dias)} mm "
+                    f"around bore Ø{h['diameter']:g} mm in the {vt} "
+                    "cross-section are not separate modeled voids — "
+                    "confirm bore/step geometry before VERIFIED.")
+            h["cx"] = round(h["cx"] * fu, 3)
+            h["cy"] = round(h["cy"] * fv, 3)
+        loops = []
+        for lp in profile["loops"]:
+            lxs = [p[0] for p in lp["polygon"]]
+            lys = [p[1] for p in lp["polygon"]]
+            if max(lxs) - min(lxs) < 1.0 or max(lys) - min(lys) < 1.0:
+                continue
+            loops.append([(round(x * fu, 3), round(y * fv, 3))
+                          for x, y in lp["polygon"]])
+        plane = _PROFILE_PLANE_FOR_VIEW[vt]
+        perm = _PROFILE_PLANE_AXES[plane]
+        env = _envelope_drawing_axes(perm, (snap_u, snap_v, extr_len))
+        params: Dict[str, Any] = {
+            "length_mm": env[0], "width_mm": env[1],
+            "height_mm": env[2], "extrusion_length_mm": extr_len,
+            "profile_u_mm": snap_u, "profile_v_mm": snap_v,
+        }
+        for i, xv in enumerate(u_levels):
+            if 0.05 < xv * fu < snap_u - 0.05:
+                params[f"u_level_{i + 1}_mm"] = round(xv * fu, 3)
+        for i, yv in enumerate(v_levels):
+            if 0.05 < yv * fv < snap_v - 0.05:
+                params[f"v_level_{i + 1}_mm"] = round(yv * fv, 3)
+        features_meta: List[Dict[str, Any]] = [{
+            "id": "outer_envelope", "feature_type": "outer_envelope",
+            "source_view": vt, "explicit_or_inferred": "explicit",
+            "params": params,
+        }]
+        ops: List[Dict[str, Any]] = []
+        holes_out: List[Dict[str, Any]] = []
+        for hi, h in enumerate(holes):
+            hid = f"hole_{hi + 1}"
+            hx = round(h["cx"] - snap_u / 2.0, 3)
+            hy = round(h["cy"] - snap_v / 2.0, 3)
+            features_meta.append({
+                "id": hid, "feature_type": "through_hole",
+                "source_view": vt, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": h["diameter"],
+                           "depth_mm": extr_len,
+                           "x_from_left_mm": h["cx"],
+                           "y_from_bottom_mm": h["cy"]},
+            })
+            holes_out.append({
+                "id": hid, "label": f"Bore Ø{h['diameter']:g} mm",
+                "x": hx, "y": hy, "diameter": h["diameter"],
+                "depth": None, "count": 1,
+                "position_source": "vector_pdf_chain",
+            })
+            ops.append({
+                "id": hid, "name": f"Bore Ø{h['diameter']:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": {"kind": "plane", "plane": "XY",
+                                 "offset": round(extr_len / 2.0 + 2.0, 3),
+                                 "origin": [0, 0,
+                                            round(extr_len / 2.0 + 2.0, 3)],
+                                 "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+                "entities": [{"id": f"{hid}_c", "kind": "circle",
+                              "cx": hx, "cy": hy,
+                              "r": round(h["diameter"] / 2.0, 3)}],
+                "constraints": [],
+                "params": {"depth": extr_len + 4.0, "direction": "-",
+                           "both": False},
+            })
+        # Dimensioned open slot(s) in a profile strip (base flange):
+        # cut through the strip band only, semicircular inner end,
+        # open at the profile edge.  Local frame: u=0, v=1, extr=2,
+        # u/v centred, extrusion centred.
+        for _si, _slot in enumerate(_slot_candidates):
+            _axis = _slot["axis"]
+            _snap_axis = snap_u if _axis == 0 else snap_v
+            _snap_other = snap_v if _axis == 0 else snap_u
+            _f_axis = _snap_axis / (length_u if _axis == 0 else width_v)
+            # Profile-axis coordinate of the open edge and slot inner
+            # end (unscaled profile coords, then scaled).
+            _edge_prof = (_slot["ext"] if _slot["mirrored"]
+                          else 0.0) if _slot["edge_side"] == 0.0 else \
+                (0.0 if _slot["mirrored"] else _slot["ext"])
+            _inward = -1.0 if _edge_prof > _slot["ext"] / 2.0 else 1.0
+            _inner_prof = _edge_prof + _inward * _slot["depth"]
+            _mid_prof = 0.5 * (_edge_prof + _inner_prof)
+            _strip = [(a, b) for a, b in _profile_slice_intervals(
+                poly, _axis, _mid_prof) if b - a > 0.5]
+            if len(_strip) != 1:
+                notes.append(
+                    f"Dimensioned slot {_slot['width']:g}×"
+                    f"{_slot['depth']:g} mm in {_slot['view']} companion "
+                    "does not cut a single profile strip — confirm slot "
+                    "geometry before VERIFIED.")
+                continue
+            _o0, _o1 = _strip[0]
+            _f_other = _snap_other / (width_v if _axis == 0 else length_u)
+            _o0c = _o0 * _f_other - _snap_other / 2.0
+            _o1c = _o1 * _f_other - _snap_other / 2.0
+            _edge_c = _edge_prof * _f_axis - _snap_axis / 2.0
+            _inner_c = _inner_prof * _f_axis - _snap_axis / 2.0
+            _slot_len = _slot["depth"] + _slot["width"]
+            _centre_axis = 0.5 * (_inner_c + _edge_c) \
+                - _inward * _slot["width"] / 4.0
+            _gap_c = 0.5 * (_slot["gap"][0] + _slot["gap"][1]) \
+                - extr_len / 2.0
+            _normal = [0.0, 0.0, 0.0]
+            _normal[1 - _axis] = 1.0
+            _origin = [0.0, 0.0, 0.0]
+            _origin[1 - _axis] = round(_o1c + 1.0, 3)
+            _sid = f"base_slot_{_si + 1}"
+            ops.append({
+                "id": _sid,
+                "name": f"Open Slot {_slot['width']:g}×{_slot['depth']:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": {"kind": "face", "plane": "XY",
+                                 "offset": 0.0, "origin": _origin,
+                                 "normal": _normal,
+                                 "x_dir": [0.0, 0.0, 1.0]},
+                "entities": [{"id": f"{_sid}_e", "kind": "slot",
+                              "cx": round(_gap_c, 3),
+                              "cy": round(_centre_axis, 3),
+                              "length": round(_slot_len, 3),
+                              "width": _slot["width"],
+                              "angle_deg": 90.0}],
+                "constraints": [],
+                "params": {"depth": round((_o1c - _o0c) + 2.0, 3),
+                           "direction": "-", "both": False},
+            })
+            features_meta.append({
+                "id": _sid, "feature_type": "slot",
+                "source_view": _slot["view"],
+                "explicit_or_inferred": "explicit",
+                "params": {"width_mm": _slot["width"],
+                           "slot_width_mm": _slot["width"],
+                           "depth_mm": round(_o1c - _o0c, 3),
+                           "slot_depth_mm": _slot["depth"],
+                           "length_mm": _slot["depth"],
+                           "evidence": (
+                               "dimensioned notch edge in companion "
+                               "elevation; transverse slot sides from "
+                               "the profile edge")},
+            })
+        signs = _axis_signs(perm, {0: 1, 1: 1})
+        _plane2, _uv, trans = _profile_plane_frame(
+            perm, signs, (0, 1), (0.0, 0.0, 0.0), extr_len,
+            centred_normal=False)
+        _reorient_ops_feats(ops, features_meta, perm, signs, trans)
+        spec = ParametricModelSpec(
+            part_type="custom_profile",
+            part_name=(f"Extrusion Profile ({snap_u:g}×{snap_v:g} mm "
+                       f"cross-section × {extr_len:g} mm)"),
+            units="mm", projection=projection,
+            length=snap_u, width=snap_v, height=extr_len,
+            profile_polygon=[[round(x - snap_u / 2.0, 3),
+                              round(y - snap_v / 2.0, 3)]
+                             for x, y in poly_s],
+            profile_holes=[[[round(x - snap_u / 2.0, 3),
+                             round(y - snap_v / 2.0, 3)] for x, y in lp]
+                           for lp in loops],
+            hole_pattern_type="none", hole_pattern_count=0,
+            holes=holes_out, operations=ops,
+            feature_graph={"source": "vector_pdf_extrusion_profile",
+                           "profile_plane": plane,
+                           "profile_view": vt,
+                           "extrusion_length_mm": extr_len,
+                           "extrusion_evidence": evidence},
+        )
+        missing_info.extend(dict.fromkeys(notes))
+        return spec, features_meta
+    return None
+
+
+def _try_build_single_elevation_turned(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Turned part from a single axial elevation/section.
+
+    One front/side view whose closed profile fills the view, is
+    symmetric about a drawn centreline, and steps through >=3
+    outer radii: revolve the half-profile.  Outer radius per axial
+    slice comes from the profile silhouette (taper ends kept);
+    inner radius from symmetric interior line pairs (bore/step
+    walls).  Thread/angle callouts that the revolve cannot model
+    exactly block with precise questions.
+    """
+    ortho = [vt for vt in ("top", "front", "side") if vt in views_by_type]
+    # Candidate: the sole ortho elevation, or a detail/section
+    # stepped profile whose companion elevation no other builder
+    # could pair (scale/axis relationship then blocks precisely).
+    if len(ortho) == 1 and ortho[0] in ("front", "side") \
+            and "section" not in views_by_type \
+            and "detail" not in views_by_type:
+        vt = ortho[0]
+    elif "detail" in views_by_type:
+        vt = "detail"
+    elif "section" in views_by_type and len(ortho) <= 1:
+        vt = "section"
+    else:
+        return None
+    view = views_by_type[vt]
+    is_detail = vt in ("detail", "section")
+    profile = _extract_view_profile(view, mm_per_pt)
+    if profile is None or profile.get("circular"):
+        return None
+    vw, vh = view["w"] * mm_per_pt, view["h"] * mm_per_pt
+    if not is_detail and (profile["length"] < 0.92 * vw
+                          or profile["width"] < 0.92 * vh):
+        return None
+    axial_horizontal = vw >= vh
+    if is_detail:
+        # Profile may cover only the finned/stepped middle; the
+        # view extent is the axial length, end bands come from
+        # centred line spans below.
+        axial_len = vw if axial_horizontal else vh
+        dia = vh if axial_horizontal else vw
+    else:
+        axial_len = profile["length"] if axial_horizontal \
+            else profile["width"]
+        dia = profile["width"] if axial_horizontal else profile["length"]
+    if axial_len < 1.3 * dia or dia < 10.0:
+        return None
+    ox, oy = profile["origin"]
+    poly = [(x + ox, y + oy) for x, y in profile["polygon"]]
+    if is_detail:
+        centre = vh / 2.0 if axial_horizontal else vw / 2.0
+        a0 = 0.0
+    else:
+        centre = (oy + profile["width"] / 2.0) if axial_horizontal \
+            else (ox + profile["length"] / 2.0)
+        a0 = ox if axial_horizontal else oy
+
+    def to_ar(x: float, y: float) -> Tuple[float, float]:
+        return (x - a0, y - centre) if axial_horizontal \
+            else (y - a0, x - centre)
+
+    poly_ar = [to_ar(x, y) for x, y in poly]
+    segs_ar = []
+    for x1, y1, x2, y2 in _view_segs_mm(view, mm_per_pt):
+        a1, r1 = to_ar(x1, y1)
+        a2, r2 = to_ar(x2, y2)
+        segs_ar.append((a1, r1, a2, r2))
+    # Centreline may be dashed and/or thin-stroke: sum every axial
+    # segment on the axis from both stroke classes.
+    _thin_ar = []
+    for x1, y1, x2, y2 in _thin_segs_in_view(view, parsed, mm_per_pt):
+        a1, r1 = to_ar(x1, y1)
+        a2, r2 = to_ar(x2, y2)
+        _thin_ar.append((a1, r1, a2, r2))
+    centre_span = sum(abs(a2 - a1) for a1, r1, a2, r2
+                      in segs_ar + _thin_ar
+                      if abs(r1) <= 0.4 and abs(r2) <= 0.4)
+    if centre_span < 0.4 * axial_len:
+        return None
+    bounds = [0.0, axial_len]
+    for a1, r1, a2, r2 in segs_ar:
+        if abs(a1 - a2) < 0.25 and abs(r2 - r1) > 1.5 \
+                and 0.75 < a1 < axial_len - 0.75:
+            bounds.append(a1)
+    bounds = [b for b in _cluster_vals(bounds, tol=0.35)
+              if -0.05 <= b <= axial_len + 0.05]
+    bounds = sorted({round(min(max(b, 0.0), axial_len), 3)
+                     for b in bounds})
+    if len(bounds) < 3 or len(bounds) > 60:
+        return None
+
+    def outer_r(a: float) -> Optional[Tuple[float, float]]:
+        iv = [(lo, hi) for lo, hi in _profile_slice_intervals(poly_ar, 0, a)
+              if hi - lo > 1.0]
+        if not iv:
+            return None
+        return min(i[0] for i in iv), max(i[1] for i in iv)
+
+    bands: List[Dict[str, Any]] = []
+    sym_ok = 0.0
+    sym_tot = 0.0
+    lo_dom = 0.0
+    hi_dom = 0.0
+    for xa, xb in zip(bounds, bounds[1:]):
+        if xb - xa < 0.4:
+            continue
+        mid = outer_r(0.5 * (xa + xb))
+        if mid is None:
+            # Centred line span at this axial slice (thread tip /
+            # end face beyond the extracted profile).
+            spans = []
+            for a1, r1, a2, r2 in segs_ar:
+                if abs(a1 - a2) < 0.25 and xa - 0.4 <= a1 <= xb + 0.4 \
+                        and abs(0.5 * (r1 + r2)) <= 1.0 \
+                        and abs(r2 - r1) > 1.0:
+                    spans.append((min(r1, r2), max(r1, r2)))
+            if not spans:
+                continue
+            mid = (min(sp[0] for sp in spans),
+                   max(sp[1] for sp in spans))
+        lo, hi = mid
+        sym_tot += xb - xa
+        if abs(lo + hi) <= 0.7:
+            sym_ok += xb - xa
+        # Half-section elevation: one side consistently carries
+        # the full outer silhouette, the other the sectioned
+        # inner boundary (never exceeding the outer side).
+        if -lo >= hi - 0.7:
+            lo_dom += xb - xa
+        if hi >= -lo - 0.7:
+            hi_dom += xb - xa
+        r_out = round(max(-lo, hi) if abs(lo + hi) > 0.7
+                      else 0.5 * (hi - lo), 3)
+        ends = []
+        for a in (xa + min(0.3, 0.1 * (xb - xa)),
+                  xb - min(0.3, 0.1 * (xb - xa))):
+            iv = outer_r(a)
+            if iv and abs(iv[0] + iv[1]) > 0.7:
+                ends.append(round(max(-iv[0], iv[1]), 3))
+            elif iv:
+                ends.append(round(0.5 * (iv[1] - iv[0]), 3))
+            else:
+                ends.append(r_out)
+        pos, neg = [], []
+        for a1, r1, a2, r2 in segs_ar:
+            if abs(r1 - r2) > 0.25 or abs(r1) < 0.8:
+                continue
+            if min(a1, a2) <= xa + 0.4 and max(a1, a2) >= xb - 0.4 \
+                    and abs(r1) < r_out - 0.8:
+                (pos if r1 > 0 else neg).append(abs(r1))
+        r_in = 0.0
+        for c in sorted(set(round(v, 3) for v in pos)):
+            if any(abs(v - c) <= 0.3 for v in neg):
+                r_in = c
+                break
+        if r_in == 0.0 and abs(lo + hi) > 0.7:
+            # Section-side inner boundary of the profile interval.
+            inner = hi if -lo >= hi else -lo
+            if 0.8 < inner < r_out - 0.8:
+                r_in = round(inner, 3)
+        band: Dict[str, Any] = {"x0": round(xa, 3), "x1": round(xb, 3),
+                                "r_out": r_out, "r_in": r_in}
+        if abs(ends[0] - ends[1]) > 0.15:
+            band["r_out0"], band["r_out1"] = ends
+        bands.append(band)
+    if not bands or sym_tot <= 0 \
+            or max(lo_dom, hi_dom) < 0.85 * sym_tot:
+        return None
+    half_section = sym_ok < 0.85 * sym_tot
+    merged: List[Dict[str, Any]] = []
+    for b in bands:
+        if merged and abs(merged[-1]["x1"] - b["x0"]) <= 0.05 \
+                and abs(merged[-1]["r_out"] - b["r_out"]) <= 0.06 \
+                and abs(merged[-1]["r_in"] - b["r_in"]) <= 0.06 \
+                and "r_out0" not in merged[-1] and "r_out0" not in b:
+            merged[-1]["x1"] = b["x1"]
+        else:
+            merged.append(dict(b))
+    radii = {round(b["r_out"], 2) for b in merged}
+    if len(radii) < 3 or len(merged) > 40:
+        return None
+    max_od = round(2.0 * max(b["r_out"] for b in merged), 3)
+    bore_d = round(2.0 * min((b["r_in"] for b in merged if b["r_in"] > 0),
+                             default=0.0), 3)
+    # Diagonal taper walls (cone bore / outer taper): a long
+    # diagonal segment at a shallow angle to the axis, inside the
+    # outer silhouette, is a modeled taper band with explicit
+    # r_in0->r_in1 slope — not a staircase of step radii.  The
+    # angle leader then reconciles via match_taper_angle.
+    _angle_wants = [float(lc["value_mm"])
+                    for lc in (parsed.get("leader_callouts") or [])
+                    if lc.get("kind") == "angle"]
+    for _a1, _r1, _a2, _r2 in segs_ar:
+        _da, _dr = abs(_a2 - _a1), abs(_r2 - _r1)
+        if _da < 8.0 or _dr < 0.8:
+            continue
+        _ang = math.degrees(math.atan2(_dr, _da))
+        if not (2.0 <= _ang <= 20.0):
+            continue
+        if _r1 * _r2 <= 0:
+            continue
+        _lo_a, _hi_a = min(_a1, _a2), max(_a1, _a2)
+        _r_lo = abs(_r1) if _a1 <= _a2 else abs(_r2)
+        _r_hi = abs(_r2) if _a1 <= _a2 else abs(_r1)
+        _mid = 0.5 * (_lo_a + _hi_a)
+        _host = next((b for b in merged
+                      if b["x0"] - 0.5 <= _mid <= b["x1"] + 0.5), None)
+        if _host is None:
+            continue
+        _is_inner = 0.5 * (_r_lo + _r_hi) < _host["r_out"] - 1.0
+        if not _is_inner:
+            continue  # outer taper already in r_out0/r_out1 bands
+        if _angle_wants and not any(
+                abs(_ang - w) <= 1.0 or abs(2.0 * _ang - w) <= 1.0
+                for w in _angle_wants):
+            continue
+        _new_bands: List[Dict[str, Any]] = []
+        for b in merged:
+            if b["x1"] <= _lo_a + 0.05 or b["x0"] >= _hi_a - 0.05:
+                _new_bands.append(b)
+                continue
+            _cuts = sorted({b["x0"], b["x1"],
+                            max(b["x0"], _lo_a), min(b["x1"], _hi_a)})
+            for _xa, _xb in zip(_cuts, _cuts[1:]):
+                if _xb - _xa < 0.05:
+                    continue
+                _nb = dict(b)
+                _nb["x0"], _nb["x1"] = round(_xa, 3), round(_xb, 3)
+                if _xa >= _lo_a - 0.05 and _xb <= _hi_a + 0.05:
+                    def _r_at(_a, _lo=_lo_a, _hi=_hi_a,
+                              _rl=_r_lo, _rh=_r_hi):
+                        return round(_rl + (_rh - _rl)
+                                     * (_a - _lo) / max(_hi - _lo, 1e-9), 3)
+                    _nb["r_in0"] = _r_at(_xa)
+                    _nb["r_in1"] = _r_at(_xb)
+                    _nb["r_in"] = round(0.5 * (_nb["r_in0"]
+                                               + _nb["r_in1"]), 3)
+                _new_bands.append(_nb)
+        merged = _new_bands
+    bore_d = round(2.0 * min((b["r_in"] for b in merged if b["r_in"] > 0),
+                             default=0.0), 3)
+    notes: List[str] = []
+    _detail_ev = [e for e in (parsed.get("detail_scale_evidence") or [])
+                  if isinstance(e, dict)]
+    _scale_determined = any(
+        isinstance(e.get("relative_factor"), (int, float))
+        and abs(float(e["relative_factor"]) - 1.0) <= 0.01
+        for e in _detail_ev)
+    _section_determined = any(e.get("kind") == "section"
+                              for e in _detail_ev)
+    if is_detail and not _scale_determined:
+        notes.append(
+            f"Stepped turned profile built from the {vt} view only; "
+            "its scale/axis relationship to the companion elevation "
+            "is not determined — confirm section scale/ratio and "
+            "fin/bore dimensions before VERIFIED.")
+    if half_section and not _section_determined:
+        notes.append(
+            f"Single {vt} elevation read as a half-section: outer "
+            "radii from the full silhouette side, bore/step radii "
+            "from the section side — confirm section interpretation "
+            "before VERIFIED.")
+    texts = [str(r.get("text") if isinstance(r, dict) else r)
+             for r in (parsed.get("remaining_callouts") or [])]
+    # Thread callouts (incl. P-pitch M<d>-P<pitch>): assign to a
+    # modeled band at major/tap/depiction diameter when one exists;
+    # depth/handedness are never guessed, so an assigned thread
+    # still asks precisely about depth, and an unassigned one asks
+    # about location + depth.  Designations go to
+    # thread_unmodeled_questions so bound reconciliation does not
+    # add a second generic blocker for the same callout.
+    _thread_recs: List[Dict[str, Any]] = []
+    _seen_desig = set()
+    for _rec in (parsed.get("_bound_callouts") or []):
+        if _rec.get("kind") == "thread_callout":
+            _pt = _parse_thread_callout(_rec)
+            if _pt and _pt["designation"] not in _seen_desig:
+                _seen_desig.add(_pt["designation"])
+                _thread_recs.append(_pt)
+    for _txt in texts:
+        for _m in _re.finditer(
+                r"\bM\d+(?:\.\d+)?\s*(?:[xX]\s*|-\s*[Pp]\s*|[Pp]\s*)"
+                r"\d+(?:\.\d+)?\b|\b\d+\s*/\s*\d+\s*-\s*\d+\b|#\d+\s*-\s*\d+\b",
+                _txt):
+            _pt = _parse_thread_callout({"text": _m.group(0)})
+            if _pt and _pt["designation"] not in _seen_desig:
+                _seen_desig.add(_pt["designation"])
+                _thread_recs.append(_pt)
+    thread_features_se: List[Dict[str, Any]] = []
+    thread_questions_se: List[str] = []
+    for _pt in _thread_recs:
+        _major, _tap = _pt["major_mm"], _pt["tap_drill_mm"]
+        _lo = (_tap - 0.4) if _tap is not None else _major - 0.15
+        _ext = [b for b in merged if _lo <= 2.0 * b["r_out"] <= _major + 0.4]
+        _intn = [b for b in merged
+                 if b["r_in"] > 0 and _lo <= 2.0 * b["r_in"] <= _major + 0.4]
+        # Dimensioned/confined thread extent: candidate bore bands
+        # (thread_band_candidates) forming a contiguous chain from a
+        # part end, confined by a step to a smaller bore, solid, or
+        # through — depth is then determined by the elevation, not
+        # guessed.  A counterbore-depth label at the opposite end
+        # (band length + diameter both labelled) likewise proves
+        # the end feature geometry.
+        _cands = thread_band_candidates(merged, _major, _tap)
+        _chain = None
+        for _end, _ordered in (("start", sorted(merged, key=lambda b: b["x0"])),
+                               ("far", sorted(merged, key=lambda b: -b["x1"]))):
+            _expect = 0.0 if _end == "start" else axial_len
+            _run = []
+            for _b in _ordered:
+                _touch = _b["x0"] if _end == "start" else _b["x1"]
+                if abs(_touch - _expect) > 0.6 or not any(
+                        abs(c["x0"] - _b["x0"]) <= 0.01
+                        and abs(c["x1"] - _b["x1"]) <= 0.01
+                        for c in _cands):
+                    break
+                _run.append(_b)
+                _expect = _b["x1"] if _end == "start" else _b["x0"]
+            if not _run:
+                continue
+            _rest = _ordered[len(_run):]
+            if not _rest or float(_rest[0].get("r_in") or 0) * 2.0 < (_tap or _major) - 0.4:
+                _chain = (_end, _run, not _rest)
+                break
+        if _chain is not None:
+            _end, _run, _thru = _chain
+            _a0 = min(b["x0"] for b in _run)
+            _a1 = max(b["x1"] for b in _run)
+            thread_features_se.append({
+                "id": f"thread_{len(thread_features_se) + 1}",
+                "feature_type": "thread",
+                "source_view": vt, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": _major,
+                           "thread_major_mm": _major,
+                           "thread_pitch_mm": _pt["pitch_mm"],
+                           "tap_diameter_mm": _tap,
+                           "axial_length_mm": round(_a1 - _a0, 3),
+                           "axial_start_mm": _a0,
+                           "axial_end_mm": _a1,
+                           "end": _end,
+                           "extent_evidence": (
+                               "tap-diameter bore band chain from the "
+                               f"{_end} end, "
+                               + ("through the part" if _thru else
+                                  "confined by the bore step"))},
+                "note": (f"internal thread {_pt['designation']} at the "
+                         f"{_end} end; tap bore Ø{2.0 * _run[0]['r_in']:g} mm "
+                         f"modeled over axial {_a0:g}–{_a1:g} mm"
+                         + (" (through)." if _thru else
+                            " (extent confined by the bore step)."))})
+            continue
+        thread_questions_se.append(_pt["designation"])
+        if _ext or _intn:
+            _where = "external" if _ext else "internal"
+            _band = (_ext or _intn)[0]
+            _dia = 2.0 * (_band["r_out"] if _ext else _band["r_in"])
+            thread_features_se.append({
+                "id": f"thread_{len(thread_features_se) + 1}",
+                "feature_type": "thread",
+                "source_view": vt, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": _major,
+                           "thread_major_mm": _major,
+                           "thread_pitch_mm": _pt["pitch_mm"],
+                           "tap_diameter_mm": _tap,
+                           "axial_length_mm": round(
+                               _band["x1"] - _band["x0"], 3),
+                           "axial_start_mm": _band["x0"],
+                           "axial_end_mm": _band["x1"]},
+                "note": (f"{_where} thread {_pt['designation']} "
+                         f"assigned to the Ø{_dia:g} mm band at axial "
+                         f"{_band['x0']:g}–{_band['x1']:g} mm; thread "
+                         "form/depth not modeled.")})
+            notes.append(
+                f"Thread {_pt['designation']} in the single {vt} "
+                f"elevation is assigned to the {_where} Ø{_dia:g} mm "
+                f"band at axial {_band['x0']:g}–{_band['x1']:g} mm "
+                f"(major Ø{_major:g} mm"
+                + (f", tap Ø{_tap:g} mm" if _tap else "")
+                + ") — confirm thread depth and handedness before "
+                "VERIFIED; no depth has been guessed.")
+        else:
+            notes.append(
+                f"Thread {_pt['designation']} in the single {vt} "
+                f"elevation is not assigned to a modeled band "
+                f"(major Ø{_major:g} mm"
+                + (f", tap Ø{_tap:g} mm" if _tap else "")
+                + ") — confirm threaded feature location, depth and "
+                "handedness before VERIFIED; no depth has been "
+                "guessed.")
+    angle_params: Dict[str, Any] = {}
+    for lc in parsed.get("leader_callouts") or []:
+        if lc.get("kind") != "angle":
+            continue
+        want = float(lc["value_mm"])
+        _taper = match_taper_angle(merged, want)
+        if _taper["matched"]:
+            _m = _taper["matched"][0]
+            angle_params = {"angle_deg": want,
+                            "taper_half_angle_deg": _m["half_angle_deg"],
+                            "taper_convention": _m["convention"],
+                            "taper_kind": _m["kind"]}
+        else:
+            _near = _taper.get("nearest")
+            notes.append(
+                f"Angle callout '{lc.get('raw_text')}' ({want:g}°) "
+                "does not match a modeled taper in the single "
+                f"{vt} elevation"
+                + (f" (nearest modeled taper half-angle "
+                   f"{_near['half_angle_deg']:g}°, included "
+                   f"{_near['included_angle_deg']:g}°, axial "
+                   f"{_near['x0']:g}–{_near['x1']:g} mm)" if _near else "")
+                + " — confirm angled feature geometry before VERIFIED.")
+    axis = "X" if (vt == "front" or (is_detail and axial_horizontal)) \
+        else "Z" if is_detail else "Y"
+    orient = {"X": [1.0, 0.0, 0.0], "Y": [0.0, 1.0, 0.0],
+              "Z": [0.0, 0.0, 1.0]}[axis]
+    if axis == "X":
+        env = {"length_mm": round(axial_len, 3), "width_mm": max_od,
+               "height_mm": max_od}
+        spec_dims = (round(axial_len, 3), max_od, max_od)
+    elif axis == "Z":
+        env = {"length_mm": max_od, "width_mm": max_od,
+               "height_mm": round(axial_len, 3)}
+        spec_dims = (max_od, max_od, round(axial_len, 3))
+    else:
+        env = {"length_mm": max_od, "width_mm": round(axial_len, 3),
+               "height_mm": max_od}
+        spec_dims = (max_od, round(axial_len, 3), max_od)
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": vt, "explicit_or_inferred": "explicit",
+        "params": {**env, **angle_params},
+    }]
+    for i, b in enumerate(merged):
+        features_meta.append({
+            "id": f"step_{i + 1}", "feature_type": "stepped_segment",
+            "source_view": vt, "explicit_or_inferred": "explicit",
+            "params": {"outer_diameter_mm": round(2.0 * b["r_out"], 3),
+                       "inner_diameter_mm": round(2.0 * b["r_in"], 3),
+                       "length_mm": round(b["x1"] - b["x0"], 3),
+                       "axial_length_mm": round(b["x1"] - b["x0"], 3),
+                       "axial_start_mm": b["x0"],
+                       "axial_end_mm": b["x1"]},
+        })
+    if bore_d > 0:
+        features_meta.append({
+            "id": "central_bore", "feature_type": "central_bore",
+            "source_view": vt, "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": bore_d,
+                       "depth_mm": round(axial_len, 3)},
+        })
+    features_meta.extend(thread_features_se)
+    # Labelled counterbore at a part end: end band chain whose
+    # bore diameter and axial length both match dimension labels.
+    _labels_se = _label_values(parsed)
+    for _end, _ordered in (("start", sorted(merged, key=lambda b: b["x0"])),
+                           ("far", sorted(merged, key=lambda b: -b["x1"]))):
+        if not _ordered or float(_ordered[0].get("r_in") or 0) <= 0:
+            continue
+        _dia_cb = 2.0 * float(_ordered[0]["r_in"])
+        _run = []
+        for _b in _ordered:
+            if abs(2.0 * float(_b.get("r_in") or 0) - _dia_cb) > 0.15:
+                break
+            _run.append(_b)
+        _len_cb = sum(b["x1"] - b["x0"] for b in _run)
+        if _run and len(_run) < len(merged) and any(
+                abs(_len_cb - v) <= 0.1 for v in _labels_se) and any(
+                abs(_dia_cb - v) <= 0.35 for v in _labels_se):
+            features_meta.append({
+                "id": f"counterbore_{_end}",
+                "feature_type": "counterbore",
+                "source_view": vt, "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": round(_dia_cb, 3),
+                           "depth_mm": round(_len_cb, 3),
+                           "counterbore_depth_mm": round(_len_cb, 3),
+                           "end": _end,
+                           "depth_evidence": (
+                               "end bore band length and diameter "
+                               "both match dimension labels")}})
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=(f"Turned Profile (Ø{max_od:g}×{axial_len:g} mm, "
+                   f"{len(merged)} steps, single {vt} elevation)"),
+        units="mm", projection=projection,
+        length=spec_dims[0], width=spec_dims[1], height=spec_dims[2],
+        outer_diameter=max_od, inner_diameter=bore_d,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=[],
+        feature_graph={"source": "vector_pdf_single_elevation_turned",
+                       "revolve_axis": axis,
+                       "revolve_segments": merged,
+                       **({"thread_unmodeled_questions":
+                           thread_questions_se}
+                          if thread_questions_se else {}),
+                       "single_elevation_evidence": {
+                           "view": vt,
+                           "symmetric_fraction": round(sym_ok / sym_tot, 3),
+                           "centreline_span_mm": round(centre_span, 3)}},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, features_meta
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 4: vector integration builders.
+# Generic evidence signatures only; gates unchanged, never guess.
+# ---------------------------------------------------------------------------
+
+def _stock_thickness_value(parsed: Dict[str, Any]) -> Optional[float]:
+    vals = sorted({round(float(e["value_mm"]), 3)
+                   for e in (parsed.get("thickness_evidence") or [])
+                   if isinstance(e, dict)
+                   and isinstance(e.get("value_mm"), (int, float))
+                   and float(e["value_mm"]) > 0})
+    return vals[0] if len(vals) == 1 else None
+
+
+def _try_build_ball_post_plate(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Triangular plate + ball post from face view + detail elevation.
+
+    Signature: stock thickness evidence; face view with a long base
+    edge, two symmetric diagonals and an arc centred on a post
+    circle whose diameter is labelled; detail elevation with an
+    edge-on plate strip one stock thickness thick, a centred post
+    silhouette and a labelled total height.  The interior face line
+    offset one stock thickness from the base edge is the edge-on
+    strip face (interior_segment_diagnosis), explained by the
+    modeled plate + post, never silently dropped.  Without the
+    ball diameter / total height labels the post blocks precisely.
+    """
+    top = views_by_type.get("top")
+    detail = views_by_type.get("detail")
+    t = _stock_thickness_value(parsed)
+    if top is None or detail is None or t is None:
+        return None
+    labels = _label_values(parsed)
+    segs = _view_segs_mm(top, mm_per_pt)
+    circles = _view_circles_mm(top, mm_per_pt)
+    # Base edge: longest horizontal segment.
+    horiz = [s for s in segs if abs(s[1] - s[3]) < 0.25
+             and abs(s[2] - s[0]) > 20.0]
+    if not horiz:
+        return None
+    base = max(horiz, key=lambda s: abs(s[2] - s[0]))
+    base_y = 0.5 * (base[1] + base[3])
+    base_x0, base_x1 = min(base[0], base[2]), max(base[0], base[2])
+    plate_len = base_x1 - base_x0
+    if not _dim_matches(plate_len, labels, tol=0.35):
+        return None
+    # Symmetric diagonals rising from near the base ends.
+    diags = []
+    for s in segs:
+        dx, dy = s[2] - s[0], s[3] - s[1]
+        if abs(dx) > 8.0 and abs(dy) > 8.0 \
+                and 0.4 < abs(dy / dx) < 2.5:
+            diags.append(s)
+    left = [s for s in diags if min(s[0], s[2]) <= base_x0 + 2.0]
+    right = [s for s in diags if max(s[0], s[2]) >= base_x1 - 2.0]
+    if not left or not right:
+        return None
+    ldiag = max(left, key=lambda s: abs(s[3] - s[1]))
+    rdiag = max(right, key=lambda s: abs(s[3] - s[1]))
+    def _ends(s):
+        pts = [(s[0], s[1]), (s[2], s[3])]
+        return min(pts, key=lambda p: p[1]), max(pts, key=lambda p: p[1])
+    l_lo, l_hi = _ends(ldiag)
+    r_lo, r_hi = _ends(rdiag)
+    if abs(l_hi[1] - r_hi[1]) > 1.0 or abs(l_lo[1] - r_lo[1]) > 1.0:
+        return None
+    cx_plate = 0.5 * (base_x0 + base_x1)
+    # Post circle: labelled diameter, centred on plate centreline.
+    post = None
+    for c in circles:
+        if abs(c["cx"] - cx_plate) <= 1.0 \
+                and _dim_matches(c["diameter"], labels, tol=0.35) \
+                and c["diameter"] > 2.0 * t:
+            if post is None or c["diameter"] > post["diameter"]:
+                post = c
+    if post is None:
+        return None
+    ball_d = _snap_to_label(post["diameter"], labels, tol=0.35)
+    # Detail elevation: edge-on strip pair + total height label.
+    dsegs = _view_segs_mm(detail, mm_per_pt)
+    strip_levels = sorted({
+        round(0.5 * (s[1] + s[3]), 3) for s in dsegs
+        if abs(s[1] - s[3]) < 0.25 and abs(s[2] - s[0]) >= 0.7 * plate_len})
+    strip = next(((a, b) for a in strip_levels for b in strip_levels
+                  if abs((b - a) - t) <= 0.15), None)
+    if strip is None:
+        return None
+    label_h = next((v for v in labels
+                    if t + ball_d < v < t + 3.0 * ball_d
+                    and any(abs(d["value_mm"] - v) <= 0.01
+                            and d.get("view_type") == "detail"
+                            for d in (parsed.get("linear_dims") or []))),
+                   None)
+    notes: List[str] = []
+    if label_h is None:
+        notes.append(
+            f"Ball post Ø{ball_d:g} mm on {t:g} mm plate: total "
+            "height above the plate is not dimensioned — confirm "
+            "ball-post height before VERIFIED; no height guessed.")
+        total_h = t + ball_d
+    else:
+        # Datum of the height label from the drawn elevation: the
+        # ball-top tangent level vs the two strip faces.  A label
+        # matching face->ball-top (overall drawn = label + t) is a
+        # post height above the plate face, not the overall height;
+        # a label matching back->ball-top is the overall.  Neither
+        # match keeps the overall reading but blocks precisely.
+        face_y, back_y = strip[1], strip[0]
+        tangent = [0.5 * (s[1] + s[3]) for s in dsegs
+                   if abs(s[1] - s[3]) < 0.25
+                   and abs(s[2] - s[0]) >= 0.8 * ball_d
+                   and 0.5 * (s[1] + s[3]) > face_y + 0.5 * ball_d]
+        total_h = label_h
+        if tangent:
+            top_y = max(tangent)
+            drawn_face = top_y - face_y
+            drawn_overall = top_y - back_y
+            if abs(label_h - drawn_face) <= 0.35 \
+                    and abs(label_h + t - drawn_overall) <= 0.35 \
+                    and abs(label_h - drawn_overall) > 0.35:
+                total_h = round(label_h + t, 3)
+            elif abs(label_h - drawn_overall) > 0.35:
+                notes.append(
+                    f"Ball-post height label {label_h:g} mm matches "
+                    f"neither the drawn plate-face-to-ball-top "
+                    f"{drawn_face:.3f} mm nor the drawn overall "
+                    f"{drawn_overall:.3f} mm — confirm the height "
+                    "datum before VERIFIED.")
+    # Face outline: base, side stubs, diagonals, arc about post centre.
+    arc_r = math.hypot(l_hi[0] - post["cx"], l_hi[1] - post["cy"])
+    poly = [(base_x0, base_y), (base_x1, base_y), r_lo, r_hi]
+    a0 = math.atan2(r_hi[1] - post["cy"], r_hi[0] - post["cx"])
+    a1 = math.atan2(l_hi[1] - post["cy"], l_hi[0] - post["cx"])
+    if a1 < a0:
+        a1 += 2.0 * math.pi
+    for i in range(1, 16):
+        ang = a0 + (a1 - a0) * i / 16.0
+        poly.append((post["cx"] + arc_r * math.cos(ang),
+                     post["cy"] + arc_r * math.sin(ang)))
+    poly += [l_hi, l_lo]
+    width = max(p[1] for p in poly) - base_y
+    # Interior line diagnosis: long line offset t from base edge is
+    # the edge-on strip face; record it as explained evidence.
+    diag_evidence = None
+    for s in segs:
+        if abs(s[1] - s[3]) < 0.25 and abs(s[2] - s[0]) > 0.7 * plate_len:
+            rel = (s[0] - base_x0, s[1] - base_y,
+                   s[2] - base_x0, s[3] - base_y)
+            d = interior_segment_diagnosis(
+                rel, [(x - base_x0, y - base_y) for x, y in poly],
+                label_values=labels)
+            if d is not None and d.get("label_mm") is not None \
+                    and abs(d["label_mm"] - t) <= 0.1:
+                diag_evidence = d
+                break
+    holes = []
+    for c in circles:
+        if c is post or c["diameter"] < 2.0:
+            continue
+        if math.hypot(c["cx"] - post["cx"], c["cy"] - post["cy"]) <= 1.0:
+            continue  # post centre mark / ball flat
+        if not (base_x0 <= c["cx"] <= base_x1
+                and base_y <= c["cy"] <= base_y + width):
+            continue
+        dia = _snap_to_label(c["diameter"], labels, tol=0.35)
+        if not any(math.hypot(c["cx"] - h["cx"], c["cy"] - h["cy"]) <= 0.6
+                   for h in holes):
+            holes.append({"cx": c["cx"], "cy": c["cy"], "diameter": dia})
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": "top", "explicit_or_inferred": "explicit",
+        "params": {"length_mm": round(plate_len, 3),
+                   "width_mm": round(width, 3),
+                   "height_mm": round(total_h, 3),
+                   "thickness_mm": t,
+                   "ball_diameter_mm": ball_d},
+    }]
+    for hi, h in enumerate(holes):
+        hid = f"hole_{hi + 1}"
+        hx = round(h["cx"] - cx_plate, 3)
+        hy = round(h["cy"] - (base_y + width / 2.0), 3)
+        ops.append(_circle_cut_op(
+            hid, f"Hole Ø{h['diameter']:g} mm", [hx, hy, 0.0],
+            (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), h["diameter"], t + 4.0))
+        # _circle_cut_op sketch is centred on the hole; move origin
+        # above the plate face.
+        ops[-1]["sketch_plane"]["origin"] = [hx, hy, round(t / 2.0 + 2.0, 3)]
+        ops[-1]["entities"][0]["cx"] = 0.0
+        ops[-1]["entities"][0]["cy"] = 0.0
+        ops[-1]["params"]["direction"] = "-"
+        features_meta.append({
+            "id": hid, "feature_type": "through_hole",
+            "source_view": "top", "explicit_or_inferred": "explicit",
+            "position_mm": [hx, hy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "params": {"diameter_mm": h["diameter"], "depth_mm": t,
+                       "x_from_left_mm": round(h["cx"] - base_x0, 3),
+                       "y_from_bottom_mm": round(h["cy"] - base_y, 3)}})
+    # Ball post: revolve collar + neck + ball arc about vertical axis
+    # through the post centre.  Neck radii from detail silhouette
+    # vertical/trapezoid lines either side of the post centre.
+    post_cx_detail = None
+    vert = [0.5 * (s[0] + s[2]) for s in dsegs
+            if abs(s[0] - s[2]) < 0.25 and abs(s[3] - s[1]) > 1.5
+            and min(s[1], s[3]) >= strip[1] - 0.3]
+    if vert:
+        post_cx_detail = 0.5 * (min(vert) + max(vert))
+    collar_h = 0.0
+    neck_r0 = ball_d / 2.0
+    neck_r1 = ball_d * 0.32
+    neck_top_z = total_h - t - ball_d * 0.65
+    if post_cx_detail is not None:
+        collar = [s for s in dsegs if abs(s[0] - s[2]) < 0.25
+                  and abs(abs(0.5 * (s[0] + s[2]) - post_cx_detail)
+                          - ball_d / 2.0) <= 0.4
+                  and abs(min(s[1], s[3]) - strip[1]) <= 0.5
+                  and abs(s[3] - s[1]) < ball_d]
+        if collar:
+            collar_h = round(max(max(s[1], s[3]) for s in collar)
+                             - strip[1], 3)
+        trap = [s for s in dsegs
+                if abs(s[2] - s[0]) > 0.5 and abs(s[3] - s[1]) > 3.0
+                and min(s[1], s[3]) >= strip[1] + collar_h - 0.3]
+        if trap:
+            radii = [abs(x - post_cx_detail) for s in trap
+                     for x in (s[0], s[2])]
+            neck_r0 = round(max(radii), 3)
+            neck_r1 = round(min(radii), 3)
+            neck_top_z = round(max(max(s[1], s[3]) for s in trap)
+                               - strip[1], 3)
+    ball_r = ball_d / 2.0
+    ball_cz = total_h - t - ball_r
+    # Sketch plane XZ through post centre: x_dir X, normal Y,
+    # sketch y = -Z.  Profile (r, z) above plate top face.
+    px = round(post["cx"] - cx_plate, 3)
+    py = round(post["cy"] - (base_y + width / 2.0), 3)
+    z0 = t / 2.0
+    # Arc start must lie on the ball circle (neck tangent point),
+    # otherwise a 3-point arc through an interior point bulges.
+    _arc_start_z = ball_cz - math.sqrt(max(ball_r ** 2 - neck_r1 ** 2, 0.0))
+    prof_pts = [(0.0, 0.0), (ball_r, 0.0), (ball_r, collar_h),
+                (neck_r0, collar_h), (neck_r1, _arc_start_z)]
+    neck_top_z = _arc_start_z
+    entities = []
+    for i, (r1, zz1) in enumerate(prof_pts):
+        r2, zz2 = prof_pts[(i + 1) % len(prof_pts)] if i + 1 < len(prof_pts) else (0.0, total_h - t)
+        if i + 1 < len(prof_pts):
+            entities.append({"id": f"ball_post_l{i}", "kind": "line",
+                             "x1": r1, "y1": round(-(z0 + zz1), 3),
+                             "x2": r2, "y2": round(-(z0 + zz2), 3)})
+    entities.append({"id": "ball_post_arc", "kind": "arc",
+                     "x1": neck_r1, "y1": round(-(z0 + neck_top_z), 3),
+                     "xm": ball_r, "ym": round(-(z0 + ball_cz), 3),
+                     "x2": 0.0, "y2": round(-(z0 + total_h - t), 3)})
+    entities.append({"id": "ball_post_axis", "kind": "line",
+                     "x1": 0.0, "y1": round(-(z0 + total_h - t), 3),
+                     "x2": 0.0, "y2": round(-z0, 3)})
+    ops.append({
+        "id": "ball_post", "name": f"Ball Post Ø{ball_d:g} mm",
+        "op_type": "revolve_boss",
+        "sketch_plane": _face_plane([px, py, 0.0], (0.0, 1.0, 0.0),
+                                    (1.0, 0.0, 0.0)),
+        "entities": entities, "constraints": [],
+        "params": {"revolve_axis": "Y", "angle_deg": 360.0},
+    })
+    features_meta.append({
+        "id": "ball_post", "feature_type": "ball_post",
+        "source_view": "detail", "explicit_or_inferred": "explicit",
+        "params": {"diameter_mm": ball_d,
+                   "ball_diameter_mm": ball_d,
+                   "height_mm": round(total_h, 3),
+                   "post_height_mm": round(total_h - t, 3),
+                   "collar_height_mm": collar_h,
+                   "neck_radius_mm": neck_r1,
+                   "x_from_left_mm": round(post["cx"] - base_x0, 3),
+                   "y_from_bottom_mm": round(post["cy"] - base_y, 3),
+                   **({"interior_segment_diagnosis": diag_evidence}
+                      if diag_evidence else {})}})
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"Ball Post Plate ({plate_len:g}×{width:g}×{t:g} mm, "
+                   f"ball Ø{ball_d:g} mm)"),
+        units="mm", projection=projection,
+        length=round(plate_len, 3), width=round(width, 3),
+        height=t, hole_pattern_type="none", hole_pattern_count=0,
+        profile_polygon=[[round(x - cx_plate, 3),
+                          round(y - (base_y + width / 2.0), 3)]
+                         for x, y in poly],
+        operations=ops,
+        feature_graph={"source": "vector_pdf_ball_post_plate",
+                       "profile_plane": "XY", "profile_view": "top",
+                       "thickness_mm": t,
+                       "total_height_mm": round(total_h, 3)},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, features_meta
+
+
+def _try_build_bent_face_profile(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Bent sheet face profile + companion strip flanges/tabs.
+
+    Signature: stock thickness evidence; a face profile (top/front)
+    with holes and interior bend lines; a side companion sharing
+    the face height whose strip profile has horizontal flange
+    bands one stock thickness thick extending in depth.  Flange/
+    tab widths come from the face bend-line spans at the matching
+    heights; depth from the companion extent.  Interior bend lines
+    are thereby explained, not dropped.
+    """
+    face_type = "top" if "top" in views_by_type else "front"
+    face = views_by_type.get(face_type)
+    side = views_by_type.get("side")
+    t = _stock_thickness_value(parsed)
+    if face is None or side is None or t is None:
+        return None
+    profile = _extract_view_profile(face, mm_per_pt)
+    if profile is None or profile.get("circular"):
+        return None
+    length, width = profile["length"], profile["width"]
+    side_w, side_h = side["w"] * mm_per_pt, side["h"] * mm_per_pt
+    if abs(side_h - width) > max(1.5, width * 0.03):
+        return None
+    if not (t * 3.0 < side_w < width):
+        return None
+    # Companion flange bands: horizontal strip segments thickness t
+    # extending in depth, at heights measured from the face bottom.
+    ssegs = _view_segs_mm(side, mm_per_pt)
+    bands = []
+    # Web strip: vertical lines near one depth edge.
+    web_xs = sorted({round(0.5 * (s[0] + s[2]), 3) for s in ssegs
+                     if abs(s[0] - s[2]) < 0.25
+                     and abs(s[3] - s[1]) > 0.4 * side_h})
+    if len(web_xs) < 2 or abs((web_xs[-1] - web_xs[-2]) - t) > 0.6:
+        return None
+    depth = round(web_xs[-2], 3)  # flange reach from web front face
+    if depth < 3.0 * t:
+        return None
+    h_levels = sorted({round(0.5 * (s[1] + s[3]), 3) for s in ssegs
+                       if abs(s[1] - s[3]) < 0.25
+                       and abs(s[2] - s[0]) > 0.5 * depth})
+    for a in h_levels:
+        for b in h_levels:
+            if abs((b - a) - t) <= 0.35 and b <= width + 0.5:
+                if not any(abs(a - x[0]) <= 0.4 for x in bands):
+                    bands.append((a, b))
+    bands = sorted(bands)
+    if not bands:
+        return None
+    # Face bend lines: long horizontal interior lines; flange width
+    # spans are the line spans near each band height.
+    ox, oy = profile["origin"]
+    bend_lines = []
+    for s in _view_segs_mm(face, mm_per_pt):
+        if abs(s[1] - s[3]) < 0.25 and abs(s[2] - s[0]) > 5.0:
+            bend_lines.append((round(0.5 * (s[1] + s[3]) - oy, 3),
+                               round(min(s[0], s[2]) - ox, 3),
+                               round(max(s[0], s[2]) - ox, 3)))
+    notes: List[str] = []
+    flanges = []
+    for a, b in bands:
+        spans = [(x0, x1) for y, x0, x1 in bend_lines
+                 if abs(y - a) <= 4.5 or abs(y - b) <= 4.5]
+        # Widest span set at one bend level = flange/tab widths.
+        by_level: Dict[float, List[Tuple[float, float]]] = {}
+        for y, x0, x1 in bend_lines:
+            if abs(y - a) <= 4.5 or abs(y - b) <= 4.5:
+                by_level.setdefault(y, []).append((x0, x1))
+        if not by_level:
+            notes.append(
+                f"Bent flange band at height {a:g}–{b:g} mm in side "
+                "companion has no matching face bend line — flange "
+                "width not determined; confirm before VERIFIED.")
+            continue
+        level = max(by_level, key=lambda y: sum(
+            x1 - x0 for x0, x1 in by_level[y]))
+        for x0, x1 in sorted(by_level[level]):
+            if x1 - x0 > 3.0:
+                flanges.append({"x0": x0, "x1": x1, "z0": a, "z1": b,
+                                "bend_level": level})
+    if not flanges:
+        return None
+    leaders = parsed.get("leader_callouts") or []
+    hole_notes: List[str] = []
+    holes = _assign_profile_circles(
+        profile, leaders, face_type, hole_notes,
+        note_counterbore=False,
+        evidence_texts=tuple(
+            str(r.get("text") if isinstance(r, dict) else r)
+            for r in (parsed.get("remaining_callouts") or [])),
+        thin_segs=_thin_segs_in_view(face, parsed, mm_per_pt),
+        pcd_values=_bound_pcd_values(parsed))
+    notes.extend(hole_notes)
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": face_type, "explicit_or_inferred": "explicit",
+        "params": {"length_mm": round(length, 3),
+                   "width_mm": round(side_w, 3),
+                   "height_mm": round(width, 3),
+                   "thickness_mm": t,
+                   "flange_depth_mm": depth},
+    }]
+    for i, lv in enumerate(sorted({round(p[1], 3)
+                                   for p in profile["polygon"]
+                                   if 0.05 < p[1] < width - 0.05})):
+        features_meta[0]["params"][f"profile_v_level_{i + 1}_mm"] = lv
+    for fi, fl in enumerate(flanges):
+        fid = f"bent_flange_{fi + 1}"
+        # Boss in XY sketch at flange bottom height (centred Z),
+        # extending forward (+Y) from the web front face (Y=0).
+        ops.append({
+            "id": fid, "name": "Bent Flange/Tab",
+            "op_type": "extrude_boss",
+            "sketch_plane": _face_plane(
+                [0.0, 0.0, round(fl["z0"] - width / 2.0, 3)],
+                (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+            "entities": [{"id": f"{fid}_e", "kind": "rect",
+                          "cx": round(0.5 * (fl["x0"] + fl["x1"])
+                                      - length / 2.0, 3),
+                          "cy": round(depth / 2.0, 3),
+                          "w": round(fl["x1"] - fl["x0"], 3),
+                          "h": depth}],
+            "constraints": [],
+            "params": {"depth": round(fl["z1"] - fl["z0"], 3),
+                       "direction": "+", "both": False},
+        })
+        features_meta.append({
+            "id": fid, "feature_type": "bent_flange",
+            "source_view": "side", "explicit_or_inferred": "explicit",
+            "params": {"width_mm": round(fl["x1"] - fl["x0"], 3),
+                       "depth_mm": depth,
+                       "thickness_mm": t,
+                       "height_mm": round(fl["z1"] - fl["z0"], 3),
+                       "z_from_bottom_mm": fl["z0"],
+                       "bend_level_mm": fl["bend_level"]}})
+    for hi, h in enumerate(holes):
+        hid = f"hole_{hi + 1}"
+        hx = round(h["cx"] - length / 2.0, 3)
+        hz = round(h["cy"] - width / 2.0, 3)
+        origin = [hx, 2.0, hz]
+        normal, x_dir = (0.0, 1.0, 0.0), (1.0, 0.0, 0.0)
+        sx, sy = _sketch_xy([hx, 0.0, hz], origin, normal, x_dir)
+        ops.append({
+            "id": hid, "name": f"Hole Ø{h['diameter']:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": _face_plane(origin, normal, x_dir),
+            "entities": [{"id": f"{hid}_c", "kind": "circle",
+                          "cx": sx, "cy": sy,
+                          "r": round(h["diameter"] / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": t + 4.0, "direction": "-",
+                       "both": False},
+        })
+        features_meta.append({
+            "id": hid, "feature_type": "through_hole",
+            "source_view": face_type, "explicit_or_inferred": "explicit",
+            "position_mm": [hx, 0.0, hz],
+            "orientation": [0.0, 1.0, 0.0],
+            "params": {"diameter_mm": h["diameter"], "depth_mm": t,
+                       "x_from_left_mm": h["cx"],
+                       "y_from_bottom_mm": h["cy"]}})
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"Bent Face Profile ({length:g}×{width:g} mm, "
+                   f"t={t:g}, depth {side_w:g})"),
+        units="mm", projection=projection,
+        length=round(length, 3), width=round(width, 3), height=t,
+        hole_pattern_type="none", hole_pattern_count=0,
+        profile_polygon=[[round(x - length / 2.0, 3),
+                          round(y - width / 2.0, 3)]
+                         for x, y in profile["polygon"]],
+        operations=ops,
+        feature_graph={"source": "vector_pdf_bent_face_profile",
+                       "profile_plane": "XZ", "profile_view": face_type,
+                       "thickness_mm": t,
+                       "envelope_mm": [round(length, 3),
+                                       round(side_w, 3),
+                                       round(width, 3)]},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, features_meta
+
+
+def _try_build_flanged_slotted_bushing(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Flanged/slotted bushing from top + front + side elevations.
+
+    Signature: top view with centred flange/counterbore circles and
+    small holes on a labelled pitch circle; front/side elevations
+    sharing the flange width and a labelled total height, with a
+    stem step; diameter leaders for flange and stem; a labelled
+    slot width in the top view.  Revolve segments come from the
+    front inner/outer step lines; holes and the oval slot are cut
+    ops.  Anything not dimensioned blocks by name.
+    """
+    top = views_by_type.get("top")
+    front = views_by_type.get("front")
+    side = views_by_type.get("side")
+    if top is None or front is None or side is None:
+        return None
+    labels = _label_values(parsed)
+    leaders = [lc for lc in (parsed.get("leader_callouts") or [])
+               if lc.get("kind") == "diameter"]
+    if len(leaders) < 2:
+        return None
+    circles = _view_circles_mm(top, mm_per_pt)
+    tw, th = top["w"] * mm_per_pt, top["h"] * mm_per_pt
+    centred = [c for c in circles
+               if math.hypot(c["cx"] - tw / 2.0, c["cy"] - th / 2.0) <= 1.0]
+    if len(centred) < 2:
+        return None
+    flange_d = _snap_to_label(max(c["diameter"] for c in centred),
+                              [float(lc["value_mm"]) for lc in leaders],
+                              tol=0.35)
+    stem_d = min(float(lc["value_mm"]) for lc in leaders)
+    if not (0 < stem_d < flange_d):
+        return None
+    # A centred circle at a bound P.C.D. value is the pitch circle
+    # (dashed construction geometry through the hole centres), not
+    # a counterbore/recess diameter.
+    pcd_vals = _bound_pcd_values(parsed)
+    counterbore_d = sorted({
+        round(c["diameter"], 3) for c in centred
+        if c["diameter"] < flange_d - 0.5
+        and not any(abs(c["diameter"] - pv) <= 0.35
+                    for pv in pcd_vals)})
+    counterbore_d = counterbore_d[-1] if counterbore_d else 0.0
+    # Drawn oval (stadium) loops in the top view: connected segment
+    # components that lie on no detected circle, centred on the
+    # flange centre, with straight side segments.  An outer oval
+    # enclosing a smaller oval whose minor dimension is the labelled
+    # slot width is a recess pocket with an oval slot through its
+    # floor; both sizes come from the drawn loop extents.
+    _tsegs = _view_segs_mm(top, mm_per_pt)
+
+    def _on_circle(x, y):
+        return any(abs(math.hypot(x - c["cx"], y - c["cy"])
+                       - c["diameter"] / 2.0) <= 0.18
+                   for c in circles)
+
+    _rem = [sg for sg in _tsegs
+            if not (_on_circle(sg[0], sg[1])
+                    and _on_circle(sg[2], sg[3]))]
+    _parent = list(range(len(_rem)))
+
+    def _find(a):
+        while _parent[a] != a:
+            _parent[a] = _parent[_parent[a]]
+            a = _parent[a]
+        return a
+
+    _by_pt: Dict[Tuple[float, float], List[int]] = {}
+    for _i, _sg in enumerate(_rem):
+        _by_pt.setdefault((round(_sg[0], 2), round(_sg[1], 2)),
+                          []).append(_i)
+        _by_pt.setdefault((round(_sg[2], 2), round(_sg[3], 2)),
+                          []).append(_i)
+    for _idxs in _by_pt.values():
+        for _j in _idxs[1:]:
+            _parent[_find(_j)] = _find(_idxs[0])
+    _comps: Dict[int, List[Tuple[float, float, float, float]]] = {}
+    for _i, _sg in enumerate(_rem):
+        _comps.setdefault(_find(_i), []).append(_sg)
+    _ovals = []
+    _edge_slots = []
+    for _comp in _comps.values():
+        if len(_comp) < 8:
+            continue
+        _xs = [v for sg in _comp for v in (sg[0], sg[2])]
+        _ys = [v for sg in _comp for v in (sg[1], sg[3])]
+        _w = max(_xs) - min(_xs)
+        _h = max(_ys) - min(_ys)
+        _cx = 0.5 * (min(_xs) + max(_xs))
+        _cy = 0.5 * (min(_ys) + max(_ys))
+        _straight = max(
+            (math.hypot(sg[2] - sg[0], sg[3] - sg[1])
+             for sg in _comp
+             if abs(sg[0] - sg[2]) < 0.25
+             or abs(sg[1] - sg[3]) < 0.25), default=0.0)
+        if _straight < 1.2:
+            continue
+        _rec = {"w": round(_w, 3), "h": round(_h, 3),
+                "cx": round(_cx, 3), "cy": round(_cy, 3),
+                "major": round(max(_w, _h), 3),
+                "minor": round(min(_w, _h), 3),
+                "angle_deg": 0.0 if _w >= _h else 90.0}
+        if math.hypot(_cx - tw / 2.0, _cy - th / 2.0) <= 1.0 \
+                and 3.0 < _rec["minor"] \
+                and _rec["major"] < flange_d - 2.0 \
+                and _rec["major"] > _rec["minor"] + 0.5:
+            _ovals.append(_rec)
+        elif math.hypot(_cx - tw / 2.0, _cy - th / 2.0) > 2.0:
+            _edge_slots.append(_rec)
+    _ovals.sort(key=lambda o: o["major"] * o["minor"], reverse=True)
+    # Slot width label in top view (minor dimension of inner oval).
+    slot_w = next((float(d["value_mm"])
+                   for d in (parsed.get("linear_dims") or [])
+                   if d.get("view_type") == "top"
+                   and 2.0 < float(d["value_mm"]) < flange_d - 0.5),
+                  None)
+    slot_oval = None
+    recess_oval = None
+    if slot_w is not None:
+        for _o in _ovals:
+            if abs(_o["minor"] - slot_w) <= 0.35:
+                slot_oval = _o
+                break
+        if slot_oval is not None:
+            _outer = [o for o in _ovals
+                      if o["major"] > slot_oval["major"] + 0.5
+                      and o["minor"] > slot_oval["minor"] + 0.5]
+            if _outer:
+                recess_oval = _outer[-1]
+                # The recess is the drawn oval pocket; a centred
+                # circle at/below its size is not a round recess.
+                if counterbore_d <= recess_oval["major"] + 0.5:
+                    counterbore_d = 0.0
+    fw, fh = front["w"] * mm_per_pt, front["h"] * mm_per_pt
+    sw, sh = side["w"] * mm_per_pt, side["h"] * mm_per_pt
+    if abs(fw - flange_d) > 1.0 or abs(sw - flange_d) > 1.0 \
+            or abs(fh - sh) > 0.6:
+        return None
+    height = _snap_to_label(fh, labels, tol=0.35)
+    if not _dim_matches(height, labels, tol=0.35):
+        return None
+    # Front step lines: flange bottom level and inner step levels.
+    fsegs = _view_segs_mm(front, mm_per_pt)
+    h_lines = []
+    for s in fsegs:
+        if abs(s[1] - s[3]) < 0.25 and abs(s[2] - s[0]) > 2.0:
+            h_lines.append((round(0.5 * (s[1] + s[3]), 3),
+                            round(min(s[0], s[2]), 3),
+                            round(max(s[0], s[2]), 3)))
+    flange_bottom = None
+    for y, x0, x1 in h_lines:
+        if height * 0.4 < y < height - 0.5 and x0 < 2.0 and x1 > fw - 2.0:
+            flange_bottom = y
+    if flange_bottom is None:
+        # Flange bottom from side full-width line.
+        for s in _view_segs_mm(side, mm_per_pt):
+            if abs(s[1] - s[3]) < 0.25 and abs(s[2] - s[0]) > 0.8 * sw:
+                y = 0.5 * (s[1] + s[3])
+                if height * 0.4 < y < height - 0.5:
+                    flange_bottom = round(y, 3)
+    if flange_bottom is None:
+        return None
+    flange_t = round(height - flange_bottom, 3)
+    # Inner bore steps from front vertical line pairs.
+    v_pairs: Dict[float, List[Tuple[float, float]]] = {}
+    for s in fsegs:
+        if abs(s[0] - s[2]) < 0.25 and abs(s[3] - s[1]) > 1.5:
+            x = 0.5 * (s[0] + s[2])
+            dia = abs(2.0 * (x - fw / 2.0))
+            if 1.0 < dia < flange_d - 0.5:
+                v_pairs.setdefault(round(dia, 2), []).append(
+                    (min(s[1], s[3]), max(s[1], s[3])))
+    inner_steps = []
+    for dia, spans in sorted(v_pairs.items()):
+        if len(spans) >= 2:
+            inner_steps.append((dia, min(a for a, _b in spans),
+                                max(b for _a, b in spans)))
+    # Oval slot/recess walls and the stem outer wall are not round
+    # revolve bores: the slot is cut as a stadium op, the stem OD is
+    # the revolve outer radius.  Remaining pairs are the drawn
+    # cavity / bottom bore steps.
+    slot_wall_span = None
+    if slot_oval is not None:
+        for dia, a, b in inner_steps:
+            if abs(dia - slot_oval["major"]) <= 0.35:
+                slot_wall_span = (a, b)
+    revolve_steps = [
+        (dia, a, b) for dia, a, b in inner_steps
+        if abs(dia - stem_d) > 0.35
+        and not (slot_oval is not None
+                 and abs(dia - slot_oval["major"]) <= 0.35)
+        and not (recess_oval is not None
+                 and (abs(dia - recess_oval["major"]) <= 0.35
+                      or abs(dia - recess_oval["minor"]) <= 0.35))]
+    # Recess floor: front horizontal line inside the flange band
+    # spanning the slot width; its depth below the flange face is
+    # snapped to a printed label when one matches.
+    recess_floor_z = None
+    recess_depth = None
+    if recess_oval is not None:
+        for y, x0, x1 in h_lines:
+            if flange_bottom < y < height - 0.5 \
+                    and x0 < fw / 2.0 < x1 \
+                    and abs((x1 - x0) - slot_oval["major"]) <= 0.6:
+                recess_floor_z = round(y, 3)
+        if recess_floor_z is not None:
+            recess_depth = round(height - recess_floor_z, 3)
+            _snap = _snap_to_label(recess_depth, labels, tol=0.35)
+            if abs(_snap - recess_depth) <= 0.35:
+                recess_depth = _snap
+                recess_floor_z = round(height - recess_depth, 3)
+        else:
+            recess_oval = None
+    # Revolve segments axial from bottom (z=0).
+    bounds = sorted({0.0, height, flange_bottom}
+                    | ({recess_floor_z} if recess_floor_z else set())
+                    | {round(v, 3) for _d, a, b in revolve_steps
+                       for v in (a, b) if 0.0 < v < height})
+    segments = []
+    for za, zb in zip(bounds, bounds[1:]):
+        if zb - za < 0.05:
+            continue
+        zmid = 0.5 * (za + zb)
+        r_out = flange_d / 2.0 if zmid >= flange_bottom else stem_d / 2.0
+        r_in = 0.0
+        for dia, a, b in revolve_steps:
+            if a - 0.05 <= zmid <= b + 0.05:
+                r_in = max(r_in, dia / 2.0)
+        if counterbore_d and zmid >= height - flange_t + 1.5:
+            r_in = max(r_in, counterbore_d / 2.0)
+        seg = {"x0": round(za, 3), "x1": round(zb, 3),
+               "r_out": round(r_out, 3), "r_in": round(r_in, 3)}
+        if segments and abs(segments[-1]["x1"] - seg["x0"]) <= 0.05 \
+                and segments[-1]["r_out"] == seg["r_out"] \
+                and segments[-1]["r_in"] == seg["r_in"]:
+            segments[-1]["x1"] = seg["x1"]
+        else:
+            segments.append(seg)
+    # Recess floor material: when the front elevation draws the
+    # counterbore floor line across the centre, the floor is solid
+    # material under the recess (the oval slot sits below it, in
+    # the stem cavity) -- the revolve must not open the flange
+    # centre at the slot-pocket diameter, and the slot cut starts
+    # at the floor level, not above the flange.  Without a drawn
+    # floor line spanning the centre, the through opening stands.
+    if counterbore_d:
+        _recess = [s for s in segments
+                   if s["r_in"] >= counterbore_d / 2.0 - 0.01
+                   and abs(s["r_out"] - flange_d / 2.0) <= 0.01]
+        if _recess:
+            _floor = min(s["x0"] for s in _recess)
+            if any(abs(y - _floor) <= 0.3 and x0 < fw / 2.0 < x1
+                   and x1 - x0 >= 0.3 * counterbore_d
+                   for y, x0, x1 in h_lines):
+                recess_floor_z = _floor
+                for s in segments:
+                    if abs(s["r_out"] - flange_d / 2.0) <= 0.01 \
+                            and s["x1"] <= _floor + 0.05 \
+                            and s["x0"] >= flange_bottom - 0.05:
+                        s["r_in"] = 0.0
+    # Small holes on pitch circle.
+    holes = []
+    for c in circles:
+        if c in centred or c["diameter"] > stem_d / 2.0:
+            continue
+        r = math.hypot(c["cx"] - tw / 2.0, c["cy"] - th / 2.0)
+        if pcd_vals and not any(abs(2.0 * r - p) <= 0.6
+                                for p in pcd_vals):
+            continue
+        holes.append(c)
+    notes: List[str] = []
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": "top", "explicit_or_inferred": "explicit",
+        "params": {"length_mm": flange_d, "width_mm": flange_d,
+                   "height_mm": height,
+                   "flange_diameter_mm": flange_d,
+                   "stem_diameter_mm": stem_d,
+                   "flange_thickness_mm": flange_t,
+                   "counterbore_diameter_mm": counterbore_d,
+                   **({"recess_length_mm": recess_oval["major"],
+                       "recess_width_mm": recess_oval["minor"],
+                       "recess_depth_mm": recess_depth,
+                       "floor_thickness_mm": round(
+                           flange_t - recess_depth, 3)}
+                      if recess_oval is not None else {}),
+                   **({"pcd_mm": pcd_vals[0]} if pcd_vals else {})},
+    }]
+    for i, seg in enumerate(segments):
+        features_meta.append({
+            "id": f"step_{i + 1}", "feature_type": "stepped_segment",
+            "source_view": "front", "explicit_or_inferred": "explicit",
+            "params": {"outer_diameter_mm": round(2 * seg["r_out"], 3),
+                       "inner_diameter_mm": round(2 * seg["r_in"], 3),
+                       "length_mm": round(seg["x1"] - seg["x0"], 3),
+                       "axial_start_mm": seg["x0"],
+                       "axial_end_mm": seg["x1"]}})
+    for hi, c in enumerate(holes):
+        hid = f"hole_{hi + 1}"
+        hx = round(c["cx"] - tw / 2.0, 3)
+        hy = round(c["cy"] - th / 2.0, 3)
+        ops.append(_circle_cut_op(
+            hid, f"Hole Ø{c['diameter']:g} mm", [hx, hy, 0.0],
+            (0.0, 0.0, 1.0), (1.0, 0.0, 0.0), c["diameter"],
+            flange_t + 4.0))
+        ops[-1]["sketch_plane"]["origin"] = [hx, hy,
+                                            round(height / 2.0 + 2.0, 3)]
+        ops[-1]["entities"][0]["cx"] = 0.0
+        ops[-1]["entities"][0]["cy"] = 0.0
+        ops[-1]["params"]["direction"] = "-"
+        features_meta.append({
+            "id": hid, "feature_type": "through_hole",
+            "source_view": "top", "explicit_or_inferred": "explicit",
+            "position_mm": [hx, hy, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "params": {"diameter_mm": round(c["diameter"], 3),
+                       "depth_mm": flange_t,
+                       "x_from_centre_mm": abs(hx),
+                       "y_from_centre_mm": abs(hy),
+                       **({"pcd_mm": pcd_vals[0]} if pcd_vals else {})}})
+    if recess_oval is not None and recess_floor_z is not None:
+        # Oval recess pocket cut from the flange face to the drawn
+        # floor line; floor material below stays solid except for
+        # the oval slot through it.
+        ops.append({
+            "id": "oval_recess",
+            "name": (f"Oval Recess {recess_oval['major']:g}×"
+                     f"{recess_oval['minor']:g} mm, "
+                     f"{recess_depth:g} mm deep"),
+            "op_type": "extrude_cut",
+            "sketch_plane": _face_plane(
+                [0.0, 0.0, round(height / 2.0 + 1.0, 3)],
+                (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+            "entities": [{"id": "oval_recess_e", "kind": "slot",
+                          "cx": 0.0, "cy": 0.0,
+                          "length": recess_oval["major"],
+                          "width": recess_oval["minor"],
+                          "angle_deg": recess_oval["angle_deg"]}],
+            "constraints": [],
+            "params": {"depth": round(recess_depth + 1.0, 3),
+                       "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": "oval_recess", "feature_type": "recess_pocket",
+            "source_view": "top", "explicit_or_inferred": "explicit",
+            "position_mm": [0.0, 0.0,
+                            round(recess_floor_z - height / 2.0, 3)],
+            "orientation": [0.0, 0.0, 1.0],
+            "params": {"length_mm": recess_oval["major"],
+                       "width_mm": recess_oval["minor"],
+                       "depth_mm": recess_depth,
+                       "recess_depth_mm": recess_depth,
+                       "floor_thickness_mm": round(
+                           flange_t - recess_depth, 3)}})
+        # Open edge slots around the pitch holes: a drawn U-shaped
+        # component (parallel sides + semicircular end) wider than
+        # the hole, reaching the flange perimeter, at the same
+        # floor level as the recess.
+        for hi, c in enumerate(holes):
+            hx = c["cx"] - tw / 2.0
+            hy = c["cy"] - th / 2.0
+            _rad = math.hypot(hx, hy)
+            if _rad < 1.0:
+                continue
+            _ux, _uy = hx / _rad, hy / _rad
+            for _es in _edge_slots:
+                _ex = _es["cx"] - tw / 2.0
+                _ey = _es["cy"] - th / 2.0
+                if abs(_ex - hx) > 1.0 or abs(_ey - hy) > 2.5:
+                    continue
+                _width = _es["w"] if abs(_uy) >= abs(_ux) \
+                    else _es["h"]
+                if _width <= c["diameter"] + 0.8:
+                    continue
+                if _rad + _width / 2.0 < flange_d / 2.0 - 1.0:
+                    continue
+                _len = round(_width + 2.0 * (
+                    flange_d / 2.0 - _rad + 1.0), 3)
+                _off = (_len - _width) / 2.0
+                ops.append({
+                    "id": f"edge_slot_{hi + 1}",
+                    "name": f"Open Edge Slot {_width:g} mm wide",
+                    "op_type": "extrude_cut",
+                    "sketch_plane": _face_plane(
+                        [round(hx + _ux * _off, 3),
+                         round(hy + _uy * _off, 3),
+                         round(height / 2.0 + 1.0, 3)],
+                        (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+                    "entities": [{
+                        "id": f"edge_slot_{hi + 1}_e", "kind": "slot",
+                        "cx": 0.0, "cy": 0.0,
+                        "length": _len, "width": round(_width, 3),
+                        "angle_deg": round(math.degrees(
+                            math.atan2(_uy, _ux)), 3)}],
+                    "constraints": [],
+                    "params": {"depth": round(recess_depth + 1.0, 3),
+                               "direction": "-", "both": False},
+                })
+                features_meta.append({
+                    "id": f"edge_slot_{hi + 1}",
+                    "feature_type": "edge_slot",
+                    "source_view": "top",
+                    "explicit_or_inferred": "explicit",
+                    "position_mm": [round(hx, 3), round(hy, 3), 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "params": {"width_mm": round(_width, 3),
+                               "slot_width_mm": round(_width, 3),
+                               "depth_mm": recess_depth,
+                               "x_from_centre_mm": abs(round(hx, 3)),
+                               "y_from_centre_mm": abs(round(hy, 3))}})
+                break
+    if slot_w is not None and (counterbore_d or slot_oval is not None):
+        if slot_oval is not None:
+            # Slot size from the drawn inner oval loop; depth from
+            # the recess floor to the drawn slot-wall bottom (the
+            # cavity ceiling line), never through the cavity floor.
+            slot_len = slot_oval["major"]
+            _slot_angle = slot_oval["angle_deg"]
+            if recess_floor_z is not None:
+                _bottom = slot_wall_span[0] if slot_wall_span \
+                    and slot_wall_span[0] < recess_floor_z \
+                    else flange_bottom
+                slot_depth = round(recess_floor_z - _bottom, 3)
+                slot_origin_z = round(
+                    recess_floor_z - height / 2.0, 3)
+            else:
+                slot_depth = round(height - flange_bottom, 3)
+                slot_origin_z = round(height / 2.0 + 2.0, 3)
+                slot_depth = round(slot_depth + 2.0, 3)
+        else:
+            # Oval slot through flange into the pocket: length from
+            # the counterbore oval extent in the front inner steps.
+            slot_len = round(max([d for d, _a, _b in inner_steps]
+                                 + [slot_w + 2.0]), 3)
+            _slot_angle = 0.0
+            if recess_floor_z is not None:
+                slot_depth = round(recess_floor_z, 3)
+                slot_origin_z = round(
+                    recess_floor_z - height / 2.0, 3)
+            else:
+                slot_depth = round(height - min(
+                    [a for _d, a, _b in inner_steps]
+                    + [flange_bottom]), 3)
+                slot_origin_z = round(height / 2.0 + 2.0, 3)
+        ops.append({
+            "id": "oval_slot", "name": f"Oval Slot {slot_w:g} mm wide",
+            "op_type": "extrude_cut",
+            "sketch_plane": _face_plane(
+                [0.0, 0.0, slot_origin_z],
+                (0.0, 0.0, 1.0), (1.0, 0.0, 0.0)),
+            "entities": [{"id": "oval_slot_e", "kind": "slot",
+                          "cx": 0.0, "cy": 0.0,
+                          "length": slot_len, "width": slot_w,
+                          "angle_deg": _slot_angle}],
+            "constraints": [],
+            "params": {"depth": round(slot_depth + 2.0, 3)
+                       if slot_oval is None else slot_depth,
+                       "direction": "-", "both": False},
+        })
+        features_meta.append({
+            "id": "oval_slot", "feature_type": "slot",
+            "source_view": "top", "explicit_or_inferred": "explicit",
+            "position_mm": [0.0, 0.0, round(height / 2.0 - 1.0, 3)],
+            "orientation": [0.0, 0.0, 1.0],
+            "params": {"width_mm": slot_w, "slot_width_mm": slot_w,
+                       "length_mm": slot_len,
+                       "depth_mm": slot_depth,
+                       "counterbore_diameter_mm": counterbore_d}})
+    else:
+        notes.append(
+            "Slotted bushing slot width/depth not dimensioned in "
+            "the top view — confirm slot geometry before VERIFIED.")
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=(f"Flanged Slotted Bushing (Ø{flange_d:g} flange, "
+                   f"Ø{stem_d:g} stem, H={height:g} mm)"),
+        units="mm", projection=projection,
+        length=flange_d, width=flange_d, height=height,
+        outer_diameter=flange_d,
+        inner_diameter=(slot_w if slot_oval is not None
+                        else counterbore_d),
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops,
+        feature_graph={"source": "vector_pdf_flanged_slotted_bushing",
+                       "revolve_axis": "Z",
+                       "revolve_segments": segments,
+                       "axial_origin": "bottom"},
+    )
+    missing_info.extend(dict.fromkeys(notes))
+    return spec, features_meta
+
+
+def _try_build_lone_rect_turned(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Single-elevation turned tube from a lone chamfered rectangle.
+
+    Signature: one front/side view; rectangle profile whose width
+    is a labelled diameter and height a labelled length; a smaller
+    labelled bore diameter; an interior axial line one wall
+    thickness ((OD-ID)/2) from the profile edge (half-section bore
+    wall).  Chamfer from the profile corner cut / chamfer label.
+    """
+    ortho = [vt for vt in ("top", "front", "side") if vt in views_by_type]
+    if len(ortho) != 1 or ortho[0] not in ("front", "side"):
+        return None
+    vt = ortho[0]
+    view = views_by_type[vt]
+    profile = _extract_view_profile(view, mm_per_pt)
+    if profile is None or profile.get("circular"):
+        return None
+    length_u, width_v = profile["length"], profile["width"]
+    if profile["area"] < 0.92 * length_u * width_v:
+        return None
+    labels = _label_values(parsed)
+    # Diameter evidence: linear dims / leaders mentioning Dia, plus
+    # diameter leaders.  OD matches profile width, bore is smaller.
+    dia_vals = []
+    for d in (parsed.get("linear_dims") or []):
+        if "DIA" in str(d.get("raw_text") or "").upper():
+            dia_vals.append(float(d["value_mm"]))
+    for lc in (parsed.get("leader_callouts") or []):
+        if lc.get("kind") == "diameter":
+            dia_vals.append(float(lc["value_mm"]))
+    od = next((v for v in dia_vals if abs(v - length_u) <= 0.35), None)
+    bore = next((v for v in dia_vals if v < length_u - 1.0), None)
+    axial = next((v for v in labels if abs(v - width_v) <= 0.35), None)
+    if od is None or bore is None or axial is None:
+        return None
+    wall = (od - bore) / 2.0
+    # Interior axial line at wall offset from either profile edge.
+    ox, oy = profile["origin"]
+    wall_line = False
+    for s in _view_segs_mm(view, mm_per_pt):
+        if abs(s[0] - s[2]) < 0.25 and abs(s[3] - s[1]) > 0.7 * width_v:
+            x = 0.5 * (s[0] + s[2]) - ox
+            if abs(x - wall) <= 0.35 or abs(x - (length_u - wall)) <= 0.35:
+                wall_line = True
+    if not wall_line:
+        return None
+    chamfer = 0.0
+    for x, y in profile["polygon"]:
+        dx = min(x, length_u - x)
+        dy = min(y, width_v - y)
+        if dx > 0.1 and dy > 0.1:
+            chamfer = max(chamfer, min(dx, dy))
+    chamfer = round(chamfer, 3)
+    segments = []
+    if chamfer > 0.05:
+        segments.append({"x0": 0.0, "x1": chamfer,
+                         "r_out": round(od / 2.0 - chamfer / 2.0, 3),
+                         "r_out0": round(od / 2.0 - chamfer, 3),
+                         "r_out1": round(od / 2.0, 3),
+                         "r_in": round(bore / 2.0, 3)})
+        segments.append({"x0": chamfer, "x1": round(axial - chamfer, 3),
+                         "r_out": round(od / 2.0, 3),
+                         "r_in": round(bore / 2.0, 3)})
+        segments.append({"x0": round(axial - chamfer, 3), "x1": axial,
+                         "r_out": round(od / 2.0 - chamfer / 2.0, 3),
+                         "r_out0": round(od / 2.0, 3),
+                         "r_out1": round(od / 2.0 - chamfer, 3),
+                         "r_in": round(bore / 2.0, 3)})
+    else:
+        segments.append({"x0": 0.0, "x1": axial,
+                         "r_out": round(od / 2.0, 3),
+                         "r_in": round(bore / 2.0, 3)})
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": vt, "explicit_or_inferred": "explicit",
+        "params": {"length_mm": od, "width_mm": od,
+                   "height_mm": axial,
+                   "outer_diameter_mm": od,
+                   "inner_diameter_mm": bore,
+                   "wall_thickness_mm": round(wall, 3),
+                   "chamfer_mm": chamfer},
+    }, {
+        "id": "central_bore", "feature_type": "central_bore",
+        "source_view": vt, "explicit_or_inferred": "explicit",
+        "params": {"diameter_mm": bore, "depth_mm": axial},
+    }]
+    if chamfer > 0.05:
+        features_meta.append({
+            "id": "chamfer_ends", "feature_type": "chamfer",
+            "source_view": vt, "explicit_or_inferred": "explicit",
+            "params": {"size_mm": chamfer, "chamfer_mm": chamfer}})
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=(f"Turned Tube (Ø{od:g}×Ø{bore:g}×{axial:g} mm, "
+                   f"single {vt} elevation)"),
+        units="mm", projection=projection,
+        length=od, width=od, height=axial,
+        outer_diameter=od, inner_diameter=bore,
+        chamfer_size=chamfer,
+        hole_pattern_type="none", hole_pattern_count=0,
+        feature_graph={"source": "vector_pdf_lone_rect_turned",
+                       "revolve_axis": "Z",
+                       "revolve_segments": segments,
+                       "single_elevation_evidence": {
+                           "view": vt, "wall_line_mm": round(wall, 3)}},
+    )
+    return spec, features_meta
+
+
+def _try_build_isometric_angle_bracket(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """L angle bracket from isometric dimension evidence.
+
+    Envelope (leg x leg x width) and one leg's hole rows are
+    determined by label arithmetic (isometric_angle_bracket_
+    evidence); leg/gusset thickness and the second leg's hole
+    pattern are not dimensioned and block precisely.  The solid
+    uses the smallest thickness candidate as a disclosed
+    placeholder so the determined envelope/holes are modeled;
+    VERIFIED stays blocked on the returned blockers.
+    """
+    try:
+        from app.services.profile_extractor import (
+            isometric_angle_bracket_evidence)
+        ev = isometric_angle_bracket_evidence(
+            parsed.get("linear_dims") or [],
+            parsed.get("leader_callouts") or [])
+    except Exception:
+        ev = None
+    if ev is None:
+        return None
+    leg, width = ev["leg_mm"], ev["width_mm"]
+    hole_d = ev["hole_diameter_mm"]
+    positions = ev["hole_positions_mm"]
+    candidates = ev["thickness_candidates_mm"]
+    t = min(candidates) if candidates else round(leg / 16.0, 3)
+    if not (0 < t < leg / 2.0):
+        return None
+    # L profile in XZ (u=x leg, v=z leg), extruded along -Y by width.
+    poly = [[-leg / 2.0, -leg / 2.0], [leg / 2.0, -leg / 2.0],
+            [leg / 2.0, -leg / 2.0 + t],
+            [-leg / 2.0 + t, -leg / 2.0 + t],
+            [-leg / 2.0 + t, leg / 2.0], [-leg / 2.0, leg / 2.0]]
+    rows = []
+    if ev.get("hole_rows") == 2 and ev.get("row_spacing_mm"):
+        rows = [width / 2.0 - ev["row_spacing_mm"] / 2.0,
+                width / 2.0 + ev["row_spacing_mm"] / 2.0]
+    else:
+        rows = [width / 2.0]
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": "front", "explicit_or_inferred": "explicit",
+        "params": {"length_mm": leg, "width_mm": leg,
+                   "height_mm": width, "leg_mm": leg,
+                   "bracket_width_mm": width,
+                   "thickness_placeholder_mm": t},
+    }]
+    hi = 0
+    for row in rows:
+        for pos in positions:
+            hi += 1
+            hx = round(pos - leg / 2.0, 3)
+            hy = round(row - width, 3)  # XZ extrusion Y in [-width, 0]
+            ops.append({
+                "id": f"hole_{hi}",
+                "name": f"Hole Ø{hole_d:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": {
+                    "kind": "plane", "plane": "XY",
+                    "offset": round(-leg / 2.0 + t + 2.0, 3),
+                    "origin": [0, 0, round(-leg / 2.0 + t + 2.0, 3)],
+                    "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+                "entities": [{"id": f"hole_{hi}_c", "kind": "circle",
+                              "cx": hx, "cy": hy,
+                              "r": round(hole_d / 2.0, 3)}],
+                "constraints": [],
+                "params": {"depth": round(t + 4.0, 3),
+                           "direction": "-", "both": False}})
+            features_meta.append({
+                "id": f"hole_{hi}", "feature_type": "through_hole",
+                "position_mm": [hx, hy, round(-leg / 2.0 + t / 2.0, 3)],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "front",
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": hole_d, "depth_mm": t,
+                           "x_from_left_mm": pos,
+                           "y_from_edge_mm": row,
+                           "pitch_mm": round(
+                               positions[1] - positions[0], 3)
+                           if len(positions) > 1 else None}})
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"Angle Bracket {leg:g}×{leg:g}×{width:g} mm "
+                   f"(Ø{hole_d:g} holes)"),
+        units="mm", projection=projection,
+        length=leg, width=leg, height=width,
+        profile_polygon=poly,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops,
+        feature_graph={
+            "source": "vector_pdf_isometric_angle_bracket",
+            "profile_plane": "XZ", "profile_view": "front",
+            "isometric_evidence": ev,
+            "thickness_undetermined": True,
+        },
+    )
+    # Axis assignment of the small candidates in the isometric view:
+    # a vertical (V) small dimension at a leg end can only dimension
+    # the horizontal leg's thickness (the vertical axis is the leg
+    # normal there); a diagonal (D, width-axis) small dimension at
+    # the gusset can only dimension a width-direction gusset size
+    # (rib thickness or rib offset from the leg face).  Assignment
+    # by dimension-line axis is evidence, but the drawn spans are
+    # scale outliers on such sheets, so both stay confirmations --
+    # narrowed to exactly what each label can mean.
+    _axis_cands: Dict[str, List[float]] = {}
+    for _d in parsed.get("linear_dims") or []:
+        _v = _d.get("value_mm")
+        if isinstance(_v, (int, float)) and any(
+                abs(float(_v) - c) <= 0.1 for c in candidates):
+            _axis_cands.setdefault(str(_d.get("axis") or "?"),
+                                   []).append(float(_v))
+    spec.feature_graph["thickness_axis_evidence"] = {
+        k: sorted(set(v)) for k, v in _axis_cands.items()}
+    _v_cands = sorted(set(_axis_cands.get("V") or []))
+    _d_cands = sorted(set(_axis_cands.get("D") or []))
+    if _v_cands or _d_cands:
+        _parts = []
+        if _v_cands:
+            _parts.append(
+                "vertical dimension(s) "
+                + ", ".join(f"{v:g}" for v in _v_cands)
+                + " mm at the horizontal leg end dimension the leg "
+                "thickness (or its channel lip)")
+        if _d_cands:
+            _parts.append(
+                "width-axis dimension(s) "
+                + ", ".join(f"{v:g}" for v in _d_cands)
+                + " mm at the gusset dimension the rib thickness "
+                "or rib offset from the leg face")
+        missing_info.append(
+            "Isometric view only (no orthogonal companion): "
+            + "; ".join(_parts)
+            + " — confirm that assignment, the gusset extent, and "
+            "the second leg's hole pattern before VERIFIED; "
+            f"envelope {leg:g}x{leg:g}x{width:g} mm and one leg's "
+            f"hole rows (Ø{hole_d:g} at {positions} mm) are "
+            "determined.")
+    else:
+        missing_info.extend(ev["blockers"])
+    missing_info.append(
+        f"Leg thickness modeled at the {t:g} mm candidate as a "
+        "disclosed placeholder only — confirm leg thickness "
+        "assignment before VERIFIED.")
+    return spec, features_meta
+
+
+def _v_notch_section_evidence(view: Dict[str, Any],
+                              mm_per_pt: float) -> Optional[Dict[str, Any]]:
+    """V-notch section profile from drawn segment geometry.
+
+    Signature: rectangle W x H, short top lands, two symmetric
+    ~45-degree flanks meeting a centred relief slot (vertical slot
+    walls + horizontal slot floor below the flank apex).  Returns
+    envelope/notch geometry in mm (origin bottom-left); the flank
+    apex height follows from the land width at 45 degrees and must
+    agree with the slot top level.
+    """
+    segs = _view_segs_mm(view, mm_per_pt)
+    if len(segs) < 10:
+        return None
+    width = view["w"] * mm_per_pt
+    height = view["h"] * mm_per_pt
+    if width < 10.0 or height < 10.0:
+        return None
+    cx = width / 2.0
+    # Relief slot: paired verticals straddling the centreline joined
+    # by a horizontal floor, all in the upper half.
+    slot = None
+    for x1, y1, x2, y2 in segs:
+        if abs(y1 - y2) > 0.3 or not (0.3 * height < y1 < 0.85 * height):
+            continue
+        lo, hi = min(x1, x2), max(x1, x2)
+        if not (1.0 <= hi - lo <= 0.25 * width
+                and abs(0.5 * (lo + hi) - cx) <= 0.6):
+            continue
+        walls = [s for s in segs
+                 if abs(s[0] - s[2]) <= 0.3
+                 and min(s[1], s[3]) <= y1 + 0.3
+                 and max(s[1], s[3]) >= y1 + 1.0
+                 and (abs(s[0] - lo) <= 0.3 or abs(s[0] - hi) <= 0.3)]
+        if len(walls) >= 2:
+            slot_top = max(max(s[1], s[3]) for s in walls)
+            slot = {"x0": lo, "x1": hi, "floor_y": y1,
+                    "top_y": slot_top}
+            break
+    if slot is None:
+        return None
+    # Flanks: diagonals of slope ~+-1 from a top land down to the
+    # slot walls, mirrored about the centreline.
+    flanks = []
+    for x1, y1, x2, y2 in segs:
+        dx, dy = x2 - x1, y2 - y1
+        if abs(dx) < 3.0 or abs(abs(dy / dx) - 1.0) > 0.08:
+            continue
+        top_pt = (x1, y1) if y1 > y2 else (x2, y2)
+        bot_pt = (x2, y2) if y1 > y2 else (x1, y1)
+        if abs(top_pt[1] - height) > 1.0:
+            continue
+        if abs(bot_pt[1] - slot["top_y"]) > 1.0:
+            continue
+        if abs(bot_pt[0] - slot["x0"]) > 1.0 \
+                and abs(bot_pt[0] - slot["x1"]) > 1.0:
+            continue
+        flanks.append((top_pt, bot_pt))
+    left = [f for f in flanks if f[0][0] < cx]
+    right = [f for f in flanks if f[0][0] > cx]
+    if not left or not right:
+        return None
+    land_l = left[0][0][0]
+    land_r = width - right[0][0][0]
+    if land_l < 0 or land_r < 0 or abs(land_l - land_r) > 1.0:
+        return None
+    land = round(0.5 * (land_l + land_r), 3)
+    apex_y = height - (cx - land)
+    if abs(apex_y - slot["top_y"]) > 2.5 or apex_y <= 0.25 * height:
+        return None
+    return {
+        "width_mm": round(width, 3), "height_mm": round(height, 3),
+        "land_mm": land, "apex_y_mm": round(apex_y, 3),
+        "slot_x0_mm": round(slot["x0"], 3),
+        "slot_x1_mm": round(slot["x1"], 3),
+        "slot_floor_y_mm": round(slot["floor_y"], 3),
+        "slot_top_y_mm": round(slot["top_y"], 3),
+    }
+
+
+def _try_build_v_block(
+    views_by_type: Dict[str, Dict[str, Any]],
+    parsed: Dict[str, Any],
+    mm_per_pt: float,
+    projection: str,
+    missing_info: List[str],
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """V-block from a V-notch section + column-aligned top view.
+
+    Catalog sheets draw two sizes side by side (each a top view
+    column-aligned over its section).  The generic plate builder
+    mixes columns (one size's plan, the other's width as
+    thickness); this builder pairs by column alignment, models the
+    primary (front/top) column as a disclosed placeholder when a
+    second size is present, and names the variant selection, the
+    bottom locating recess, and any separate bushing as the exact
+    remaining questions.  A symbolic workpiece diameter (phi-A
+    keyed to a capacity range) and a mating cap-screw note are not
+    part geometry once the notch profile is dimensioned.
+    """
+    all_views = list(parsed.get("_sheet_views")
+                     or views_by_type.values())
+    angle = next((float(lc["value_mm"])
+                  for lc in parsed.get("leader_callouts") or []
+                  if lc.get("kind") == "angle"
+                  and isinstance(lc.get("value_mm"), (int, float))
+                  and 60.0 <= float(lc["value_mm"]) <= 120.0), None)
+    if angle is None or abs(angle - 90.0) > 2.0:
+        return None
+    candidates = []
+    for view in all_views:
+        if view.get("view_type") not in ("front", "section", "side"):
+            continue
+        ev = _v_notch_section_evidence(view, mm_per_pt)
+        if ev is None:
+            continue
+        # Column-aligned companion plan view: same x-extent, drawn
+        # above/below, carrying the hole circles.
+        companion = None
+        for other in all_views:
+            if other is view or not other.get("circles"):
+                continue
+            ox0, _, ox1, _ = other["bbox"]
+            vx0, _, vx1, _ = view["bbox"]
+            overlap = min(ox1, vx1) - max(ox0, vx0)
+            if overlap < 0.8 * min(ox1 - ox0, vx1 - vx0):
+                continue
+            if abs(other["w"] - view["w"]) > 0.05 * view["w"]:
+                continue
+            if other["h"] * mm_per_pt < 0.5 * ev["width_mm"]:
+                continue
+            companion = other
+            break
+        if companion is None:
+            continue
+        candidates.append((view, companion, ev))
+    if not candidates:
+        return None
+    # Primary column = the one the segmenter labelled front/top;
+    # any other column is a second catalog size on the same sheet.
+    primary = next(
+        (c for c in candidates if c[0].get("view_type") == "front"),
+        candidates[0])
+    view, companion, ev = primary
+    width, height = ev["width_mm"], ev["height_mm"]
+    depth = round(companion["h"] * mm_per_pt, 3)
+    # Snap envelope to matching linear labels in the paired views.
+    dims = parsed.get("linear_dims") or []
+    for key, val in (("width_mm", width), ("height_mm", height)):
+        lab = next((float(d["value_mm"]) for d in dims
+                    if d.get("view_type") in ("front", "top", "side",
+                                              "section")
+                    and abs(float(d["value_mm"]) - val) <= 0.6), None)
+        if lab is not None:
+            ev[key] = lab
+    width, height = ev["width_mm"], ev["height_mm"]
+    lab = next((float(d["value_mm"]) for d in dims
+                if abs(float(d["value_mm"]) - depth) <= 0.6), None)
+    if lab is not None:
+        depth = lab
+    land, apex = ev["land_mm"], ev["apex_y_mm"]
+    # Apex label corroboration (dimension from the base to the
+    # apex level); label governs over drawn slot-top level.
+    apex_lab = next((float(d["value_mm"]) for d in dims
+                     if d.get("view_type") == view.get("view_type")
+                     and d.get("axis") == "V"
+                     and abs(float(d["value_mm"]) - apex) <= 0.6), None)
+    if apex_lab is not None:
+        apex = apex_lab
+        land = round(width / 2.0 - (height - apex), 3)
+    # Hole pattern from companion circles: smallest repeated
+    # diameter is the through hole, next is the counterbore.
+    circles = _view_circles_mm(companion, mm_per_pt)
+    centres: Dict[Tuple[float, float], List[float]] = {}
+    for c in circles:
+        if c["diameter"] < 2.0 or c["diameter"] > 0.6 * width:
+            continue
+        key = (round(c["cx"], 1), round(c["cy"], 1))
+        centres.setdefault(key, [])
+        if not any(abs(c["diameter"] - d) <= 0.3
+                   for d in centres[key]):
+            centres[key].append(round(c["diameter"], 3))
+    centres = {k: sorted(v) for k, v in centres.items() if len(v) >= 2}
+    if len(centres) < 2:
+        return None
+    # Diameters present at every centre are the through hole and
+    # its counterbore; diameters at a subset are the bottom recess
+    # depiction.  (Taking the second-smallest overall would pick a
+    # recess diameter that only some holes carry.)
+    _all_dias = sorted({d for v in centres.values() for d in v})
+    _common = [d for d in _all_dias
+               if all(any(abs(d - x) <= 0.3 for x in v)
+                      for v in centres.values())]
+    if len(_common) < 2:
+        return None
+    hole_d, cb_d = _common[0], _common[1]
+    recess_dias = [d for d in _all_dias
+                   if not any(abs(d - c) <= 0.3 for c in _common)]
+    # Counterbore floor: horizontal section segment spanning a hole
+    # at an interior level; its label is the base dimension whose
+    # drawn span measures that level (label governs: catalog
+    # interior geometry is often drawn not-to-scale).
+    segs = _view_segs_mm(view, mm_per_pt)
+    floor_drawn = None
+    for x1, y1, x2, y2 in segs:
+        if abs(y1 - y2) <= 0.3 and abs(x2 - x1) >= cb_d - 1.0 \
+                and 0.1 * height < y1 < 0.6 * height:
+            floor_drawn = y1
+            break
+    floor_lab = None
+    if floor_drawn is not None:
+        floor_lab = next(
+            (float(d["value_mm"]) for d in dims
+             if d.get("view_type") == view.get("view_type")
+             and d.get("axis") == "V"
+             and isinstance(d.get("measured_mm"), (int, float))
+             and abs(float(d["measured_mm"]) - floor_drawn) <= 0.6
+             and float(d["value_mm"]) < apex), None)
+    floor_y = floor_lab if floor_lab is not None else floor_drawn
+    # Profile polygon (XZ, centred): rectangle, top lands, 45-degree
+    # flanks, centred relief slot below the apex.
+    hw, hh = width / 2.0, height / 2.0
+    sx0 = ev["slot_x0_mm"] - hw
+    sx1 = ev["slot_x1_mm"] - hw
+    poly = [
+        [-hw, -hh], [hw, -hh], [hw, hh], [hw - land, hh],
+        [sx1, ev["slot_top_y_mm"] - hh],
+        [sx1, ev["slot_floor_y_mm"] - hh],
+        [sx0, ev["slot_floor_y_mm"] - hh],
+        [sx0, ev["slot_top_y_mm"] - hh],
+        [-hw + land, hh], [-hw, hh],
+    ]
+    ops: List[Dict[str, Any]] = []
+    features_meta: List[Dict[str, Any]] = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": "front", "explicit_or_inferred": "explicit",
+        "params": {"length_mm": width, "width_mm": depth,
+                   "height_mm": height, "thickness_mm": height},
+    }, {
+        "id": "v_notch", "feature_type": "v_notch",
+        "source_view": "front", "explicit_or_inferred": "explicit",
+        "params": {"angle_deg": angle, "apex_height_mm": apex,
+                   "notch_depth_mm": round(height - apex, 3),
+                   "opening_mm": round(width - 2.0 * land, 3),
+                   "land_mm": land,
+                   "relief_slot_width_mm": round(
+                       ev["slot_x1_mm"] - ev["slot_x0_mm"], 3)},
+    }]
+    hi = 0
+    for (cx_mm, cy_mm), dias in sorted(centres.items()):
+        hi += 1
+        hx = round(cx_mm - hw, 3)
+        hy = round(cy_mm - depth, 3)  # XZ extrusion Y in [-depth, 0]
+        ops.append({
+            "id": f"hole_{hi}", "name": f"Hole Ø{hole_d:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "plane", "plane": "XY",
+                             "offset": round(hh + 2.0, 3),
+                             "origin": [0, 0, round(hh + 2.0, 3)],
+                             "normal": [0, 0, 1], "x_dir": [1, 0, 0]},
+            "entities": [{"id": f"hole_{hi}_c", "kind": "circle",
+                          "cx": hx, "cy": hy, "r": hole_d / 2.0}],
+            "constraints": [],
+            "params": {"depth": round(height + 4.0, 3),
+                       "direction": "-", "both": False}})
+        features_meta.append({
+            "id": f"hole_{hi}", "feature_type": "through_hole",
+            "position_mm": [hx, hy, 0.0], "orientation": [0, 0, 1],
+            "source_view": "top", "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": hole_d, "depth_mm": height,
+                       "x_from_left_mm": round(cx_mm, 3),
+                       "y_from_edge_mm": round(cy_mm, 3)}})
+        if floor_y is not None:
+            ops.append({
+                "id": f"counterbore_{hi}",
+                "name": f"Counterbore Ø{cb_d:g} mm",
+                "op_type": "extrude_cut",
+                "sketch_plane": {"kind": "plane", "plane": "XY",
+                                 "offset": round(hh + 2.0, 3),
+                                 "origin": [0, 0, round(hh + 2.0, 3)],
+                                 "normal": [0, 0, 1],
+                                 "x_dir": [1, 0, 0]},
+                "entities": [{"id": f"counterbore_{hi}_c",
+                              "kind": "circle", "cx": hx, "cy": hy,
+                              "r": cb_d / 2.0}],
+                "constraints": [],
+                "params": {"depth": round(height - floor_y + 2.0, 3),
+                           "direction": "-", "both": False}})
+            features_meta.append({
+                "id": f"counterbore_{hi}",
+                "feature_type": "counterbore",
+                "position_mm": [hx, hy, round(floor_y - hh, 3)],
+                "orientation": [0, 0, 1], "source_view": "front",
+                "explicit_or_inferred": "explicit",
+                "params": {"diameter_mm": cb_d,
+                           "depth_mm": round(height - floor_y, 3),
+                           "floor_height_mm": floor_y}})
+    spec = ParametricModelSpec(
+        part_type="custom_profile",
+        part_name=(f"V-Block {width:g}×{depth:g}×{height:g} mm "
+                   f"({angle:g}° V, Ø{hole_d:g} holes)"),
+        units="mm", projection=projection,
+        # custom_profile XZ: length/width are the profile extents,
+        # height is the extrusion depth (see angle bracket).
+        length=width, width=height, height=depth,
+        profile_polygon=poly,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops,
+        feature_graph={
+            "source": "vector_pdf_v_block",
+            # Non-geometry / explained bound texts: surface finish,
+            # symbolic workpiece diameter, mating cap-screw note.
+            "bound_question_texts": sorted({
+                str(r.get("text") or "")
+                for r in parsed.get("remaining_callouts") or []
+                if isinstance(r, dict) and (
+                    r.get("surface_finish") is not None
+                    or str(r.get("text") or "").startswith("φ")
+                    or "CAP SCREW" in str(
+                        r.get("text") or "").upper()
+                    or "SOCKET-HEAD" in str(
+                        r.get("text") or "").upper())}),
+            "profile_plane": "XZ", "profile_view": "front",
+            "v_notch": ev, "counterbore_floor_mm": floor_y,
+            "recess_diameters_mm": recess_dias,
+            # Diameter leaders that dimension the separate locating
+            # bushing / recess depiction, not the modeled holes:
+            # their FDG tie against modeled holes is already asked
+            # as the recess/bushing question above.
+            "ambiguity_covered_diameters_mm": sorted({
+                float(lc["value_mm"])
+                for lc in parsed.get("leader_callouts") or []
+                if lc.get("kind") == "diameter"
+                and isinstance(lc.get("value_mm"), (int, float))
+                and not any(abs(float(lc["value_mm"]) - d) <= 0.1
+                            for d in (hole_d, cb_d))}),
+            "variant_columns": [
+                {"width_mm": c[2]["width_mm"],
+                 "height_mm": c[2]["height_mm"],
+                 "depth_mm": round(c[1]["h"] * mm_per_pt, 3)}
+                for c in candidates],
+            "modeled_view_types": [view.get("view_type"),
+                                   companion.get("view_type")],
+        },
+    )
+    if len(candidates) > 1:
+        sizes = "; ".join(
+            f"{c[2]['width_mm']:g}×{c[1]['h'] * mm_per_pt:g}×"
+            f"{c[2]['height_mm']:g} mm" for c in candidates)
+        missing_info.append(
+            f"Two V-block sizes are drawn on this sheet ({sizes}); "
+            f"the {width:g}×{depth:g}×{height:g} mm size is modeled "
+            "as a disclosed placeholder — select the variant/size "
+            "before VERIFIED. The symbolic workpiece diameter "
+            "(capacity range) is not part geometry: the "
+            f"{angle:g}° V profile, apex at {apex:g} mm and relief "
+            "slot are dimensioned.")
+    if recess_dias:
+        missing_info.append(
+            "Bottom locating recess depiction Ø"
+            + "/Ø".join(f"{d:g}" for d in recess_dias)
+            + " mm at a diagonal hole pair is not modeled — "
+            "confirm recess diameter/depth and whether the "
+            "separate locating bushing is part of the solid "
+            "before VERIFIED.")
+    if floor_y is None:
+        missing_info.append(
+            f"Counterbore Ø{cb_d:g} mm floor level is not "
+            "determined by the section — confirm counterbore "
+            "depth before VERIFIED.")
+    return spec, features_meta
+
+
 def _try_build_generic_plate_bracket(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -7566,6 +16563,58 @@ def _dedupe_bound_callouts(bound: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _reattach_bound_tolerances(
+    bound: List[Dict[str, Any]], remaining: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Restore a printed ± tolerance dropped during classification.
+
+    The parser records ``tolerance: {plus, minus, text}`` on the
+    remaining callout (e.g. text '100', tolerance text '100±0.2'),
+    but the bound record built from it may carry only the nominal.
+    Re-attach only on exact evidence: same printed text and same
+    bbox, so a bracketed dual-unit partner's tolerance (different
+    text/bbox, different unit) is never attached to the primary.
+    The stated tolerance is part of the dimension specification;
+    reconciliation then matches a modeled value inside it — the
+    ±0.1 mm gate for untoleranced dims is unchanged.
+    """
+    by_key: Dict[Tuple[str, Tuple[float, ...]], Dict[str, Any]] = {}
+    for c in remaining or []:
+        if not isinstance(c, dict):
+            continue
+        tol = c.get("tolerance")
+        if not isinstance(tol, dict) or not c.get("bbox"):
+            continue
+        key = (str(c.get("text") or "").strip(),
+               tuple(round(float(x), 1) for x in c["bbox"]))
+        by_key[key] = tol
+    if not by_key:
+        return bound
+    for e in bound or []:
+        if e.get("tolerance") is not None or not e.get("bbox"):
+            continue
+        if not isinstance(e.get("value_mm"), (int, float)):
+            continue
+        key = (str(e.get("text") or "").strip(),
+               tuple(round(float(x), 1) for x in e["bbox"]))
+        tol = by_key.get(key)
+        if tol is None:
+            continue
+        plus, minus = tol.get("plus"), tol.get("minus")
+        if isinstance(plus, (int, float)) \
+                and isinstance(minus, (int, float)) \
+                and float(plus) > 0 and float(minus) > 0:
+            if abs(float(plus) - float(minus)) <= 1e-9:
+                e["tolerance"] = float(plus)
+            else:
+                e["limit_min"] = round(float(e["value_mm"])
+                                       - float(minus), 4)
+                e["limit_max"] = round(float(e["value_mm"])
+                                       + float(plus), 4)
+            e["tolerance_text"] = tol.get("text")
+    return bound
+
+
 def _modeled_dim_values(
     spec: Optional[ParametricModelSpec],
     features_meta: List[Dict[str, Any]],
@@ -7578,13 +16627,19 @@ def _modeled_dim_values(
     """
     vals: List[Tuple[float, str]] = []
     angs: List[Tuple[float, str]] = []
-    if spec is None:
-        return vals, angs
 
     def add(v: Any, label: str) -> None:
         if isinstance(v, (int, float)) and float(v) > 0.01:
             vals.append((round(float(v), 4), label))
 
+    if spec is None:
+        for feat in features_meta or []:
+            for k, v in (feat.get("params") or {}).items():
+                if k == "angle_deg" and isinstance(v, (int, float)):
+                    angs.append((float(v), f"feature:{feat.get('id')}.angle"))
+                elif k != "count":
+                    add(v, f"feature:{feat.get('id')}.{k}")
+        return vals, angs
     add(spec.length, "spec.length")
     add(spec.width, "spec.width")
     add(spec.height, "spec.height")
@@ -7640,6 +16695,13 @@ def _modeled_dim_values(
         ys = [float(p[1]) for p in poly]
         add(max(xs) - min(xs), "profile.width")
         add(max(ys) - min(ys), "profile.height")
+        # Modeled profile vertex levels: position of each distinct
+        # u/v level from the profile edges (step/pad heights and
+        # notch positions dimensioned from an edge).
+        for _vals, _ax in ((xs, "u"), (ys, "v")):
+            for _lv in sorted({round(v, 3) for v in _vals}):
+                add(_lv - min(_vals), f"profile.{_ax}_level_from_min")
+                add(max(_vals) - _lv, f"profile.{_ax}_level_from_max")
         for i in range(len(poly)):
             x1, y1 = float(poly[i][0]), float(poly[i][1])
             x2, y2 = float(poly[(i + 1) % len(poly)][0]), float(poly[(i + 1) % len(poly)][1])
@@ -7653,21 +16715,45 @@ def _modeled_dim_values(
                 angs.append((round(math.degrees(math.acos(cosang)), 3),
                              f"profile.interior_angle_{i + 1}"))
     op_centres: List[Tuple[float, float]] = []
+    # World centres of modeled hole/slot/rect entities (sketch plane
+    # origin + entity centre in the plane basis): pairwise per-axis
+    # spacings are frame-invariant modeled positions (arc-slot /
+    # hole-pattern position dims), unlike sketch coordinates alone
+    # when the sketch origin carries the centre.
+    world_centres: List[Tuple[str, Tuple[float, float, float]]] = []
     for op in spec.operations or []:
         opd = op.model_dump() if hasattr(op, "model_dump") else dict(op)
         params = opd.get("params") or {}
         add(params.get("depth"), f"operation:{opd.get('id')}.depth")
+        plane = opd.get("sketch_plane") or {}
+        origin = plane.get("origin") or [0.0, 0.0, 0.0]
+        normal = plane.get("normal") or [0.0, 0.0, 1.0]
+        x_dir = plane.get("x_dir") or [1.0, 0.0, 0.0]
+        if len(origin) == 3 and len(normal) == 3 and len(x_dir) == 3:
+            y_dir = (normal[1] * x_dir[2] - normal[2] * x_dir[1],
+                     normal[2] * x_dir[0] - normal[0] * x_dir[2],
+                     normal[0] * x_dir[1] - normal[1] * x_dir[0])
+        else:
+            origin, x_dir, y_dir = [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], (0.0, 1.0, 0.0)
         for ent in opd.get("entities") or []:
             if ent.get("r"):
                 add(2.0 * float(ent["r"]), f"operation:{opd.get('id')}.circle_diameter")
-            if ent.get("kind") in ("circle", "slot") \
+            if ent.get("kind") in ("circle", "slot", "rect") \
                     and isinstance(ent.get("cx"), (int, float)) \
                     and isinstance(ent.get("cy"), (int, float)):
-                op_centres.append((float(ent["cx"]), float(ent["cy"])))
-                add(abs(float(ent["cx"])),
-                    f"operation:{opd.get('id')}.x_from_centre")
-                add(abs(float(ent["cy"])),
-                    f"operation:{opd.get('id')}.y_from_centre")
+                cx, cy = float(ent["cx"]), float(ent["cy"])
+                if ent.get("kind") in ("circle", "slot"):
+                    op_centres.append((cx, cy))
+                    add(abs(cx),
+                        f"operation:{opd.get('id')}.x_from_centre")
+                    add(abs(cy),
+                        f"operation:{opd.get('id')}.y_from_centre")
+                world = tuple(float(origin[a]) + cx * float(x_dir[a])
+                              + cy * float(y_dir[a]) for a in range(3))
+                # No absolute world coordinates: builder frames have
+                # arbitrary origins/offsets, so |coord| is not a
+                # dimensioned position.  Pairwise spacings below are.
+                world_centres.append((str(opd.get("id")), world))
             add(ent.get("w"), f"operation:{opd.get('id')}.rect_width")
             add(ent.get("h"), f"operation:{opd.get('id')}.rect_height")
             add(ent.get("length"), f"operation:{opd.get('id')}.slot_length")
@@ -7678,6 +16764,28 @@ def _modeled_dim_values(
         for x2, y2 in op_centres[i + 1:]:
             add(abs(x1 - x2), "operation_centre_spacing_x")
             add(abs(y1 - y2), "operation_centre_spacing_y")
+    for i, (id1, w1) in enumerate(world_centres):
+        for id2, w2 in world_centres[i + 1:]:
+            if id1 == id2:
+                continue
+            for a, ax in enumerate("xyz"):
+                add(abs(w1[a] - w2[a]),
+                    f"operation_world_centre_spacing_{ax}")
+    # Feature centre spacings per axis (placeholder [0,0,0] positions
+    # and the outer envelope carry no position evidence).
+    feat_centres = []
+    for feat in features_meta or []:
+        pos = feat.get("position_mm") or []
+        if len(pos) == 3 and feat.get("feature_type") != "outer_envelope" \
+                and any(abs(float(v)) > 1e-9 for v in pos):
+            feat_centres.append((str(feat.get("id")),
+                                 tuple(float(v) for v in pos)))
+    for i, (id1, w1) in enumerate(feat_centres):
+        for id2, w2 in feat_centres[i + 1:]:
+            if id1 == id2:
+                continue
+            for a, ax in enumerate("xyz"):
+                add(abs(w1[a] - w2[a]), f"feature_centre_spacing_{ax}")
     for feat in features_meta or []:
         for k, v in (feat.get("params") or {}).items():
             if k == "count":
@@ -7700,11 +16808,15 @@ def _parse_thread_callout(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     text = str(rec.get("text") or "")
     upper = text.upper()
     qty = rec.get("quantity")
-    qm = _re.match(r"\s*\(?(\d+)\s*[xX]\b", text)
+    qm = _re.match(r"\s*\(?(\d+)\s*[xX\u00d7]\b", text)
     if qm:
         qty = int(qm.group(1))
     qty = int(qty) if isinstance(qty, int) and qty > 0 else 1
-    m = _re.search(r"\bM(\d+(?:\.\d+)?)\s*[xX]\s*(\d+(?:\.\d+)?)", upper)
+    # Metric with explicit pitch: M<d>x<pitch> or the P-designation
+    # M<d>-P<pitch> / M<d>P<pitch> (collet-chuck style).  The pitch
+    # is part of the designation; tap drill = major - pitch.
+    m = _re.search(r"\bM(\d+(?:\.\d+)?)\s*(?:[xX×]\s*|-\s*[Pp]\s*|[Pp]\s*)"
+                   r"(\d+(?:\.\d+)?)", upper)
     if m:
         major, pitch = float(m.group(1)), float(m.group(2))
         return {"major_mm": major, "tap_drill_mm": round(major - pitch, 4),
@@ -7718,6 +16830,31 @@ def _parse_thread_callout(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
                 "tap_drill_mm": round(major - pitch, 4),
                 "pitch_mm": round(pitch, 4), "quantity": qty,
                 "designation": f"{m.group(1)}/{m.group(2)}-{m.group(3)}"}
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*[\"\u2033]\s*[xX]\s*(\d+(?:\.\d+)?)\s*TPI",
+                   text, _re.I)
+    if m:
+        major = float(m.group(1)) * 25.4
+        pitch = 25.4 / float(m.group(2))
+        return {"major_mm": round(major, 4),
+                "tap_drill_mm": round(major - pitch, 4),
+                "pitch_mm": round(pitch, 4), "quantity": qty,
+                "designation": f"{m.group(1)}\"x{m.group(2)}TPI"}
+    m = _re.search(r"(\d+(?:\.\d+)?)\s*[\"\u2033]\s*-\s*(\d+)\b", text)
+    if m:
+        major = float(m.group(1)) * 25.4
+        pitch = 25.4 / int(m.group(2))
+        return {"major_mm": round(major, 4),
+                "tap_drill_mm": round(major - pitch, 4),
+                "pitch_mm": round(pitch, 4), "quantity": qty,
+                "designation": f"{m.group(1)}\"-{m.group(2)}"}
+    m = _re.search(r"\bNO\.?\s*(\d+)\s*-\s*(\d+)", upper)
+    if m:
+        major = (0.060 + 0.013 * int(m.group(1))) * 25.4
+        pitch = 25.4 / int(m.group(2))
+        return {"major_mm": round(major, 4),
+                "tap_drill_mm": round(major - pitch, 4),
+                "pitch_mm": round(pitch, 4), "quantity": qty,
+                "designation": f"No.{m.group(1)}-{m.group(2)}"}
     m = _re.search(r"#(\d+)\s*-\s*(\d+)\b", text)
     if m:
         major = (0.060 + 0.013 * int(m.group(1))) * 25.4
@@ -7729,9 +16866,59 @@ def _parse_thread_callout(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     m = _re.search(r"\bM(\d+(?:\.\d+)?)\b", upper)
     if m and isinstance(rec.get("value_mm"), (int, float)):
         major = float(m.group(1))
+        pitch = rec.get("pitch")
+        if isinstance(pitch, (int, float)) and 0 < float(pitch) < major:
+            pitch = float(pitch)
+            return {"major_mm": major,
+                    "tap_drill_mm": round(major - pitch, 4),
+                    "pitch_mm": pitch, "quantity": qty,
+                    "designation": f"M{major:g}x{pitch:g}"}
         return {"major_mm": major, "tap_drill_mm": None,
                 "pitch_mm": None, "quantity": qty,
                 "designation": f"M{major:g}"}
+    return None
+
+
+def _gauge_hole_callout(rec: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Fastener-gauge hole callout -> nominal screw/rivet diameter.
+
+    Forms: '#n CLEARANCE', '#n THRU [Nx]', '#n SCREW' (a hole sized
+    for the gauge screw, no TPI = no thread in the part), and
+    'a/b RIVET' / 'a/b CLEARANCE' (inch fraction).  The hole itself
+    is dimensioned by its depiction/leader diameter; this returns
+    only the fastener nominal the modeled hole must clear.
+    """
+    text = str(rec.get("text") or "")
+    upper = text.upper()
+    descriptor = str(rec.get("descriptor") or "").upper()
+    qty = rec.get("quantity")
+    qm = _re.search(r"\b(\d+)\s*[xX]\b", text)
+    if qm and not isinstance(qty, int):
+        qty = int(qm.group(1))
+    qty = int(qty) if isinstance(qty, int) and qty > 0 else None
+    gauge = rec.get("gauge")
+    if not isinstance(gauge, int):
+        gm = _re.search(r"#(\d+)\b(?!\s*-\s*\d)", text)
+        gauge = int(gm.group(1)) if gm else None
+    if gauge is not None and any(
+            w in upper or w in descriptor
+            for w in ("CLEARANCE", "THRU", "SCREW")):
+        major = rec.get("screw_major_mm") or rec.get("major_mm")
+        if not isinstance(major, (int, float)):
+            major = (0.060 + 0.013 * gauge) * 25.4
+        kind = ("CLEARANCE" if "CLEARANCE" in upper + descriptor
+                else "THRU" if "THRU" in upper + descriptor else "SCREW")
+        return {"nominal_mm": round(float(major), 4), "descriptor": kind,
+                "quantity": qty, "designation": f"#{gauge} {kind}"}
+    fm = _re.search(r"\b(\d+)\s*/\s*(\d+)\b", text)
+    if fm and any(w in upper or w in descriptor
+                  for w in ("RIVET", "CLEARANCE")) \
+            and not _re.search(r"\d+\s*/\s*\d+\s*-\s*\d+", text):
+        nominal = int(fm.group(1)) / int(fm.group(2)) * 25.4
+        kind = "RIVET" if "RIVET" in upper + descriptor else "CLEARANCE"
+        return {"nominal_mm": round(nominal, 4), "descriptor": kind,
+                "quantity": qty,
+                "designation": f"{fm.group(1)}/{fm.group(2)} {kind}"}
     return None
 
 
@@ -7799,6 +16986,46 @@ def _reconcile_bound_callouts(
         if "slot" in str(f.get("feature_type") or "")
         and isinstance((f.get("params") or {}).get("width_mm"), (int, float))
     ] + op_slot_widths
+    # Modeled THRU hole diameters (blind holes never consume a
+    # clearance/rivet/screw gauge callout: their depth would be
+    # guessed).  Spec holes with depth None and through_hole
+    # features are thru; hole operations on a plate whose spec
+    # holes are absent are the thru cuts of that plate.
+    thru_hole_dias: List[float] = []
+    if spec is not None and spec.holes:
+        thru_hole_dias = [float(h.diameter) for h in spec.holes
+                          if not h.depth]
+    if not thru_hole_dias:
+        thru_hole_dias = [
+            float((f.get("params") or {}).get("diameter_mm"))
+            for f in features_meta or []
+            if str(f.get("feature_type") or "") == "through_hole"
+            and isinstance((f.get("params") or {}).get("diameter_mm"),
+                           (int, float))]
+    if not thru_hole_dias:
+        thru_hole_dias = list(op_hole_dias)
+
+    def _gauge_hole_match(gauge: Dict[str, Any]) \
+            -> Optional[Tuple[float, int]]:
+        """Modeled thru holes clearing the fastener nominal.
+
+        Clearance/rivet/screw holes are drawn at the depiction
+        diameter, which sits at or just above the fastener nominal
+        (printed clearance sizes can round a hair below the gauge
+        major, e.g. .163 in for #8).  Require one hole size in the
+        clearance band and, when a quantity is stated, that many
+        holes; anything else keeps blocking.
+        """
+        nominal = gauge["nominal_mm"]
+        hits = [d for d in thru_hole_dias
+                if nominal - 0.1 <= d <= nominal + 0.65]
+        if not hits:
+            return None
+        if max(hits) - min(hits) > 0.15:
+            return None  # two hole sizes in band: assignment ambiguous
+        if gauge.get("quantity") and len(hits) < gauge["quantity"]:
+            return None
+        return round(sum(hits) / len(hits), 4), len(hits)
 
     def _thread_bore_match(thread: Dict[str, Any]) -> Optional[Tuple[str, float]]:
         for label, target in (("major", thread["major_mm"]),
@@ -7856,13 +17083,37 @@ def _reconcile_bound_callouts(
                 matched = "annotation:fit_callout"
                 e["note"] = ("Fit/tolerance class on a modeled hole whose "
                              "nominal dimension reconciles separately.")
+        elif kind in ("hole_callout", "thread_callout") \
+                and _gauge_hole_callout(e) is not None \
+                and _parse_thread_callout(e) is None:
+            # Gauge fastener hole ('#8 SCREW 13x' on a flat plate,
+            # '#10 CLEARANCE', '5/32 RIVET', '#8 THRU 6x'): no TPI,
+            # so no thread in the part — the modeled thru holes at
+            # the depiction diameter are the feature.  Consumed
+            # only by thru holes clearing the fastener nominal.
+            gauge = _gauge_hole_callout(e)
+            hit = _gauge_hole_match(gauge)
+            if hit is not None:
+                hole_d, n_holes = hit
+                matched = "gauge_hole:thru_clearance"
+                delta = round(hole_d - gauge["nominal_mm"], 4)
+                e["note"] = (
+                    f"{gauge['designation']} hole: {n_holes} modeled "
+                    f"thru hole(s) Ø{hole_d:g} mm clear the "
+                    f"Ø{gauge['nominal_mm']:g} mm fastener nominal "
+                    f"(depiction diameter modeled; no thread/depth "
+                    f"guessed).")
+                e["gauge_hole"] = {**gauge, "modeled_diameter_mm": hole_d,
+                                   "modeled_count": n_holes}
         elif kind == "thread_callout":
             thread = _parse_thread_callout(e)
             descriptor = str(e.get("descriptor") or "").upper()
             text_upper = str(e.get("text") or "").upper()
             is_hardware = "CAP SCREW" in descriptor \
                 or "FOR USE WITH" in text_upper \
-                or "Hardware equivalent" in str(e.get("reason") or "")
+                or "Hardware equivalent" in str(e.get("reason") or "") \
+                or bool(spec is not None
+                        and (spec.feature_graph or {}).get("hex_socket_fasteners"))
             if thread is not None and is_hardware:
                 clearances = [d for d in hole_dias + slot_widths
                               if thread["major_mm"] + _BOUND_TOL_MM < d
@@ -7876,7 +17127,66 @@ def _reconcile_bound_callouts(
                         f"clearance Ø{clearances[0]:g} mm — no thread in part.")
                     e["thread"] = thread
             elif thread is not None:
-                hit = _thread_bore_match(thread)
+                # Builder-modeled threaded blind hole: tap-diameter
+                # cut at a determined end with an explicit callout
+                # depth (never a guessed depth).  Consumed on the
+                # feature evidence, not a coincidental bore value.
+                _tfeat = next((
+                    f for f in features_meta or []
+                    if str(f.get("feature_type") or "")
+                    == "threaded_blind_hole"
+                    and isinstance((f.get("params") or {}).get(
+                        "thread_major_mm"), (int, float))
+                    and abs(float(f["params"]["thread_major_mm"])
+                            - thread["major_mm"]) <= _BOUND_TOL_MM
+                    and isinstance((f.get("params") or {}).get(
+                        "depth_mm"), (int, float))), None)
+                if _tfeat is not None:
+                    _p = _tfeat["params"]
+                    matched = "thread_blind_hole:tap_diameter_depth"
+                    delta = 0.0
+                    e["note"] = (
+                        f"Thread {thread['designation']} not modeled "
+                        f"as a thread form; modeled blind hole at tap "
+                        f"Ø{float(_p.get('tap_diameter_mm') or _p.get('diameter_mm')):g} mm, "
+                        f"depth {float(_p['depth_mm']):g} mm from the "
+                        f"{_p.get('end', 'determined')} end "
+                        f"({_p.get('depth_evidence', 'explicit depth callout')}).")
+                    e["thread"] = thread
+                hit = None if matched else _thread_bore_match(thread)
+                if hit is None and thread["quantity"] == 1 and spec is not None:
+                    # External thread: modeled outer band at the major
+                    # or depiction diameter (thread not modeled).
+                    _lo = (thread["tap_drill_mm"] - 0.4
+                           if thread.get("tap_drill_mm") is not None
+                           else thread["major_mm"] - _BOUND_TOL_MM)
+                    _ods = [round(2.0 * float(seg["r_out"]), 4)
+                            for seg in (spec.feature_graph or {}).get(
+                                "revolve_segments") or []
+                            if float(seg.get("r_out") or 0) > 0]
+                    _ods += [float((f.get("params") or {}).get(
+                                 "outer_diameter_mm"))
+                             for f in features_meta or []
+                             if isinstance((f.get("params") or {}).get(
+                                 "outer_diameter_mm"), (int, float))]
+                    _ext = [d for d in _ods
+                            if _lo <= d <= thread["major_mm"] + 0.4]
+                    if _ext:
+                        matched = "thread_external:depiction_diameter"
+                        delta = round(abs(_ext[0] - thread["major_mm"]), 4)
+                        e["note"] = (
+                            f"External thread {thread['designation']} not "
+                            f"modeled; modeled outer band Ø{_ext[0]:g} mm "
+                            f"is the thread major/depiction diameter "
+                            f"(major Ø{thread['major_mm']:g} mm).")
+                        e["thread"] = thread
+                        fg = dict(spec.feature_graph or {})
+                        notes_list = list(fg.get(
+                            "thread_callouts_not_modeled") or [])
+                        if e["note"] not in notes_list:
+                            notes_list.append(e["note"])
+                        fg["thread_callouts_not_modeled"] = notes_list
+                        spec.feature_graph = fg
                 if hit is not None:
                     label, bore = hit
                     matched = f"thread_bore:{label}_diameter"
@@ -7902,6 +17212,18 @@ def _reconcile_bound_callouts(
                         fg["thread_callouts_not_modeled"] = notes_list
                         spec.feature_graph = fg
             # Unparsed/unmatched thread callouts block below.
+        elif kind == "stock_callout":
+            # Stock thickness "t = 2.0": consumed only by a modeled
+            # thickness value (feature thickness_mm / spec height on
+            # a plate), never a coincidental extent.
+            _sm = _re.search(r"(\d+(?:\.\d+)?)", str(e.get("text") or ""))
+            if _sm:
+                _sv = float(_sm.group(1))
+                _hits = [(abs(mv - _sv), label) for mv, label in vals
+                         if "thickness" in label and abs(mv - _sv) <= _BOUND_TOL_MM]
+                if _hits:
+                    matched, delta = min(_hits)[1], round(min(_hits)[0], 4)
+                    e["note"] = f"Stock thickness {_sv:g} mm modeled."
         elif kind == "angle_callout" and e.get("value_deg") is not None:
             for av, label in angs:
                 if abs(av - float(e["value_deg"])) <= 0.5:
@@ -7911,6 +17233,31 @@ def _reconcile_bound_callouts(
             target = float(e["value_mm"])
             lo = e.get("limit_min")
             hi = e.get("limit_max")
+            # Explicit ± tolerance on the dimension itself (e.g.
+            # 120±0.3 pattern diagonal): a modeled value inside the
+            # stated band matches the dimension as specified, the
+            # same rule as limit dims below.
+            if lo is None and hi is None and e.get("unit") in (None, "mm"):
+                _tol = e.get("tolerance")
+                if isinstance(_tol, dict):
+                    _plus, _minus = _tol.get("plus"), _tol.get("minus")
+                    if isinstance(_plus, (int, float)) \
+                            and isinstance(_minus, (int, float)) \
+                            and float(_plus) > 0 and float(_minus) > 0:
+                        lo = target - float(_minus)
+                        hi = target + float(_plus)
+                elif isinstance(_tol, (int, float)) and float(_tol) > 0:
+                    lo = target - float(_tol)
+                    hi = target + float(_tol)
+                else:
+                    # Tolerance printed in the bound text itself
+                    # ('100±0.2') with no separate field.
+                    _tm = _re.search(
+                        r"(\d+(?:\.\d+)?)\s*±\s*(\d+(?:\.\d+)?)",
+                        str(e.get("text") or ""))
+                    if _tm and abs(float(_tm.group(1)) - target) <= 0.1:
+                        lo = target - float(_tm.group(2))
+                        hi = target + float(_tm.group(2))
             # Printed-precision tolerance: a 2-decimal inch label is
             # rounded to ±0.005 in (±0.127 mm), so matching within
             # that rounding interval is exact, not a loosened gate.
@@ -7945,7 +17292,7 @@ def _reconcile_bound_callouts(
                         else min(abs(mv - lo), abs(mv - hi))
                 else:
                     d = abs(mv - target)
-                if d <= tol and (best is None or d < best[0]):
+                if d <= tol + 1e-9 and (best is None or d < best[0]):
                     best = (d, label)
             if best is not None:
                 matched, delta = best[1], round(best[0], 4)
@@ -8014,9 +17361,21 @@ def _reconcile_bound_callouts(
                          f"'{e.get('dual_partner_text')}'.")
     # Rebuild blocking from still-unconsumed entries.
     blocking = []
+    _thread_questions = set()
+    if spec is not None:
+        _thread_questions = set((spec.feature_graph or {}).get(
+            "thread_unmodeled_questions") or [])
     for e in annotated:
         if e.get("consumed"):
             continue
+        if _thread_questions and str(e.get("kind") or "") == "thread_callout":
+            _pt = _parse_thread_callout(e)
+            if _pt and _pt["designation"] in _thread_questions:
+                continue  # builder asked one precise question already
+        _covered = set((spec.feature_graph or {}).get(
+            "bound_question_texts") or []) if spec is not None else set()
+        if str(e.get("text") or "") in _covered:
+            continue  # builder asked one precise question already
         kind = str(e.get("kind") or "")
         prov = str(e.get("text") or kind)
         if isinstance(e.get("value_mm"), (int, float)):
@@ -8036,6 +17395,58 @@ def _reconcile_bound_callouts(
     return annotated, blocking
 
 
+def _unmodeled_thread_questions(
+        bound: List[Dict[str, Any]]) -> List[str]:
+    """Precise questions for bound thread/counterbore callouts.
+
+    Used when no solid could be built: each thread callout becomes
+    one question naming quantity, designation and any dimensioned
+    counterbore depth, asking only what is actually undetermined
+    (which pitch circle / hole positions it belongs to and the
+    through/thread depth) instead of a generic unmodeled list.
+    Pitch-circle values bound on the sheet are named as candidates;
+    no assignment is guessed.
+    """
+    pcds = sorted({float(b["value_mm"]) for b in bound or []
+                   if b.get("kind") == "pcd_dimension"
+                   and isinstance(b.get("value_mm"), (int, float))})
+    out: List[str] = []
+    for rec in bound or []:
+        if rec.get("kind") != "thread_callout" or rec.get("consumed"):
+            continue
+        thread = _parse_thread_callout(rec)
+        if thread is None:
+            continue
+        text = str(rec.get("text") or "")
+        qty = thread["quantity"]
+        qm = _re.match(r"\s*\(?(\d+)\s*[-xX×]\s*(?:For\b)?", text)
+        if qm:
+            qty = int(qm.group(1))
+        cb = _re.search(
+            r"COUNTERBORE\s*(?:DEPTH|DEEP|DP\.?)?\s*(\d+(?:\.\d+)?)",
+            text, _re.IGNORECASE)
+        hardware = bool(_re.search(
+            r"CAP\s*SCREW|FOR\s+USE\s+WITH", text, _re.IGNORECASE))
+        desc = f"{qty}× {thread['designation']}"
+        if cb:
+            desc += f" counterbored hole(s), counterbore depth {float(cb.group(1)):g} mm dimensioned"
+        elif hardware:
+            desc += " mating-hardware clearance hole(s)"
+        else:
+            desc += " threaded hole(s)"
+        ask = ("confirm which pitch circle / hole positions they "
+               "belong to" if pcds else
+               "confirm hole positions")
+        if pcds:
+            ask += (f" (bound P.C.D. value(s): "
+                    f"{', '.join(f'{p:g}' for p in pcds)} mm)")
+        ask += (" and the counterbore/through diameters"
+                if cb else " and thread depth (or THRU)")
+        out.append(f"{desc} not modeled (no solid built) — {ask} "
+                   "before VERIFIED; no position/depth guessed.")
+    return out
+
+
 def _correct_dual_unit_scale(
     parsed: Dict[str, Any], bound: List[Dict[str, Any]]
 ) -> Optional[Dict[str, Any]]:
@@ -8047,16 +17458,51 @@ def _correct_dual_unit_scale(
     linear dims — or the symmetric mm/in swap.  The bound inch/mm
     partner left in remaining callouts is the proof; without it nothing
     changes.  Rescales mm_per_pt and the affected dims by 25.4.
+
+    Only genuine dual-unit partners count as evidence: a
+    dual_unit_dimension record, or an explicit-unit/depth record whose
+    stated unit is the *other* unit.  Same-sheet bound dims (fit,
+    tolerance, quantity, thread, ...) carry value_mm in the sheet unit,
+    so a raw label equalling one is exactly what a correctly parsed
+    sheet looks like — counting those would "correct" every mm sheet
+    whose fit/quantity nominals match its linear labels by 25.4x.
     """
     linear = parsed.get("linear_dims") or []
     leaders = parsed.get("leader_callouts") or []
-    bound_vals = [float(b["value_mm"]) for b in bound
-                  if isinstance(b.get("value_mm"), (int, float))]
-    if len(linear) < 2 or not bound_vals or not parsed.get("mm_per_pt"):
+    if len(linear) < 2 or not parsed.get("mm_per_pt"):
         return None
     unit = str(parsed.get("unit_used") or "")
+
+    def _partner_raw_values(from_unit: str) -> List[float]:
+        """Raw-label values the bound partners prove, in the true unit.
+
+        from_unit "in" (labels are really mm): partner mm value.
+        from_unit "mm" (labels are really inches): partner inch value
+        (explicit-inch nominal, or dual record's mm value / 25.4).
+        """
+        other = "mm" if from_unit == "in" else "in"
+        vals: List[float] = []
+        for b in bound:
+            kind = str(b.get("kind") or "")
+            if kind == "dual_unit_dimension" \
+                    and isinstance(b.get("value_mm"), (int, float)):
+                vals.append(float(b["value_mm"]) if from_unit == "in"
+                            else float(b["value_mm"]) / 25.4)
+            elif kind in ("explicit_unit_dimension", "depth_callout") \
+                    and str(b.get("unit") or "") == other:
+                if from_unit == "in" \
+                        and isinstance(b.get("value_mm"), (int, float)):
+                    vals.append(float(b["value_mm"]))
+                elif from_unit == "mm" \
+                        and isinstance(b.get("nominal"), (int, float)):
+                    vals.append(float(b["nominal"]))
+        return vals
+
     for from_unit, factor in (("in", 1.0 / 25.4), ("mm", 25.4)):
         if unit != from_unit:
+            continue
+        bound_vals = _partner_raw_values(from_unit)
+        if not bound_vals:
             continue
         hits = []
         for ld in linear:
@@ -8286,10 +17732,36 @@ def _view_role_variants(
         vt = v.get("view_type")
         if vt in ("top", "front", "side") and vt not in primary:
             primary[vt] = v
+    # Plan-profile plate face mislabelled "top": no front view, and
+    # the side companion is a tall thin strip horizontally beside
+    # the face sharing its full vertical extent (front+side share
+    # height; a true top view shares width with a front view stacked
+    # above/below it).  The face is the front elevation — orient
+    # builders (profile_plane XZ) and CHECK_A to it, matching the
+    # view-bounds-map remap.  Same tall/equal-height evidence as
+    # _build_pdf_view_bounds_map, plus sheet alignment.
+    if "front" not in primary and "top" in primary and "side" in primary:
+        _top, _side = primary["top"], primary["side"]
+        _tx0, _ty0, _tx1, _ty1 = _top["bbox"]
+        _sx0, _sy0, _sx1, _sy1 = _side["bbox"]
+        if (_top["h"] > 1.5 * _top["w"] and _side["h"] > 1.5 * _side["w"]
+                and abs(_top["h"] - _side["h"]) <= 0.05 * _side["h"]
+                and abs(_ty0 - _sy0) <= 0.05 * _side["h"]
+                and abs(_ty1 - _sy1) <= 0.05 * _side["h"]
+                and (_sx1 <= _tx0 + 1.0 or _sx0 >= _tx1 - 1.0)):
+            primary["front"] = {**_top, "view_type": "front",
+                                "relabeled_from": "top"}
+            del primary["top"]
     if "front" not in primary:
         sec = next((v for v in views if v.get("view_type") == "section"), None)
         if sec is not None:
             primary["front"] = sec
+    # A section elevation alongside the ortho views is thickness/step
+    # companion evidence for the plate/bracket builders (they key on
+    # it explicitly; other builders ignore the extra role).
+    sec_v = next((v for v in views if v.get("view_type") == "section"), None)
+    if sec_v is not None and primary.get("front") is not sec_v:
+        primary["section"] = sec_v
     variants: List[Tuple[str, Dict[str, Dict[str, Any]]]] = [("primary", primary)]
     _detail_v = next((v for v in views if v.get("view_type") == "detail"), None)
     if _detail_v is not None:
@@ -8355,6 +17827,11 @@ def _undetermined_geometry_reasons(
     """Specific reasons geometry is undetermined (replaces generic gate)."""
     reasons: List[str] = []
     if not scale_ok:
+        if parsed.get("raster_variant_table"):
+            # Table envelope is authoritative; raster isometric ink
+            # scale is inapplicable and variant selection is the
+            # precise blocker already reported.
+            return reasons
         reasons.append(
             "Dimension-line scale could not be calibrated within ±0.5% — "
             "confirm dimensions manually.")
@@ -8442,9 +17919,11 @@ def _resolve_identical_step_ambiguities(fdg: Dict[str, Any]) -> None:
                 if str(feat.get("feature_type") or "") not in (
                         "stepped_segment", "boss"):
                     continue
-                dia = (feat.get("params") or {}).get("outer_diameter_mm")
-                if isinstance(dia, (int, float)) \
-                        and abs(float(dia) - float(value)) <= 0.1:
+                dias = [(feat.get("params") or {}).get(k) for k in
+                        ("outer_diameter_mm", "inner_diameter_mm")]
+                if any(isinstance(dia, (int, float))
+                       and abs(float(dia) - float(value)) <= 0.1
+                       for dia in dias):
                     identical_ids.append(fid)
         scores = [float(c["score"]) for c in cands
                   if isinstance(c.get("score"), (int, float))]
@@ -8452,6 +17931,73 @@ def _resolve_identical_step_ambiguities(fdg: Dict[str, Any]) -> None:
             c.get("feature_id") for c in cands
             if isinstance(c.get("score"), (int, float)) and scores
             and float(c["score"]) <= min(scores) + AMBIGUITY_MARGIN}
+        if isinstance(value, (int, float)) and dim.get("role") in (
+                "diameter", "outer_diameter"):
+            thread_feats = [
+                f for f in features.values()
+                if str(f.get("feature_type") or "") == "thread"
+                and isinstance((f.get("params") or {}).get("diameter_mm"),
+                               (int, float))
+                and abs(float(f["params"]["diameter_mm"]) - float(value)) <= 0.1]
+            if len(thread_feats) == 1:
+                feat = thread_feats[0]
+                feat.setdefault("associated_dimensions", []).append({
+                    "dim_id": dim.get("dim_id"), "role": dim.get("role"),
+                    "value_mm": value, "raw_text": dim.get("raw_text"),
+                    "source": dim.get("source"),
+                    "explicit": dim.get("explicit", False),
+                    "confidence": dim.get("confidence"),
+                    "note": (f"Thread callout dimensions modeled thread "
+                             f"feature '{feat.get('id')}' "
+                             f"(major Ø{float(value):g} mm)."),
+                    "match_score": dim.get("match_score"),
+                })
+                resolved.append(
+                    f"Diameter {float(value):g} mm callout matches "
+                    f"thread feature '{feat.get('id')}' exactly — "
+                    "resolved, not ambiguous.")
+                continue
+        # Exact-value evidence: exactly one tied candidate carries a
+        # modeled outer/inner diameter within +/-0.1 mm of the callout
+        # and every other tied candidate is >0.5 mm away — the value
+        # itself identifies the feature, so the score tie is not
+        # missing information.
+        if isinstance(value, (int, float)) and dim.get("role") in (
+                "diameter", "outer_diameter") and scores \
+                and min(scores) <= MATCH_SCORE_THRESHOLD:
+            exact_ids, far = [], True
+            for fid in tied_ids:
+                feat = features.get(fid) or {}
+                dias = [float((feat.get("params") or {}).get(k))
+                        for k in ("outer_diameter_mm", "inner_diameter_mm",
+                                  "diameter_mm")
+                        if isinstance((feat.get("params") or {}).get(k),
+                                      (int, float))]
+                if any(abs(d - float(value)) <= 0.1 for d in dias):
+                    exact_ids.append(fid)
+                elif dias and min(abs(d - float(value)) for d in dias) <= 0.5:
+                    far = False
+            if len(exact_ids) == 1 and far and len(tied_ids) >= 2:
+                fid = exact_ids[0]
+                feat = features.get(fid)
+                if feat is not None:
+                    feat.setdefault("associated_dimensions", []).append({
+                        "dim_id": dim.get("dim_id"),
+                        "role": dim.get("role"),
+                        "value_mm": value,
+                        "raw_text": dim.get("raw_text"),
+                        "source": dim.get("source"),
+                        "explicit": dim.get("explicit", False),
+                        "confidence": dim.get("confidence"),
+                        "note": (f"Diameter callout Ø{float(value):g} mm "
+                                 "matches this feature exactly; tied "
+                                 "candidates are >0.5 mm away."),
+                        "match_score": dim.get("match_score"),
+                    })
+                resolved.append(
+                    f"Diameter {float(value):g} mm callout matches "
+                    f"feature '{fid}' exactly — resolved, not ambiguous.")
+                continue
         identical = (
             len(identical_ids) >= 2
             and scores and min(scores) <= MATCH_SCORE_THRESHOLD
@@ -8582,6 +18128,223 @@ def _orient_revolve_to_drawing_axis(
                        else "XZ" if abs(normal[1]) > 0.9 else "XY")
     return True
 
+
+def _raster_variant_table(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    table = parsed.get("raster_variant_table")
+    if not isinstance(table, dict):
+        return None
+    letters = [str(x) for x in (table.get("letters") or [])]
+    variants = [v for v in (table.get("variants") or []) if isinstance(v, dict)]
+    if len(letters) < 3 or len(variants) < 2:
+        return None
+    if any(not v.get("id") or not isinstance(v.get("values"), dict)
+           or len(v.get("envelope_mm") or []) < 3 for v in variants):
+        return None
+    return table
+
+
+def _raster_variant_parametric(parsed: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Expose a raster isometric variant table in parametric shape.
+
+    The generic text-table detector can misread prose around such a
+    table (inventing variant ids from neighbouring words); the
+    letter-column table parsed from the sheet is authoritative for
+    variant selection.  Values stay in the table unit so the normal
+    bind_variant conversion applies exactly once.
+    """
+    table = _raster_variant_table(parsed)
+    if table is None:
+        return None
+    letters = [str(x) for x in table["letters"]]
+    variants = []
+    for v in table["variants"]:
+        label = str(v["id"])
+        if v.get("size_label"):
+            label = f"{v['id']} ({v['size_label']})"
+        variants.append({
+            "id": str(v["id"]), "label": label,
+            "values": {letter: float(v["values"][letter])
+                       for letter in letters},
+            "size_label": v.get("size_label"),
+            "envelope_mm": [float(x) for x in v["envelope_mm"]],
+            "bbox": v.get("bbox"),
+        })
+    return {
+        "symbols": letters,
+        "variants": variants,
+        "confidence": 0.95,
+        "unit": table.get("unit") or "unknown",
+        "fit_classes": {},
+        "kind": "raster_variant_table",
+        "bbox": table.get("bbox"),
+        "tables": [],
+        "evidence": {
+            "source": "raster_variant_table",
+            "unit_proven": bool(table.get("unit_proven")),
+            "symbol_labels_on_drawing": letters,
+        },
+    }
+
+
+def _selected_raster_variant(
+        parsed: Dict[str, Any],
+        selected_variant: Optional[str],
+        symbol_values: Optional[Dict[str, float]],
+) -> Optional[Dict[str, Any]]:
+    table = _raster_variant_table(parsed)
+    if table is None:
+        return None
+    letters = [str(x) for x in table["letters"]]
+    variants = table["variants"]
+    if selected_variant:
+        for v in variants:
+            if str(v.get("id")) == str(selected_variant):
+                return v
+        return None
+    if symbol_values and all(letter in symbol_values for letter in letters):
+        # bind_variant supplies mm; direct callers may supply table-unit
+        # values.  Accept either only when it identifies one whole row.
+        for v in variants:
+            env = [float(x) for x in v["envelope_mm"]]
+            if all(abs(float(symbol_values[letter]) - env[i]) <= 0.1
+                   for i, letter in enumerate(letters)):
+                return v
+            if all(abs(float(symbol_values[letter])
+                       - float(v["values"][letter])) <= 0.001
+                   for letter in letters):
+                return v
+    return None
+
+
+def _correct_raster_variant_linear_dims(
+        parsed: Dict[str, Any],
+        selected_variant: Optional[str],
+        symbol_values: Optional[Dict[str, float]],
+) -> None:
+    """Undo double unit conversion of bound raster-variant dims.
+
+    bind_variant returns mm, while the parser's raster-variant branch
+    treats symbol_values as table-unit values and converts again.
+    When the supplied values identify a row by its mm envelope, the
+    appended linear dims are rewritten to that row's raw/envelope
+    pair; no dimension is changed in any other case.
+    """
+    table = _raster_variant_table(parsed)
+    row = _selected_raster_variant(parsed, selected_variant, symbol_values)
+    if table is None or row is None or not symbol_values:
+        return
+    letters = [str(x) for x in table["letters"]]
+    env = [float(x) for x in row["envelope_mm"]]
+    if not all(letter in symbol_values
+               and abs(float(symbol_values[letter]) - env[i]) <= 0.1
+               for i, letter in enumerate(letters)):
+        return
+    unit = str(table.get("unit") or "mm")
+    for dim in parsed.get("linear_dims") or []:
+        if dim.get("source") != "raster_variant_table":
+            continue
+        letter = str(dim.get("symbol") or "")
+        if letter not in letters:
+            continue
+        i = letters.index(letter)
+        raw = float(row["values"][letter])
+        dim["value_raw"] = raw
+        dim["value_mm"] = round(env[i], 4)
+        dim["raw_text"] = f"{letter} = {raw:g} {unit}"
+
+
+def _try_build_confirmed_variant_envelope(
+        parsed: Dict[str, Any],
+        selected_variant: Optional[str],
+        symbol_values: Optional[Dict[str, float]],
+        projection: str,
+) -> Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]]:
+    """Envelope plate for an engineer-selected raster variant row.
+
+    Only the three table-letter envelope dimensions are determined;
+    the visible hole pattern stays an explicit blocker in the
+    parser issue and feature graph.  No variant is ever auto-picked.
+    """
+    table = _raster_variant_table(parsed)
+    row = _selected_raster_variant(parsed, selected_variant, symbol_values)
+    if table is None or row is None:
+        return None
+    letters = [str(x) for x in table["letters"]][:3]
+    env = [round(float(x), 3) for x in row["envelope_mm"][:3]]
+    if any(v <= 0 for v in env):
+        return None
+    variant_id = str(row["id"])
+    params: Dict[str, Any] = {
+        "length_mm": env[0], "width_mm": env[1], "height_mm": env[2],
+    }
+    for letter, value in zip(letters, env):
+        params[f"{letter}_mm"] = value
+    spec = ParametricModelSpec(
+        part_type="plate_with_holes",
+        part_name=(f"Variant Envelope Plate {variant_id} "
+                   f"({env[0]:g}×{env[1]:g}×{env[2]:g} mm)"),
+        units="mm", projection=projection,
+        length=env[0], width=env[1], height=env[2],
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=[],
+        feature_graph={
+            "source": "raster_variant_envelope",
+            "profile_plane": "XY", "profile_view": "top",
+            "selected_variant": variant_id,
+            "variant_letters": letters,
+            "variant_values": {letter: float(row["values"][letter])
+                               for letter in letters},
+            "variant_unit": table.get("unit"),
+            "envelope_mm": env,
+            "hole_pattern_undimensioned": True,
+        },
+    )
+    features_meta = [{
+        "id": "outer_envelope", "feature_type": "outer_envelope",
+        "source_view": "isometric", "explicit_or_inferred": "explicit",
+        "params": params,
+    }]
+    return spec, features_meta
+
+
+def _is_raster_variant_bound_echo(
+        rec: Dict[str, Any], parsed: Dict[str, Any]) -> bool:
+    """True for bound records that merely restate variant-table cells.
+
+    A record inside the table bbox whose value equals a table entry,
+    or an explicit size-label record equal to a variant size/envelope
+    value, is consumed by variant selection itself.  Distinct
+    dimensions elsewhere on the sheet are untouched.
+    """
+    table = _raster_variant_table(parsed)
+    if table is None:
+        return False
+    value = rec.get("value_mm")
+    if not isinstance(value, (int, float)):
+        return False
+    values = []
+    for v in table["variants"]:
+        values.extend(float(x) for x in v["envelope_mm"])
+    if not any(abs(float(value) - v) <= 0.1 for v in values):
+        return False
+    descriptor = str(rec.get("descriptor") or "")
+    if descriptor.startswith("VARIANT "):
+        return True
+    bbox = rec.get("bbox")
+    table_bbox = table.get("bbox")
+    if bbox and table_bbox and len(bbox) == 4 and len(table_bbox) == 4:
+        cx, cy = 0.5 * (bbox[0] + bbox[2]), 0.5 * (bbox[1] + bbox[3])
+        if (table_bbox[0] - 4 <= cx <= table_bbox[2] + 4
+                and table_bbox[1] - 4 <= cy <= table_bbox[3] + 4):
+            return True
+    # Explicit size labels (e.g. 4"/6"/8") restate the B column /
+    # size column of the same table; their text is only the label.
+    text = str(rec.get("text") or "").strip()
+    if rec.get("kind") == "explicit_unit_dimension" and _re.fullmatch(
+            r"\d+(?:\.\d+)?[\"”]", text):
+        return True
+    return False
+
 def reconstruct_cad_vector_pdf(
     pdf_path: Path,
     prep: Dict[str, Any],
@@ -8595,7 +18358,7 @@ def reconstruct_cad_vector_pdf(
     Returns None ONLY when the PDF is NOT a CAD-exported geometric sheet (e.g., simple prose-label
     synthetic PDF with 0 arrowheads and not an assembly) so existing synthetic path runs untouched.
     """
-    sheet = segment_pdf_sheet(pdf_path, page_index=page_index)
+    sheet = _segment_pdf_sheet_cached(pdf_path, page_index=page_index)
     # Phase 10: multi-page catalog PDFs — dimension views often live on a
     # later page while page 0 is a cover/overview.  Score every page by
     # arrowheads + substantive views + numeric dimension words and use the
@@ -8645,7 +18408,7 @@ def reconstruct_cad_vector_pdf(
             best_page = page_index
         if best_page != page_index and best_quick >= base_score + 25.0:
             try:
-                _best_sheet = segment_pdf_sheet(pdf_path, page_index=best_page)
+                _best_sheet = _segment_pdf_sheet_cached(pdf_path, page_index=best_page)
             except Exception:
                 _best_sheet = None
             if _best_sheet is not None and len(_best_sheet.get("arrowheads") or []) >= 4:
@@ -8666,12 +18429,16 @@ def reconstruct_cad_vector_pdf(
                     logger.warning("Phase 10 preview re-render failed: %s", exc)
     parsed = parse_vector_pdf_dimensions(sheet, symbol_values=symbol_values,
                                          pdf_path=pdf_path, page_index=page_index)
+    _correct_raster_variant_linear_dims(parsed, selected_variant,
+                                        symbol_values)
     classified = classify_remaining_callouts(parsed.get("remaining_callouts") or [], sheet.get("excluded_boxes") or [])
     # Phase 12 round 2: forward bound callouts (deduped), correct a
     # dual-unit scale consumed from the wrong side, and bind bare
     # numeric dims by explicit unit + common-scale geometry when
     # arrowheads are absent/unusable (flanged-bushing class).
-    bound_callouts = _dedupe_bound_callouts(classified.get("bound_callouts") or [])
+    bound_callouts = _reattach_bound_tolerances(
+        _dedupe_bound_callouts(classified.get("bound_callouts") or []),
+        parsed.get("remaining_callouts") or [])
     # Bound fit/tolerance/quantity records may carry only a nominal in
     # sheet units; convert with the sheet unit so reconciliation can
     # match them against modeled geometry within +/-0.1 mm.
@@ -8685,7 +18452,12 @@ def reconstruct_cad_vector_pdf(
             _b["value_mm"] = round(float(_b["nominal"]) * (
                 25.4 if parsed.get("unit_used") == "in" else 1.0), 4)
             _b["unit"] = parsed.get("unit_used") or "mm"
+    # Variant-table cell echoes are consumed by variant selection
+    # itself; unselected rows must not block as unmodeled dimensions.
+    bound_callouts = [b for b in bound_callouts
+                      if not _is_raster_variant_bound_echo(b, parsed)]
     parsed["_bound_callouts"] = bound_callouts
+    parsed["_thin_segs"] = sheet.get("thin_segs") or []
     dual_unit_correction = _correct_dual_unit_scale(parsed, bound_callouts)
     unarrowed_binding = _bind_unarrowed_dimensions(
         sheet, parsed, classified, bound_callouts)
@@ -8693,11 +18465,38 @@ def reconstruct_cad_vector_pdf(
         bound_callouts = bound_callouts + unarrowed_binding.pop("new_bound", [])
     if not sheet.get("is_assembly") and len(sheet.get("arrowheads") or []) < 2 \
             and not unarrowed_binding \
+            and not _raster_variant_table(parsed) \
             and not (parsed.get("scale_calibrated") and parsed.get("mm_per_pt")
                      and (parsed.get("linear_dims") or parsed.get("leader_callouts"))):
         return None
     non_geo = classified["non_geometric_callouts"]
     unclass = classified["unclassified_callouts"]
+    # Stock callouts merged with their dual-unit partner ("t=3.0
+    # 0.12\"") and bare symbol fragments ("(R)", "×") from split
+    # leader callouts are classified by evidence, not unknown
+    # annotations: stock value must match thickness evidence.
+    _stock_vals = [float(e["value_mm"])
+                   for e in (parsed.get("thickness_evidence") or [])
+                   if isinstance(e, dict)
+                   and isinstance(e.get("value_mm"), (int, float))]
+    _kept_unclass = []
+    for _u in unclass:
+        _txt = str(_u.get("text") or "").strip()
+        _sm = _re.match(r"t\s*=\s*(\d+(?:\.\d+)?)", _txt, _re.I)
+        if _sm and any(abs(float(_sm.group(1)) - v) <= 0.1
+                       for v in _stock_vals):
+            non_geo.append({"text": _txt, "category": "stock_callout",
+                            "reason": "Stock thickness callout matching "
+                                      "thickness evidence.",
+                            "bbox": _u.get("bbox")})
+        elif _re.fullmatch(r"[()R×x\s]+", _txt) and len(_txt) <= 4:
+            non_geo.append({"text": _txt, "category": "callout_fragment",
+                            "reason": "Symbol fragment of a split leader "
+                                      "callout; no dimensional value.",
+                            "bbox": _u.get("bbox")})
+        else:
+            _kept_unclass.append(_u)
+    unclass = _kept_unclass
 
     # Phase 9 Steps 3-4: parametric size-table + multi-part sheet detection.
     parametric = None
@@ -8717,6 +18516,13 @@ def reconstruct_cad_vector_pdf(
     except Exception as exc:
         logger.warning("Phase 9 sheet-type detection failed: %s", exc)
 
+    _raster_parametric = _raster_variant_parametric(parsed)
+    if _raster_parametric is not None:
+        # Letter-column raster table is authoritative; generic text
+        # detection around it can invent ids from neighbouring prose.
+        parametric = _raster_parametric
+        if multipart and multipart.get("low_confidence"):
+            multipart = None
     if parametric:
         # Table cells are dimensional but handled by variant selection
         # (Step 3): reclassify unclassified text inside a detected table
@@ -8762,6 +18568,10 @@ def reconstruct_cad_vector_pdf(
     unit_used = str(parsed.get("unit_used") or "mm")
     units_converted_from = "in" if unit_used == "in" else None
     views = sheet.get("views") or []
+    # All segmented views for builders that read companion end
+    # views beyond the primary top/front/side roles (e.g. the
+    # opposite end view segmented as 'detail').
+    parsed["_sheet_views"] = views
     views_present = [v["view_type"] for v in views if v.get("view_type")]
     vb_map = _build_pdf_view_bounds_map(sheet, prep, zoom=2.0)
     if "front" in vb_map and "front" not in views_present \
@@ -8771,6 +18581,12 @@ def reconstruct_cad_vector_pdf(
                          for vt in views_present]
 
     missing_info: List[str] = list(parsed.get("issues") or [])
+    if _raster_variant_table(parsed):
+        # Raster isometric ink is not to scale; table values are the
+        # authoritative envelope, so scale calibration is inapplicable.
+        missing_info = [m for m in missing_info
+                        if not m.startswith(
+                            "Dimension-line scale could not be calibrated")]
     if parsed.get("scale_calibrated"):
         # Drawing geometry may be nominally not-to-scale; explicit label
         # values are authoritative and builders snap to them.  A label vs
@@ -8782,7 +18598,8 @@ def reconstruct_cad_vector_pdf(
     if unclass:
         sample = ", ".join(f"'{u['text']}'" for u in unclass[:5])
         missing_info.append(f"{len(unclass)} unclassified annotation(s) require engineer review: {sample}.")
-    if parametric and not selected_variant:
+    if parametric and not selected_variant \
+            and parametric.get("kind") != "raster_variant_table":
         _vids = [v["id"] for v in parametric.get("variants", [])][:12]
         missing_info.append(
             "Parametric drawing: dimensions are symbols "
@@ -8843,7 +18660,20 @@ def reconstruct_cad_vector_pdf(
 
     built_pair: Optional[Tuple[ParametricModelSpec, List[Dict[str, Any]]]] = None
     generic_refusal_reasons: List[str] = []
-    if scale_ok:
+    # Confirmed raster variant: envelope is table-determined even
+    # though the isometric ink has no calibrated vector scale.
+    built_pair = _try_build_confirmed_variant_envelope(
+        parsed, selected_variant, symbol_values, projection)
+    if built_pair is not None:
+        view_role_variant = "raster_variant"
+    if built_pair is None and scale_ok:
+        # Evidence hierarchy: specific builders (flange, revolved
+        # hex/bushing, stepped block, hex coupler, plate with holes)
+        # run before the permissive turned adapter, whose end-view +
+        # elevation acceptance also matches hex inserts, cage plates
+        # and square flange plates.  The turned adapter still runs
+        # before the generic plate/bracket fallback, which can build
+        # at placeholder thickness.
         builders = (
             _try_build_flange_with_bolt_circle,
             _try_build_flanged_hub,
@@ -8857,10 +18687,23 @@ def reconstruct_cad_vector_pdf(
             _try_build_base_with_cyl_boss,
             _try_build_single_view_stepped_shaft,
             _try_build_gusset_bracket,
+            _try_build_bent_sheet_bracket,
+            _try_build_bent_profile_bracket,
+            _try_build_cast_motor_bracket,
             _try_build_hex_coupler,
             _try_build_section_step_plate,
             _try_build_sheet_metal_housing,
             _try_build_plate_with_holes,
+            _try_build_split_collar_ring,
+            _try_build_turned_adapter,
+            _try_build_extrusion_profile,
+            _try_build_single_elevation_turned,
+            _try_build_ball_post_plate,
+            _try_build_bent_face_profile,
+            _try_build_flanged_slotted_bushing,
+            _try_build_lone_rect_turned,
+            _try_build_isometric_angle_bracket,
+            _try_build_v_block,
             _try_build_generic_plate_bracket,
         )
         # Primary view roles first; generic geometric reassignments
@@ -8873,7 +18716,9 @@ def reconstruct_cad_vector_pdf(
         for variant_name, views_by_type in _view_role_variants(views, float(mm_per_pt)):
             for builder in builders:
                 if variant_name == "with_detail" and builder not in (
-                        _try_build_gusset_bracket, _try_build_hex_coupler):
+                        _try_build_gusset_bracket, _try_build_hex_coupler,
+                        _try_build_single_elevation_turned,
+                        _try_build_ball_post_plate):
                     continue
                 attempt_missing: List[str] = []
                 try:
@@ -8909,6 +18754,9 @@ def reconstruct_cad_vector_pdf(
                 for b in unmatched[:8])
             missing_info.append(
                 f"{len(unmatched)} bound dimension(s) not modeled (no solid built): {desc}.")
+            for _q in _unmodeled_thread_questions(bound_annotated):
+                if _q not in missing_info:
+                    missing_info.append(_q)
         return {
             "handled": True,
             "is_assembly": False,
@@ -8988,8 +18836,81 @@ def reconstruct_cad_vector_pdf(
             continue
         _kept_missing.append(_m)
     missing_info = _kept_missing
+    # Systematic scale-outlier cluster: label values govern over
+    # drawn geometry for features actually modeled at the label
+    # (envelope, hole margin, counterbore floor, ...).  The cluster
+    # question narrows to outlier labels with no modeled feature;
+    # a disclosed placeholder thickness does not count as modeled.
+    _placeholder_vals = {
+        float(f["params"]["thickness_placeholder_mm"])
+        for f in features_meta
+        if isinstance((f.get("params") or {}).get(
+            "thickness_placeholder_mm"), (int, float))}
+    _outlier_dims = [d for d in parsed.get("linear_dims") or []
+                     if d.get("scale_outlier")]
+    if _outlier_dims and any(
+            m.startswith("Systematic label-span offset")
+            for m in missing_info):
+        def _is_modeled(d: Dict[str, Any]) -> bool:
+            v = float(d["value_mm"])
+            if any(abs(v - p) <= 0.1 for p in _placeholder_vals):
+                return False
+            return any(abs(v - mv) <= 0.1
+                       for mv, _lbl in _modeled_vals)
+        _unmodeled = [d for d in _outlier_dims if not _is_modeled(d)]
+        _modeled_out = [d for d in _outlier_dims if _is_modeled(d)]
+        missing_info = [
+            m for m in missing_info
+            if not m.startswith("Systematic label-span offset")]
+        if _unmodeled:
+            _desc = "; ".join(
+                f"'{d.get('raw_text')}' ({d.get('view_type')}) label "
+                f"{float(d['value_mm']):g} mm vs drawn "
+                f"{float(d.get('measured_mm') or 0):g} mm"
+                for d in _unmodeled)
+            _note = (
+                f" Scale-outlier label(s) "
+                f"{sorted({float(d['value_mm']) for d in _modeled_out})} "
+                "mm are modeled at their labelled values (labels "
+                "govern over drawn geometry)."
+                if _modeled_out else "")
+            missing_info.append(
+                "Scale-outlier dimension(s) with no modeled feature: "
+                + _desc
+                + " — confirm which feature each label dimensions "
+                "or that the labelled value governs before "
+                "VERIFIED; outliers stay excluded from scale "
+                "calibration." + _note)
+    # An isometric view labelled "front" by the segmenter is not a
+    # front projection: comparing its silhouette to the model's
+    # front projection is invalid evidence (CHECK_A would FAIL on
+    # projection mismatch, not geometry).  Drop the crop so
+    # CHECK_A reports WARN (unverified), never a false PASS/FAIL.
+    if "isometric" in str((spec.feature_graph or {}).get("source")
+                          or ""):
+        vb_map = {k: v for k, v in vb_map.items() if k != "front"}
+    # Multi-size catalog sheet: views belonging to another size
+    # column are not projections of the modeled size; comparing
+    # them FAILs on variant mismatch, not geometry.
+    _fg = spec.feature_graph or {}
+    if len(_fg.get("variant_columns") or []) > 1 \
+            and _fg.get("modeled_view_types"):
+        _keep = {str(v) for v in _fg["modeled_view_types"]}
+        vb_map = {k: v for k, v in vb_map.items() if k in _keep}
     fdg = build_feature_dim_graph(features_meta, dims, default_unit="mm", views_present=views_present, ambiguities=[])
     _resolve_identical_hole_ambiguities(fdg)
+    _covered_dias = (spec.feature_graph or {}).get(
+        "ambiguity_covered_diameters_mm") or []
+    if _covered_dias and fdg.get("ambiguities"):
+        import re as _re_amb
+        def _amb_covered(msg: str) -> bool:
+            m = _re_amb.search(
+                r"Ambiguous diameter ([0-9.]+) mm", msg)
+            return bool(m) and any(
+                abs(float(m.group(1)) - float(d)) <= 0.1
+                for d in _covered_dias)
+        fdg["ambiguities"] = [a for a in fdg["ambiguities"]
+                              if not _amb_covered(str(a))]
     return {
         "handled": True,
         "is_assembly": False,

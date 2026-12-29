@@ -1,6 +1,6 @@
 """Phase 11: OCR of glyph/image dimension labels bound to arrowhead spans.
 
-Catalog sheets (e.g. Elesa handwheels) draw dimension labels as glyph
+Some catalog sheets draw dimension labels as glyph
 outlines / images: there is no extractable text near the dimension line,
 so the vector parser sees arrowheads but no label.  This module renders
 the label band around a caller-supplied span (arrowhead pair or
@@ -38,8 +38,16 @@ DEFAULT_MIN_CONFIDENCE = 0.80
 DEFAULT_MIN_MARGIN = 0.07
 PERP_HALF_BAND_PT = 17.0      # label sits on / just beside the dim line
 MAX_ALONG_HALF_PT = 45.0      # long spans: label is near the midpoint
-SHORT_SPAN_PAD_PT = 12.0      # short spans: label may sit past an arrow
+# Short spans: the label cannot fit between the arrows, so drafting
+# convention places it outside the span on the dimension-line extension
+# (often a stacked dual-unit pair well past the nearer arrowhead).
+SHORT_SPAN_PAD_PT = 70.0
 MAX_PERP_CENTER_PT = 19.0     # candidate centre farther than this = neighbour
+# An OCR candidate centred outside the span itself is held to a stricter
+# confidence bar than an in-span label (neighbour-label theft guard);
+# extractable-text candidates are exempt -- they are read, not guessed,
+# and dual-unit pairs among them self-validate at the 25.4 ratio.
+OUTSIDE_SPAN_MIN_CONFIDENCE = 0.92
 
 Pt = Tuple[float, float]
 
@@ -50,7 +58,9 @@ Pt = Tuple[float, float]
 _SYMBOL_RE = re.compile(r"^[A-Za-z]{1,3}\d{0,2}$")
 _FIT_SYMBOL_RE = re.compile(r"^([A-Za-z]{1,2})([Hh]\d)$")          # dH7
 _NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?|\.\d+)(?:±(\d+(?:[.,]\d+)?))?$")
-_DIA_RE = re.compile(r"^(?:(\d+)\s*[x×X-]\s*)?[Ø∅øΦφ⌀]\s*(\d+(?:[.,]\d+)?)$")
+_DIA_RE = re.compile(r"^(?:(\d+)\s*[x×X-]\s*)?[Ø∅øΦφ⌀]\s*(\d+(?:[.,]\d+)?|\.\d+)"
+                     r"(?:([A-Za-z][A-Za-z]?\d{1,2}))?$")  # Ø63H7 fit suffix
+_UNIT_SUFFIX_RE = re.compile(r"^(.+?)(mm|inch(?:es)?|in\.?|\")$", re.IGNORECASE)
 _RADIUS_RE = re.compile(r"^[Rr](\d+(?:[.,]\d+)?)$")
 _THREAD_RE = re.compile(r"^M(\d+(?:[.,]\d+)?)(?:[x×X](\d+(?:[.,]\d+)?))?$")
 _ANGLE_RE = re.compile(r"^(\d+(?:[.,]\d+)?)°$")
@@ -78,10 +88,21 @@ def parse_glyph_label(text: str) -> Optional[Dict[str, Any]]:
                             "unit": None, "count": None, "tolerance": None,
                             "ambiguous": bool(_AMBIGUOUS_RE.match(t)),
                             "alt_interpretation": None, "raw_text": raw}
+    # Explicit unit suffix ("8.0mm", "0.31in", '[12.70]mm'): the label
+    # carries its own unit; never let the sheet factor override it.
+    suffix_unit = None
+    sm = _UNIT_SUFFIX_RE.match(t)
+    if sm and re.search(r"\d$", sm.group(1)):
+        suffix_unit = "mm" if sm.group(2).lower() == "mm" else "in"
+        t = sm.group(1)
+        base["ambiguous"] = bool(_AMBIGUOUS_RE.match(t))
     m = _DIA_RE.match(t)
     if m:
         return {**base, "kind": "diameter", "value": _f(m.group(2)),
-                "unit": "mm", "count": int(m.group(1)) if m.group(1) else None}
+                "unit": suffix_unit,
+                "count": int(m.group(1)) if m.group(1) else None,
+                "alt_interpretation": (f"fit {m.group(3)}"
+                                       if m.group(3) else None)}
     m = _THREAD_RE.match(t)
     if m and "." not in m.group(1) or (m and m.group(2)):
         return {**base, "kind": "thread", "value": _f(m.group(1)), "unit": "mm",
@@ -92,10 +113,11 @@ def parse_glyph_label(text: str) -> Optional[Dict[str, Any]]:
     m = _COUNT_RE.match(t)
     if m:
         return {**base, "kind": "count", "count": int(m.group(1)),
-                "value": _f(m.group(2)), "unit": "mm"}
+                "value": _f(m.group(2)), "unit": suffix_unit}
     m = _NUM_RE.match(t)
     if m:
-        return {**base, "kind": "linear", "value": _f(m.group(1)), "unit": "mm",
+        return {**base, "kind": "linear", "value": _f(m.group(1)),
+                "unit": suffix_unit,  # None = sheet unit, caller converts
                 "tolerance": _f(m.group(2)) if m.group(2) else None}
     m = _FIT_SYMBOL_RE.match(t)
     if m:
@@ -136,9 +158,10 @@ def label_region_for_span(span: Dict[str, Any],
     """Label search band around a span, in page points.
 
     Along-axis: the span itself, capped to midpoint ±45 pt on long spans
-    (labels sit near the middle) and padded ±12 pt on short spans (label
-    may sit past an arrowhead).  Perpendicular: ±17 pt (label on the line
-    or just above/beside it, either side).
+    (labels sit near the middle); on short spans the label sits outside
+    the arrows on the extension line, so the band extends
+    ``SHORT_SPAN_PAD_PT`` past each arrowhead.  Perpendicular: ±17 pt
+    (label on the line or just above/beside it, either side).
     """
     (ax, ay), (bx, by) = _span_endpoints(span)
     dx, dy = bx - ax, by - ay
@@ -147,8 +170,8 @@ def label_region_for_span(span: Dict[str, Any],
         raise ValueError("degenerate span (zero length)")
     ux, uy = dx / span_pt, dy / span_pt
     mx, my = (ax + bx) / 2, (ay + by) / 2
-    half_along = min(span_pt / 2 + (SHORT_SPAN_PAD_PT if span_pt < 30 else 4.0),
-                     MAX_ALONG_HALF_PT)
+    half_along = (span_pt / 2 + SHORT_SPAN_PAD_PT if span_pt < 30
+                  else min(span_pt / 2 + 4.0, MAX_ALONG_HALF_PT))
     corners = []
     for sa in (-half_along, half_along):
         for sp in (-perp_half_band_pt, perp_half_band_pt):
@@ -174,38 +197,36 @@ def pair_arrowhead_spans(arrowheads: Sequence[Dict[str, Any]],
     arrowheads are left unpaired (caller may pass them as explicit spans).
     ``max_span_pt`` guards against pairing arrowheads from neighbouring
     views on multi-view catalog sheets; raise it for large-format sheets.
+
+    Pair validity is ``arrowhead_detector.classify_arrow_pair``: both
+    shafts must align with the joining line (near-exact on diagonals)
+    and long inward pairs are rejected as leader-arrow pairs (diameter
+    / pitch-circle leaders collinear through a centre), so they never
+    become glyph spans demanding a label that is not on the sheet.
     """
+    from app.services.arrowhead_detector import classify_arrow_pair
+
     cands = []
     for i in range(len(arrowheads)):
         for j in range(i + 1, len(arrowheads)):
-            a, b = arrowheads[i], arrowheads[j]
-            da, db = a.get("dir") or (0, 0), b.get("dir") or (0, 0)
-            if da[0] * db[0] + da[1] * db[1] > -0.85:
-                continue  # not opposing
-            tx, ty = b["tip"][0] - a["tip"][0], b["tip"][1] - a["tip"][1]
-            span = math.hypot(tx, ty)
-            if span < min_span_pt or span > max_span_pt:
-                continue
-            ux, uy = tx / span, ty / span
-            if abs(ux * da[0] + uy * da[1]) < 0.9:
-                continue  # arrow direction not along the joining line
-            perp = abs(-uy * tx + ux * ty)  # 0 by construction; kept explicit
-            # Collinearity: both tips on the line through a along da.
-            perp_b = abs(-da[1] * tx + da[0] * ty)
-            if perp_b > max_perp_pt:
-                continue
-            cands.append((span, i, j))
-    cands.sort()
+            cls = classify_arrow_pair(arrowheads[i], arrowheads[j],
+                                      min_span_pt=min_span_pt,
+                                      max_span_pt=max_span_pt,
+                                      max_perp_pt=max_perp_pt)
+            if cls is not None:
+                cands.append((cls["measured_span_pt"], i, j, cls))
+    cands.sort(key=lambda t: t[0])
     used: set = set()
     spans = []
-    for span, i, j in cands:
+    for span, i, j, cls in cands:
         if i in used or j in used:
             continue
         used.update((i, j))
         spans.append({"id": f"span_{len(spans) + 1}",
                       "tip1": list(arrowheads[i]["tip"]),
                       "tip2": list(arrowheads[j]["tip"]),
-                      "measured_span_pt": round(span, 3)})
+                      "measured_span_pt": round(span, 3),
+                      "pair_kind": cls["kind"], "pair_axis": cls["axis"]})
     return spans
 
 
@@ -343,7 +364,10 @@ def _candidates_for_region(page, region, dpi, engine):
     span = region["measured_span_pt"]
     ux, uy = (bx - ax) / span, (by - ay) / span
     mx, my = region["midpoint_pt"]
-    along_limit = min(span / 2 + 6.0, 40.0)
+    # Short-span labels sit outside the arrows (see SHORT_SPAN_PAD_PT);
+    # long-span labels stay near the midpoint.
+    along_limit = (span / 2 + SHORT_SPAN_PAD_PT if span < 30
+                   else min(span / 2 + 6.0, 40.0))
     by_text: Dict[str, Dict[str, Any]] = {}
 
     # Long spans: OCR a tight centre sub-crop first (labels sit near the
@@ -447,6 +471,184 @@ def _dedupe_overlapping(by_text: Dict[str, Dict[str, Any]]):
 
 
 # ---------------------------------------------------------------------------
+# Extractable-text-first binding (Phase 15)
+#
+# Many "glyph" sheets are only partly glyph-drawn: brackets / Ø symbols
+# are vector outlines while the numbers themselves are extractable text,
+# stacked as a dual-unit pair ([6.35] over .250) outside a short span.
+# OCR-ing that band reads the extension line ('I') and blocks a sheet
+# whose label was readable all along.  So before OCR, search the page
+# text layer in the label band (including the outside-span extension
+# zone for short spans): a stacked pair validating at the 25.4 ratio
+# binds as one dual-unit dimension (value in mm, provenance recorded);
+# a lone numeric/diameter token binds only as the unique proximity
+# winner.  Ambiguous text falls through to OCR/clarification unchanged.
+# ---------------------------------------------------------------------------
+
+def _page_text_spans(page: Any) -> List[Dict[str, Any]]:
+    try:
+        data = page.get_text("dict")
+    except Exception:
+        return []
+    out = []
+    for block in data.get("blocks") or []:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines") or []:
+            for span in line.get("spans") or []:
+                text = str(span.get("text") or "").strip()
+                bbox = span.get("bbox")
+                if text and bbox and len(bbox) == 4:
+                    out.append({"text": text,
+                                "bbox": [float(v) for v in bbox]})
+    return out
+
+
+def _dual_pair_value_mm(a_text: str, b_text: str) -> Optional[float]:
+    """mm value if two bare tokens are one dual-unit pair, else None.
+
+    Uses unit_context's validator (printed-rounding tolerance) when
+    importable; falls back to the same ratio check locally.
+    """
+    try:
+        from app.services.unit_context import validate_dual_pair
+        bound = validate_dual_pair(a_text, b_text)
+        return float(bound["value_mm"]) if bound else None
+    except Exception:
+        pass
+    vals = []
+    for t in (a_text, b_text):
+        p = parse_glyph_label(t)
+        if not p or p["value"] is None or p["kind"] not in ("linear",):
+            return None
+        vals.append(float(p["value"]))
+    hi, lo = max(vals), min(vals)
+    if lo <= 0 or abs(hi - lo * 25.4) > max(0.15, 0.005 * hi):
+        return None
+    return hi
+
+
+def bind_extractable_text_label(
+        page: Any, span: Dict[str, Any],
+        text_spans: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Bind a span's label from the PDF text layer, or return None.
+
+    Returns a bound-label dict shaped like ``ocr_glyph_labels`` entries
+    (status/value/unit/raw_text/label_bbox_pt/confidence) with
+    ``source='extractable_text'``.  Never guesses: dual pairs must
+    validate at 25.4; single tokens must be the unique proximity winner
+    by a clear margin; symbol-only text never binds here.
+    """
+    region = label_region_for_span(span)
+    (ax, ay), (bx, by) = region["tip1"], region["tip2"]
+    span_pt = region["measured_span_pt"]
+    ux, uy = (bx - ax) / span_pt, (by - ay) / span_pt
+    mx, my = region["midpoint_pt"]
+    along_limit = (span_pt / 2 + SHORT_SPAN_PAD_PT if span_pt < 30
+                   else span_pt / 2 + 30.0)
+    if text_spans is None:
+        text_spans = _page_text_spans(page)
+    cands: List[Dict[str, Any]] = []
+    for ts in text_spans:
+        bb = ts["bbox"]
+        cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+        along = (cx - mx) * ux + (cy - my) * uy
+        sperp = -(cx - mx) * uy + (cy - my) * ux
+        perp = abs(sperp)
+        if perp > MAX_PERP_CENTER_PT + 1.0 or abs(along) > along_limit:
+            continue
+        parsed = parse_glyph_label(ts["text"])
+        if not parsed or parsed["value"] is None or parsed["ambiguous"]:
+            continue
+        if parsed["kind"] not in ("linear", "diameter", "thread",
+                                  "angle", "count"):
+            continue
+        outside = max(0.0, abs(along) - span_pt / 2)
+        dist = perp + 0.35 * outside
+        cands.append({"text": ts["text"], "bbox": bb, "parsed": parsed,
+                      "along": along, "perp": perp, "sperp": sperp, "dist": dist})
+    if not cands:
+        return None
+    # Stacked dual-unit pair first: two linear tokens at (nearly) the
+    # same along position, offset perpendicular by one text line,
+    # validating at 25.4 -- corroborated by construction.
+    pairs = []
+    for i in range(len(cands)):
+        for j in range(i + 1, len(cands)):
+            a, b = cands[i], cands[j]
+            if a["parsed"]["kind"] != "linear" \
+                    or b["parsed"]["kind"] != "linear":
+                continue
+            if abs(a["along"] - b["along"]) > 14.0:
+                continue
+            if not (4.0 <= abs(a["sperp"] - b["sperp"]) <= 24.0):
+                continue  # not one text line apart: not a stacked pair
+            # Stacked lines share x-centre (H span) / y-centre (V span):
+            # centres must align across the reading direction.
+            acx = 0.5 * (a["bbox"][0] + a["bbox"][2])
+            bcx = 0.5 * (b["bbox"][0] + b["bbox"][2])
+            acy = 0.5 * (a["bbox"][1] + a["bbox"][3])
+            bcy = 0.5 * (b["bbox"][1] + b["bbox"][3])
+            if region["axis"] == "H" and abs(acx - bcx) > 14.0:
+                continue
+            if region["axis"] == "V" and abs(acy - bcy) > 14.0:
+                continue
+            mm = _dual_pair_value_mm(a["text"], b["text"])
+            if mm is None:
+                continue
+            pairs.append((min(a["dist"], b["dist"]), a, b, mm))
+    if pairs:
+        pairs.sort(key=lambda t: t[0])
+        # A second, distinct-valued pair at similar proximity is
+        # ambiguity, not corroboration.
+        rivals = [p for p in pairs[1:]
+                  if abs(p[3] - pairs[0][3]) > 0.1
+                  and p[0] <= pairs[0][0] + 6.0]
+        if rivals:
+            return None
+        _, a, b, mm = pairs[0]
+        # mm side first in the raw text (bracketed side on dual sheets).
+        hi, lo = (a, b) if float(a["parsed"]["value"]) >= float(
+            b["parsed"]["value"]) else (b, a)
+        bbox = [round(min(a["bbox"][0], b["bbox"][0]), 1),
+                round(min(a["bbox"][1], b["bbox"][1]), 1),
+                round(max(a["bbox"][2], b["bbox"][2]), 1),
+                round(max(a["bbox"][3], b["bbox"][3]), 1)]
+        return {"status": "bound", "source": "extractable_text",
+                "raw_text": f"{hi['text']}/{lo['text']}",
+                "kind": "linear", "symbol": None, "value": round(mm, 4),
+                "unit": "mm", "count": None, "tolerance": None,
+                "alt_interpretation": None, "confidence": 0.99,
+                "label_bbox_pt": bbox,
+                "dual_pair": {"mm_text": hi["text"],
+                              "inch_text": lo["text"],
+                              "value_mm": round(mm, 4)}}
+    # Single token: unique proximity winner by a clear margin.
+    cands.sort(key=lambda c: c["dist"])
+    best = cands[0]
+    # An in-span label is not rivalled by a token centred outside the
+    # span (that token labels a neighbouring dimension line).
+    _best_in = abs(best["along"]) <= span_pt / 2 + 6.0
+    rival = next((c for c in cands[1:]
+                  if (abs(float(c["parsed"]["value"])
+                          - float(best["parsed"]["value"])) > 1e-9
+                      or c["parsed"]["kind"] != best["parsed"]["kind"])
+                  and not (_best_in
+                           and abs(c["along"]) > span_pt / 2 + 6.0)), None)
+    if rival is not None and rival["dist"] < best["dist"] + 6.0:
+        return None  # ambiguous text: OCR/clarification path decides
+    p = best["parsed"]
+    return {"status": "bound", "source": "extractable_text",
+            "raw_text": best["text"], "kind": p["kind"], "symbol": None,
+            "value": p["value"], "unit": p["unit"],
+            "count": p["count"], "tolerance": p["tolerance"],
+            "alt_interpretation": p["alt_interpretation"],
+            "confidence": 0.99,
+            "label_bbox_pt": [round(v, 1) for v in best["bbox"]]}
+
+
+# ---------------------------------------------------------------------------
 # Public API
 # ---------------------------------------------------------------------------
 
@@ -466,6 +668,27 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
         engine = _get_engine()
     labels: List[Dict[str, Any]] = []
     clarifications: List[Dict[str, Any]] = []
+    # Phase 15: extractable text in the label band binds before OCR
+    # (bracket/Ø glyphs may be drawn while the numbers are real text).
+    # Two passes: tokens bound unambiguously to one span are excluded
+    # as rivals for other spans (stacked labels for neighbouring
+    # dimension lines sit in each other's bands).
+    text_spans = _page_text_spans(page)
+    text_bounds = [bind_extractable_text_label(page, sp,
+                                               text_spans=text_spans)
+                   for sp in spans]
+    _claimed = [tb["label_bbox_pt"] for tb in text_bounds if tb]
+    if _claimed:
+        def _is_claimed(ts):
+            bb = ts["bbox"]
+            cx, cy = 0.5 * (bb[0] + bb[2]), 0.5 * (bb[1] + bb[3])
+            return any(c[0] - 1 <= cx <= c[2] + 1
+                       and c[1] - 1 <= cy <= c[3] + 1 for c in _claimed)
+        _free = [ts for ts in text_spans if not _is_claimed(ts)]
+        for i, sp in enumerate(spans):
+            if text_bounds[i] is None:
+                text_bounds[i] = bind_extractable_text_label(
+                    page, sp, text_spans=_free)
 
     for idx, span in enumerate(spans):
         span_id = str(span.get("id") or f"span_{idx + 1}")
@@ -480,6 +703,16 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
             "region_bbox_pt": region["bbox_pt"], "label_bbox_pt": None,
             "candidates": [],
         }
+        text_bound = text_bounds[idx]
+        if text_bound is not None:
+            entry.update(text_bound)
+            entry["candidates"] = [{
+                "text": text_bound["raw_text"],
+                "confidence": text_bound["confidence"], "score": 1.0,
+                "bbox_pt": text_bound["label_bbox_pt"],
+                "variant": "extractable_text"}]
+            labels.append(entry)
+            continue
         reason = None
         if engine is None:
             reason = "ocr_engine_unavailable"
@@ -496,6 +729,18 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
              "variant": c["variant"]} for c in cands[:5]]
 
         parseable = [c for c in cands if c["parsed"]]
+        # Outside-span candidates (short-span extension zone) only count
+        # when no confident in-span label exists -- otherwise the
+        # expanded band would let a neighbouring dimension's label
+        # rival (or steal) this span's own label.
+        _half = region["measured_span_pt"] / 2 + 12.0
+        _in_span = [c for c in parseable
+                    if abs(c.get("along_pt") or 0) <= _half
+                    and not c["parsed"]["ambiguous"]
+                    and c["confidence"] >= min_confidence]
+        if _in_span:
+            parseable = [c for c in parseable
+                         if abs(c.get("along_pt") or 0) <= _half]
         if reason is None:
             if not cands:
                 reason = "no_label_found_in_region"
@@ -510,6 +755,13 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
                     reason = "ambiguous_glyph_lookalike"
                 elif top["confidence"] < min_confidence:
                     reason = "low_ocr_confidence"
+                elif (abs(top.get("along_pt") or 0)
+                        > region["measured_span_pt"] / 2 + 12.0
+                        and top["confidence"]
+                        < OUTSIDE_SPAN_MIN_CONFIDENCE):
+                    # Label centre well past an arrowhead: only a very
+                    # confident reading may bind (neighbour-label guard).
+                    reason = "low_ocr_confidence_outside_span"
                 elif rival is not None and \
                         top["score"] - rival["score"] < min_margin:
                     reason = "ambiguous_candidates"

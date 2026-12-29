@@ -1,10 +1,10 @@
 {
   "summary": {
     "n": 18,
-    "elapsed_s": 112.2,
+    "elapsed_s": 245.4,
     "automatic": {
-      "NEEDS CLARIFICATION": 10,
-      "VERIFIED": 8
+      "NEEDS CLARIFICATION": 8,
+      "VERIFIED": 10
     },
     "confirmed": {
       "NEEDS CLARIFICATION": 8,
@@ -24,9 +24,9 @@
         "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Gusset bracket vertical-leg thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
-          "Gusset bracket base thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
-          "Gusset bracket side-rib thickness (8.263 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket vertical-leg thickness (30.5 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket base thickness (30.5 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket side-rib thickness (8.26 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
           "Interior construction of the legs (solid vs hollow/pocketed behind the leg faces) is not determined by the orthographic views (no section) \u2014 modeled solid at the drawn envelope thickness; confirm before VERIFIED.",
           "Tapped-hole depth not dimensioned (M6 callouts give no depth); bores modeled at major diameter through their local member for envelope/projection \u2014 confirm thread depth before VERIFIED.",
           "9 top-face hole(s) in the vertical leg are positioned on the plan but their depth along the leg is not dimensioned \u2014 not cut; confirm depth before VERIFIED."
@@ -37,9 +37,9 @@
         "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Gusset bracket vertical-leg thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
-          "Gusset bracket base thickness (30.508 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
-          "Gusset bracket side-rib thickness (8.263 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket vertical-leg thickness (30.5 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket base thickness (30.5 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
+          "Gusset bracket side-rib thickness (8.26 mm from calibrated drawn profile) is not dimensioned on the sheet \u2014 confirm before VERIFIED.",
           "Interior construction of the legs (solid vs hollow/pocketed behind the leg faces) is not determined by the orthographic views (no section) \u2014 modeled solid at the drawn envelope thickness; confirm before VERIFIED.",
           "Tapped-hole depth not dimensioned (M6 callouts give no depth); bores modeled at major diameter through their local member for envelope/projection \u2014 confirm thread depth before VERIFIED.",
           "9 top-face hole(s) in the vertical leg are positioned on the plan but their depth along the leg is not dimensioned \u2014 not cut; confirm depth before VERIFIED."
@@ -53,18 +53,22 @@
       "part_type": "bracket (slim right-angle bracket, AB90CV/M)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "One clarification needed \u2014 what is the depth of the Counterbored slot modeled 6.742\u00d732.156 mm through with counterbore width 13.519 mm from nested geometry (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
+          "2 interior edge segment(s) (16.3 mm) in top leg view not assigned to modeled holes/slots \u2014 confirm unmodeled feature geometry.",
+          "Counterbored slot callout present \u2014 slot counterbore diameter/depth not modeled.",
+          "Counterbored slot modeled 6.738\u00d732.138 mm through with counterbore width 13.511 mm from nested geometry \u2014 counterbore depth not determined by callout or companion elevation; confirm depth before VERIFIED."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
+        "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "One clarification needed \u2014 what is the depth of the Counterbored slot modeled 6.742\u00d732.156 mm through with counterbore width 13.519 mm from nested geometry (counterbore depth not determined by callout or companion elevation)? VERIFIED is blocked until this depth is confirmed."
+          "2 interior edge segment(s) (16.3 mm) in top leg view not assigned to modeled holes/slots \u2014 confirm unmodeled feature geometry.",
+          "Counterbored slot callout present \u2014 slot counterbore diameter/depth not modeled.",
+          "Counterbored slot modeled 6.738\u00d732.138 mm through with counterbore width 13.511 mm from nested geometry \u2014 counterbore depth not determined by callout or companion elevation; confirm depth before VERIFIED."
         ]
       }
     },
@@ -74,20 +78,15 @@
       "format": "vector_pdf",
       "part_type": "plate (MT-series base plate, MT401/M)",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
+        "verdict": "VERIFIED",
         "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Units assumed mm \u2014 confirm? (mm evidence 4.9 vs in 1.6; engineer confirmation required for VERIFIED.)"
-        ]
+        "missing": []
       },
       "confirmed": {
         "verdict": "VERIFIED",
         "check_a": "PASS",
         "unclassified": 0,
-        "confirmations": [
-          "units"
-        ],
         "missing": []
       }
     },
@@ -243,8 +242,7 @@
           "8 clamp-screw position(s) are dimensioned (columns \u00b19.804 mm, pitch 9.525 mm) but clamp-screw hole/counterbore diameters and depths are not dimensioned (screw callout only) \u2014 holes not cut; confirm before VERIFIED.",
           "End chamfers are drawn but not dimensioned \u2014 not modeled; confirm before VERIFIED.",
           "Full-length slits separate the body into two clamp halves held by the clamp screws \u2014 confirm two-piece construction before VERIFIED.",
-          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED.",
-          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+          "One clarification needed \u2014 what is the thread depth/axial extent (or THRU) of '8X #4-40 x 0.375\" SCREW' (thread callout; thread major/pitch is dimensioned and its tap/minor depiction may be modeled, but no depth is dimensioned or modeled within \u00b10.1 mm)? VERIFIED is blocked until this is confirmed; no depth/size has been guessed."
         ]
       },
       "confirmed": {
@@ -256,8 +254,7 @@
           "8 clamp-screw position(s) are dimensioned (columns \u00b19.804 mm, pitch 9.525 mm) but clamp-screw hole/counterbore diameters and depths are not dimensioned (screw callout only) \u2014 holes not cut; confirm before VERIFIED.",
           "End chamfers are drawn but not dimensioned \u2014 not modeled; confirm before VERIFIED.",
           "Full-length slits separate the body into two clamp halves held by the clamp screws \u2014 confirm two-piece construction before VERIFIED.",
-          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED.",
-          "Bound dimension '8X #4-40 x 0.375\" SCREW' (thread_callout, thread callout) is not modeled within \u00b10.1 mm \u2014 confirm/model this feature before VERIFIED."
+          "One clarification needed \u2014 what is the thread depth/axial extent (or THRU) of '8X #4-40 x 0.375\" SCREW' (thread callout; thread major/pitch is dimensioned and its tap/minor depiction may be modeled, but no depth is dimensioned or modeled within \u00b10.1 mm)? VERIFIED is blocked until this is confirmed; no depth/size has been guessed."
         ]
       }
     },
@@ -267,20 +264,15 @@
       "format": "vector_pdf",
       "part_type": "shaft_collar",
       "auto": {
-        "verdict": "NEEDS CLARIFICATION",
+        "verdict": "VERIFIED",
         "check_a": "PASS",
         "unclassified": 0,
-        "missing": [
-          "Units assumed mm \u2014 confirm? (only weak evidence (mm score 3.6); engineer confirmation required for VERIFIED.)"
-        ]
+        "missing": []
       },
       "confirmed": {
         "verdict": "VERIFIED",
         "check_a": "PASS",
         "unclassified": 0,
-        "confirmations": [
-          "units"
-        ],
         "missing": []
       }
     },
@@ -374,19 +366,25 @@
         "check_a": "PASS",
         "unclassified": 0,
         "missing": [
-          "Units assumed mm \u2014 confirm? (mm evidence 7.8 vs in 2; engineer confirmation required for VERIFIED.)",
-          "One clarification needed \u2014 what is the depth of the 4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm (counterbore depth not determined by callout or companion elevation), and what is the face and depth of the 2\u00d7 #4-40 cross-hole(s) (side-view companion circles at (4.43035, 10.0453) mm, (4.43035, 32.7024) mm; thread #4-40 depiction, major \u00d82.8448 mm; cross-hole face/depth not determined by the generic plate builder)? The bound callout(s) '#4-40 LOCKING SET SCREW' (thread_callout, thread callout); '0.050in' (explicit_unit_dimension, 1.27 mm); '[1.3mm] HEX' (hex_callout, 1.3 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
+          "4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm \u2014 counterbore depth not determined by callout or companion elevation; confirm depth before VERIFIED.",
+          "Concentric circle(s) \u00d826.266, \u00d826.771 mm around hole \u00d822.895 mm at (20.3, 20.306) mm indicate a counterbore/step whose depth is not determined \u2014 confirm before VERIFIED.",
+          "Thread #4-40 not modeled as a thread form: section elevation determines a \u00d82.21 mm bore segment 3.567 mm deep from the right section face around the modeled hole \u2014 confirm thread form and face side before VERIFIED.",
+          "Thread M4x0.7 not modeled: no modeled hole/bore at the thread major/tap diameter \u2014 confirm threaded feature location and depth before VERIFIED.",
+          "side view companion circle(s) \u00d82.841, \u00d83.351 mm at (4.42888, 8.9635) mm not assigned \u2014 thread #4-40 depiction (major \u00d82.8448 mm); cross-hole face/depth not determined by the generic plate builder.",
+          "side view companion circle(s) \u00d82.841, \u00d83.353 mm at (4.42888, 31.6131) mm not assigned \u2014 thread #4-40 depiction (major \u00d82.8448 mm); cross-hole face/depth not determined by the generic plate builder."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
         "unclassified": 0,
-        "confirmations": [
-          "units"
-        ],
         "missing": [
-          "One clarification needed \u2014 what is the depth of the 4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm (counterbore depth not determined by callout or companion elevation), and what is the face and depth of the 2\u00d7 #4-40 cross-hole(s) (side-view companion circles at (4.43035, 10.0453) mm, (4.43035, 32.7024) mm; thread #4-40 depiction, major \u00d82.8448 mm; cross-hole face/depth not determined by the generic plate builder)? The bound callout(s) '#4-40 LOCKING SET SCREW' (thread_callout, thread callout); '0.050in' (explicit_unit_dimension, 1.27 mm); '[1.3mm] HEX' (hex_callout, 1.3 mm) are likewise not modeled within \u00b10.1 mm \u2014 please confirm they dimension the feature(s) above and not a separate feature. VERIFIED is blocked until this depth is confirmed."
+          "4 identical counterbore(s) \u00d86.5 mm around hole \u00d86 mm \u2014 counterbore depth not determined by callout or companion elevation; confirm depth before VERIFIED.",
+          "Concentric circle(s) \u00d826.266, \u00d826.771 mm around hole \u00d822.895 mm at (20.3, 20.306) mm indicate a counterbore/step whose depth is not determined \u2014 confirm before VERIFIED.",
+          "Thread #4-40 not modeled as a thread form: section elevation determines a \u00d82.21 mm bore segment 3.567 mm deep from the right section face around the modeled hole \u2014 confirm thread form and face side before VERIFIED.",
+          "Thread M4x0.7 not modeled: no modeled hole/bore at the thread major/tap diameter \u2014 confirm threaded feature location and depth before VERIFIED.",
+          "side view companion circle(s) \u00d82.841, \u00d83.351 mm at (4.42888, 8.9635) mm not assigned \u2014 thread #4-40 depiction (major \u00d82.8448 mm); cross-hole face/depth not determined by the generic plate builder.",
+          "side view companion circle(s) \u00d82.841, \u00d83.353 mm at (4.42888, 31.6131) mm not assigned \u2014 thread #4-40 depiction (major \u00d82.8448 mm); cross-hole face/depth not determined by the generic plate builder."
         ]
       }
     },

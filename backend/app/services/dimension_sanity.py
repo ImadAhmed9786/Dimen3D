@@ -104,6 +104,14 @@ _COUNT_FRAGMENTS = ("count", "qty", "quantity")
 
 def _is_dimension_like(key: str) -> bool:
     k = key.lower()
+    if k.endswith(("_start", "_end", "_start_mm", "_end_mm")) \
+            or k in ("start_mm", "end_mm"):
+        # Axial/interval endpoints are coordinates along an axis
+        # (e.g. hex_prism axial_start_mm=0 at the part face), not
+        # lengths: zero and negative are legitimate.  Non-finite /
+        # implausibly huge values are still flagged in
+        # _suspect_reason before this check matters.
+        return False
     if k in _COORD_KEYS or k.endswith(("_x", "_y", "_z")):
         # Coordinates may be zero/negative; boss_offset_y is the one
         # schema exception and is handled via _STRICT_KEYS.

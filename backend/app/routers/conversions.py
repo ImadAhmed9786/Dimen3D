@@ -377,7 +377,157 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
     db.refresh(c)
 
 
+def _persist_cad_failure(
+    c: Conversion,
+    db: Session,
+    exc: Exception,
+    spec_dict: Optional[dict] = None,
+) -> None:
+    """Phase 15 crash-proofing: a CAD/kernel exception is a verdict,
+    never an HTTP 500.
+
+    NEEDS CLARIFICATION when drawing information is outstanding
+    (missing_info / unclassified annotations / suspect dims /
+    unselected variant or part — geometry is possible, the builder
+    could not complete it with what is known); FAILED only when
+    information is complete and the specified geometry could not be
+    built at all. Either way export is blocked: no B-Rep is saved
+    and the verdict is not VERIFIED."""
+    try:
+        analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+    except Exception:
+        analysis_data = {}
+    mv_data = analysis_data.get("multiview", {}) or {}
+    missing: list[str] = []
+    for src in (mv_data.get("missing_info"), analysis_data.get("missing_info")):
+        for m in src or []:
+            if m not in missing:
+                missing.append(str(m))
+    unclassified = analysis_data.get("unclassified_callouts") or []
+    if unclassified and not any("unclassified annotation" in m for m in missing):
+        sample = ", ".join(
+            f"'{u.get('text')}'" for u in unclassified[:5]
+            if isinstance(u, dict))
+        missing.append(
+            f"{len(unclassified)} unclassified annotation(s) require "
+            f"engineer review: {sample}.")
+    info_outstanding = bool(
+        missing
+        or analysis_data.get("suspect_dimensions")
+        or (analysis_data.get("parametric")
+            and not analysis_data.get("selected_variant"))
+        or (analysis_data.get("multipart")
+            and not analysis_data.get("selected_part"))
+    )
+    err = f"{type(exc).__name__}: {exc}"
+    verdict = "NEEDS CLARIFICATION" if info_outstanding else "FAILED"
+    if info_outstanding:
+        question = (
+            f"CAD reconstruction could not complete ({err}) with "
+            f"drawing information outstanding — resolve the missing "
+            f"information and rebuild; no solid was fabricated and "
+            f"export is blocked.")
+        if question not in missing:
+            missing.append(question)
+    report = {
+        "verification_status": verdict,
+        "accuracy_status": ("INSUFFICIENT_INFO" if info_outstanding
+                            else "NEEDS_CORRECTION"),
+        "is_valid_solid": False,
+        "confidence_score": 0.1,
+        "evidence_level": "Low",
+        "confidence_note": "CAD reconstruction raised an exception; "
+                           "no solid exists. Rely on verification_status.",
+        "missing_information": missing,
+        "discrepancies": [
+            f"CAD reconstruction failed ({err}); verdict {verdict} "
+            + ("because drawing information is outstanding."
+               if info_outstanding else
+               "with complete information — the specified geometry "
+               "could not be built.")],
+        "checks": {},
+        "dimensional_checks": [],
+        "failed_features": [{
+            "id": "cad_reconstruction", "name": "CAD reconstruction",
+            "type": "kernel", "error": err}],
+        "fallback_flags": [],
+        "unconsumed_callouts": [],
+        "orphan_features": [],
+        "non_geometric_callouts":
+            analysis_data.get("non_geometric_callouts") or [],
+        "unclassified_callouts": unclassified,
+        "warnings": mv_data.get("warnings", []),
+        "inconsistencies": mv_data.get("inconsistencies", []),
+        "assumptions": [],
+        "error_taxonomy": [{
+            "category": "CAD_KERNEL_FAILURE", "severity": "critical",
+            "message": f"CAD reconstruction raised {err}."}],
+        "feature_verification": None,
+        "verified_blockers": ["cad_reconstruction_failed"],
+        "geometric_edge_metrics": {},
+        "iteration_history": [],
+        "solid_properties": {"is_valid_solid": False, "solid_count": 0,
+                             "volume_mm3": 0.0},
+        "verification_image_url": None,
+        "cad_error": err,
+    }
+    cad_result = {
+        "kernel": "build123d / OpenCASCADE (OCP)",
+        "properties": {
+            "is_valid_solid": False, "solid_count": 0,
+            "volume_mm3": 0.0,
+            "bounding_box": {"size_x": 0.0, "size_y": 0.0, "size_z": 0.0},
+        },
+        "mesh": {"vertices": [], "faces": [], "edges": []},
+        "feature_tree": [{
+            "id": "cad_reconstruction", "name": "CAD reconstruction",
+            "type": "kernel", "status": "failed", "error": err}],
+    }
+    if spec_dict is not None:
+        try:
+            c.parameters_json = json.dumps(spec_dict)
+        except Exception:
+            pass
+    c.cad_result_json = json.dumps(cad_result)
+    c.report_json = json.dumps(report)
+    c.is_solid_valid = False
+    c.confidence_score = 0.1
+    from app.services.export_engine import delete_verified_brep
+    delete_verified_brep(c.id)
+    c.status = ("awaiting_verification" if info_outstanding else "failed")
+    c.error_message = (
+        f"CAD reconstruction failed ({err}); verdict {verdict} — "
+        f"export blocked.")
+    db.commit()
+    db.refresh(c)
+
+
 def _run_reconstruct(
+    c: Conversion,
+    spec: ParametricModelSpec,
+    db: Session,
+    extra_assumptions: Optional[list[str]] = None,
+    ai_bundle: Optional[dict] = None,
+) -> None:
+    """Crash-proof wrapper: any CAD/kernel/validation exception maps
+    to a NEEDS CLARIFICATION / FAILED verdict report (Phase 15),
+    never propagates as an HTTP 500."""
+    try:
+        _run_reconstruct_inner(c, spec, db,
+                               extra_assumptions=extra_assumptions,
+                               ai_bundle=ai_bundle)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("CAD reconstruction failed for %s", c.id)
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _persist_cad_failure(c, db, exc, spec_dict=spec.model_dump())
+
+
+def _run_reconstruct_inner(
     c: Conversion,
     spec: ParametricModelSpec,
     db: Session,
@@ -1229,6 +1379,7 @@ def reconstruct_3d_model(
     c.status = "reconstructing"
     c.error_message = None
     db.commit()
+    raw_params: dict = {}
 
     try:
         # Phase 9 Step 1: implausible extracted dims -> NEEDS CLARIFICATION
@@ -1259,12 +1410,21 @@ def reconstruct_3d_model(
         _run_reconstruct(c, spec, db)
         return _to_detail(c)
 
+    except HTTPException:
+        raise
     except Exception as exc:
+        # Phase 15: parameter/sanitize/kernel failure is a verdict
+        # (NEEDS CLARIFICATION with info outstanding, else FAILED),
+        # never an HTTP 500.
         logger.exception("CAD reconstruction failed for %s", conversion_id)
-        c.status = "failed"
-        c.error_message = str(exc)
-        db.commit()
-        raise HTTPException(status_code=500, detail=f"CAD reconstruction failed: {exc}")
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        _persist_cad_failure(
+            c, db, exc,
+            spec_dict=raw_params if isinstance(raw_params, dict) else None)
+        return _to_detail(c)
 
 
 def _load_spec_or_400(c: Conversion) -> ParametricModelSpec:
@@ -1793,7 +1953,20 @@ def confirm_clarifications(
     db.commit()
 
     if payload.get("rebuild_solid", True) and params:
-        _run_reconstruct(c, ParametricModelSpec(**params), db)
+        try:
+            _spec = ParametricModelSpec(**params)
+        except Exception as exc:
+            # Phase 15: invalid confirmed parameters are a verdict,
+            # never an HTTP 500.
+            logger.exception("Confirm rebuild failed for %s", conversion_id)
+            _persist_cad_failure(c, db, exc, spec_dict=params)
+            rep = json.loads(c.report_json) if c.report_json else {}
+            rep["engineer_confirmed"] = confirmed_log
+            c.report_json = json.dumps(rep)
+            db.commit()
+            db.refresh(c)
+            return _to_detail(c)
+        _run_reconstruct(c, _spec, db)
         # Attach engineer_confirmed entries into report traceability
         rep = json.loads(c.report_json) if c.report_json else {}
         rep["engineer_confirmed"] = confirmed_log

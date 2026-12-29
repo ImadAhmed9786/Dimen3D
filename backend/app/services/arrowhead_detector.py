@@ -252,3 +252,66 @@ def detect_tick_terminators(thin_segs: Sequence[Tuple[float, float, float, float
             "kind": "tick",
         })
     return out
+
+
+def classify_arrow_pair(a: Dict[str, Any], b: Dict[str, Any],
+                        min_span_pt: float = 5.0,
+                        max_span_pt: float = 120.0,
+                        max_perp_pt: float = 2.5) -> Optional[Dict[str, Any]]:
+    """Classify two arrowheads as a dimension span, or reject (None).
+
+    Generic drafting geometry, mirroring the main dimension parser:
+    - both arrow directions must align with the tip-to-tip axis
+      (near-exact for diagonal spans; checking only one side pairs a
+      leader arrow with any opposing arrow whose tip happens to lie
+      along the leader shaft);
+    - outward pairs (arrows inside the span, pointing at the extension
+      lines) are dimension spans at any accepted length;
+    - inward pairs (arrows outside the extension lines, pointing in)
+      are only plausible when the span is too small to hold internal
+      arrows plus a label.  A long inward pair is two leader arrows
+      pointing at features on opposite sides of a view (e.g. diameter /
+      pitch-circle leaders whose shafts are collinear through the
+      centre) -- pairing them invents a dimension that is not on the
+      sheet.  H/V inward spans are capped like the main parser (65 pt;
+      longer needs extension-line evidence this classifier does not
+      have); diagonal inward spans are capped tighter, since diagonal
+      dimensions are drawn with internal arrows except for very small
+      spans.
+    """
+    da, db = a.get("dir") or (0, 0), b.get("dir") or (0, 0)
+    if not (da[0] or da[1]) or not (db[0] or db[1]):
+        return None
+    if da[0] * db[0] + da[1] * db[1] > -0.85:
+        return None  # not opposing
+    tx, ty = b["tip"][0] - a["tip"][0], b["tip"][1] - a["tip"][1]
+    span = math.hypot(tx, ty)
+    if span < min_span_pt or span > max_span_pt:
+        return None
+    ux, uy = tx / span, ty / span
+    align_a = ux * da[0] + uy * da[1]
+    align_b = ux * db[0] + uy * db[1]
+    # H/V only within ~7 degrees of an axis; a 15-20 degree span is a
+    # diagonal dimension/leader, not a horizontal one.
+    axis = "H" if abs(uy) <= 0.12 else ("V" if abs(ux) <= 0.12 else "D")
+    min_align = 0.97 if axis == "D" else 0.90
+    if abs(align_a) < min_align or abs(align_b) < min_align:
+        return None
+    if abs(-da[1] * tx + da[0] * ty) > max_perp_pt:
+        return None  # tips not collinear with the arrow shafts
+    if align_a < 0 and align_b > 0:
+        kind = "outward_dimension"
+    elif align_a > 0 and align_b < 0:
+        mean_len = 0.5 * (float(a.get("len_pt") or 0.0)
+                          + float(b.get("len_pt") or 0.0))
+        if axis == "D":
+            cap = max(36.0, 5.0 * mean_len)
+        else:
+            cap = max(65.0, 6.0 * mean_len)
+        if span > cap:
+            return None  # leader-arrow pair, not a dimension span
+        kind = "inward_dimension"
+    else:
+        return None
+    return {"kind": kind, "axis": axis, "measured_span_pt": round(span, 3),
+            "align_a": round(align_a, 4), "align_b": round(align_b, 4)}

@@ -329,31 +329,173 @@ def extract_section_profile(
     if len(px_bands) < 3 or max_ro_px < 8.0:
         return None
 
-    # Gather explicit diameter & linear dimensions cleanly in mm
+    # Gather explicit diameter & linear dimensions cleanly in mm.
+    # Diameter evidence also arrives as word descriptors in raw_text
+    # (spec-table/title values: '54mm OD', 'Outer Diameter (OD)
+    # 54 mm', '30mm bore') on letter-dim catalog sheets with no Ø
+    # dims; clearance/MAX diameters and quantity hole patterns are
+    # never outer-diameter evidence.
+    import re as _re
+
+    def _is_diameter_dim(d: Dict[str, Any]) -> bool:
+        if d.get("kind") in ("diameter", "circle_diameter",
+                             "diameter_dimension"):
+            return True
+        raw = str(d.get("raw_text") or d.get("label") or "")
+        if _re.search(r"\bclearance\b|\bmax\b|\d+\s*[x×]", raw,
+                      _re.IGNORECASE):
+            return False
+        return bool(_re.search(
+            r"[Ø⌀∅φϕ]\s*\d|\bOD\b|\bouter\s+diameter\b"
+            r"|\bbore(?:\s+diameter)?\b(?!\s+depth)|\bdiameter\b",
+            raw, _re.IGNORECASE))
+
+    def _identifier_like(d: Dict[str, Any]) -> bool:
+        """ZIP/phone/UPC/part-number tokens and decimal-shift
+        misparses are not dimensions and must never lock or seed
+        section scale (a footer ZIP once scaled a collar to 1.7 m).
+        """
+        raw = str(d.get("raw_text") or "").strip()
+        if _re.fullmatch(r"0\d{3,}", raw) or _re.fullmatch(r"\d{6,}", raw):
+            return True
+        m = _re.fullmatch(r"(\d+(?:\.\d+)?)\s*(?:mm|in\.?|\")?", raw,
+                          _re.IGNORECASE)
+        if m:
+            raw_v = float(m.group(1))
+            val = float(d.get("value") or 0.0)
+            if raw_v > 0 and val > 0:
+                ratio = val / raw_v
+                # Decimal point dropped/shifted by OCR-text parsing:
+                # value is 100x/1000x the printed number.
+                if ratio >= 99.0 and abs(
+                        ratio - round(ratio, -int(round(
+                            __import__("math").log10(ratio))))) \
+                        <= 0.02 * ratio:
+                    return True
+        return False
+
     exp_diams = sorted({
         float(d["value"]) * (25.4 if d.get("unit") == "in" else 1.0)
         for d in explicit_dims
-        if d.get("kind") == "diameter" and float(d.get("confidence", 0.8)) >= 0.50 and 1.0 <= float(d.get("value", 0)) <= 5000.0
+        if _is_diameter_dim(d) and not _identifier_like(d) and float(d.get("confidence", 0.8)) >= 0.50 and 1.0 <= float(d.get("value", 0)) <= 5000.0
     })
     exp_linear = sorted({
         float(d["value"]) * (25.4 if d.get("unit") == "in" else 1.0)
         for d in explicit_dims
-        if d.get("unit") != "deg" and d.get("kind") != "diameter" and float(d.get("confidence", 0.8)) >= 0.50 and 2.0 <= float(d.get("value", 0)) <= 5000.0
+        if d.get("unit") != "deg" and not _is_diameter_dim(d) and not _identifier_like(d) and float(d.get("confidence", 0.8)) >= 0.50 and 2.0 <= float(d.get("value", 0)) <= 5000.0
     })
+    # Corroborated linear values: repeated on the sheet (title +
+    # spec table) or carrying an explicit unit suffix. Only these
+    # may seed an unverified fallback scale.
+    _lin_counts: Dict[float, int] = {}
+    for d in explicit_dims:
+        if d.get("unit") == "deg" or _is_diameter_dim(d) \
+                or _identifier_like(d):
+            continue
+        try:
+            _v = round(float(d["value"])
+                       * (25.4 if d.get("unit") == "in" else 1.0), 3)
+        except (TypeError, ValueError, KeyError):
+            continue
+        if 2.0 <= _v <= 5000.0:
+            _lin_counts[_v] = _lin_counts.get(_v, 0) + 1
+    _corroborated_linear = sorted(
+        v for v, n in _lin_counts.items() if n >= 2)
 
-    # Calibrate mm/px from explicit diameter (most reliable on revolved section!) or passed scale
+    # Calibrate mm/px from explicit diameter (most reliable on
+    # revolved section!), a corroborated diameter/axial pair, a
+    # passed calibrated scale, or a unique aspect-consistent
+    # linear pair. Never guess: ambiguous pairings stay unverified
+    # with the precise missing-dimension question below.
     scale_verified = False
+    scale_basis = None
     mm_per_px = scale_mm_per_px
+    _aspect_px = span_px / float(2.0 * max_ro_px) if max_ro_px > 0 else 0.0
     if exp_diams and max_ro_px > 10.0:
-        mm_per_px = max(exp_diams) / (2.0 * max_ro_px)
+        # Prefer a diameter corroborated by an axial linear dim:
+        # axial/diameter must match the measured span/diameter
+        # aspect. A lone bore Ø with a far larger axial extent
+        # cannot corroborate and must not lock scale as the OD.
+        _corroborated = []
+        for _dia in exp_diams:
+            for _ax in exp_linear:
+                if _ax <= 0 or _dia <= 0:
+                    continue
+                _resid = abs(_ax / _dia - _aspect_px) / _aspect_px \
+                    if _aspect_px > 0 else 1.0
+                if _resid <= 0.05:
+                    _corroborated.append((_resid, _dia, _ax))
+        _corroborated.sort()
+        # Pixel-band aspect is coarse (hatch-mask dilation), so the
+        # aspect only SELECTS among diameter candidates: the winner
+        # must beat every rival diameter's best residual by >=2x.
+        # Scale itself comes from the selected diameter exactly.
+        _best_by_dia = {}
+        for _r, _d, _a in _corroborated:
+            _best_by_dia.setdefault(round(_d, 3), _r)
+        _ranked = sorted(_best_by_dia.items(), key=lambda kv: kv[1])
+        if _ranked and (len(_ranked) == 1
+                        or _ranked[1][1] >= 2.0 * max(_ranked[0][1], 1e-9)):
+            _dia = _ranked[0][0]
+            mm_per_px = _dia / (2.0 * max_ro_px)
+            scale_verified = True
+            scale_basis = "corroborated_diameter_axial_pair"
+        elif mm_per_px is not None and mm_per_px > 0:
+            # Passed calibrated scale stands; diameter list may be
+            # bore-only and must not override it.
+            scale_verified = True
+            scale_basis = "passed_calibrated_scale"
+        else:
+            mm_per_px = max(exp_diams) / (2.0 * max_ro_px)
+            scale_verified = True
+            scale_basis = "explicit_outer_diameter"
+    elif mm_per_px is not None and mm_per_px > 0:
+        # A scale passed by the caller is calibrated upstream
+        # (bound-dim spans / dual consensus); it locks the section.
         scale_verified = True
-    elif mm_per_px is None and exp_linear:
-        # Conservative match: pick largest linear dim not exceeding 2.5x implied aspect ratio
-        mm_per_px = max(exp_linear) / float(max(span_px, 2.0 * max_ro_px))
-        scale_verified = False
+        scale_basis = "passed_calibrated_scale"
+    elif exp_linear and _aspect_px > 0:
+        # Aspect lock from linear dims alone: a unique (axial,
+        # diameter) pair whose ratio matches the measured aspect
+        # within 5%, beating every rival
+        # diameter by >=2x residual. Downstream bound-dim
+        # reconciliation still verifies modeled extents at +-0.1mm.
+        _pairs = []
+        for _dia in exp_linear:
+            for _ax in exp_linear:
+                if _ax >= _dia or _ax <= 0:
+                    continue
+                _resid = abs(_ax / _dia - _aspect_px) / _aspect_px
+                if _resid <= 0.05:
+                    _pairs.append((_resid, _dia, _ax))
+        _pairs.sort()
+        _best_pair_by_dia = {}
+        for _r, _d, _a in _pairs:
+            _best_pair_by_dia.setdefault(round(_d, 3), _r)
+        _ranked_pairs = sorted(_best_pair_by_dia.items(),
+                               key=lambda kv: kv[1])
+        if _ranked_pairs and (
+                len(_ranked_pairs) == 1
+                or _ranked_pairs[1][1]
+                >= 2.0 * max(_ranked_pairs[0][1], 1e-9)):
+            mm_per_px = _ranked_pairs[0][0] / (2.0 * max_ro_px)
+            scale_verified = True
+            scale_basis = "aspect_consistent_linear_pair"
+        else:
+            # Conservative fallback (unverified): largest
+            # CORROBORATED linear dim (repeated title/table value)
+            # against the larger measured extent; a lone large
+            # token is identifier/prose noise, never a scale seed.
+            _seed = max(_corroborated_linear) \
+                if _corroborated_linear else max(exp_linear)
+            mm_per_px = _seed / float(
+                max(span_px, 2.0 * max_ro_px))
+            scale_verified = False
+            scale_basis = "unverified_largest_linear"
     elif mm_per_px is None:
         mm_per_px = 1.0
         scale_verified = False
+        scale_basis = "unverified_unit_scale"
 
     # Convert to mm & snap radii cleanly to explicit Ø callouts when within 8%
     snapped_steps: List[Tuple[float, float, float, float]] = []
@@ -399,6 +541,7 @@ def extract_section_profile(
         "symmetry_score": sym_score,
         "scale_mm_per_px": round(float(mm_per_px), 5),
         "scale_verified": scale_verified,
+        "scale_basis": scale_basis,
         "total_length_mm": total_len,
         "outer_diameter_mm": round(max(s["r_out"] * 2.0 for s in segments), 2),
         "inner_diameter_mm": round(max((s["r_in"] * 2.0 for s in segments if s["r_in"] > 0), default=0.0), 2),
@@ -501,6 +644,32 @@ def correlate_orthographic_extents(
             # Keep the largest / highest-priority region per view_type so small extra regions never overwrite the principal section!
             if vt not in by_type or (float(b["w"]) * float(b["h"])) > (float(by_type[vt]["w"]) * float(by_type[vt]["h"])):
                 by_type[vt] = b
+
+    # A bounds box that contains every other view and dwarfs them is
+    # a page/layout region mislabeled as a view (catalog spec sheet:
+    # 'front' = whole page). Its aspect ratio is the page's, not the
+    # part's, and must never drive proportion inference (mounting
+    # foot/rib invention) or ortho correlation.
+    if len(by_type) >= 3:
+        _areas = {k: float(b["w"]) * float(b["h"])
+                  for k, b in by_type.items()}
+        _biggest = max(_areas, key=lambda k: _areas[k])
+        _bb = by_type[_biggest]
+        _others = [b for k, b in by_type.items() if k != _biggest]
+
+        def _contains(outer: Dict[str, Any],
+                      inner: Dict[str, Any]) -> bool:
+            cx = float(inner.get("x", 0)) + 0.5 * float(inner["w"])
+            cy = float(inner.get("y", 0)) + 0.5 * float(inner["h"])
+            return float(outer.get("x", 0)) <= cx <= \
+                float(outer.get("x", 0)) + float(outer["w"]) and \
+                float(outer.get("y", 0)) <= cy <= \
+                float(outer.get("y", 0)) + float(outer["h"])
+
+        if _others and all(_contains(_bb, o) for o in _others) \
+                and _areas[_biggest] >= 6.0 * max(
+                    float(o["w"]) * float(o["h"]) for o in _others):
+            del by_type[_biggest]
 
     discrepancies: List[str] = []
     if "front" in by_type and "top" in by_type:

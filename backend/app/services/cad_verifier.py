@@ -291,28 +291,39 @@ def check_explicit_dimensions(
 
 
 def _project_silhouette_mask(verts: np.ndarray, idxs: np.ndarray, ax_u: int, ax_v: int, size: int = 240) -> np.ndarray:
-    """Rasterize true orthographic 2D projection mask of the 3D solid (no perspective distortion!)."""
+    """Rasterize true orthographic 2D projection mask of the 3D solid (no perspective distortion!).
+
+    Rendered at 2x and area-downscaled: rounding triangle vertices to
+    whole pixels at canvas size inflates thin features by ~1 px per
+    face (a 9.5 px sheet strip rasterized 11 px wide), capping IoU
+    against a stroke-centerline drawing mask below threshold for a
+    correct solid. Supersampling keeps the same geometry/thresholds.
+    """
     import cv2
 
     mask = np.zeros((size, size), dtype=np.uint8)
     if verts.size == 0 or idxs.size == 0:
         return mask
+    ss = 2
+    big = size * ss
     u = verts[:, ax_u]
     v = verts[:, ax_v]
     umin, umax = float(u.min()), float(u.max())
     vmin, vmax = float(v.min()), float(v.max())
     span = max(umax - umin, vmax - vmin, 1e-3)
-    pad = size * 0.06
-    scale = (size - 2.0 * pad) / span
-    ox = (size - (umax - umin) * scale) / 2.0
-    oy = (size - (vmax - vmin) * scale) / 2.0
+    pad = big * 0.06
+    scale = (big - 2.0 * pad) / span
+    ox = (big - (umax - umin) * scale) / 2.0
+    oy = (big - (vmax - vmin) * scale) / 2.0
 
     pu = np.round((u - umin) * scale + ox).astype(np.int32)
     pv = np.round((vmax - v) * scale + oy).astype(np.int32)
     pts = np.stack([pu, pv], axis=1)
+    big_mask = np.zeros((big, big), dtype=np.uint8)
     for tri in idxs:
-        cv2.fillConvexPoly(mask, pts[tri], 255)
-    return mask
+        cv2.fillConvexPoly(big_mask, pts[tri], 255)
+    small = cv2.resize(big_mask, (size, size), interpolation=cv2.INTER_AREA)
+    return np.where(small >= 128, 255, 0).astype(np.uint8)
 
 
 def compute_contour_comparison(
@@ -592,12 +603,285 @@ def map_verification_status(
     return "PARTIALLY VERIFIED"
 
 
+def _face_union_drawing_mask(
+    img: np.ndarray,
+    view_bounds: Dict[str, Any],
+) -> Optional[Tuple[np.ndarray, int, int, Dict[str, Any]]]:
+    """Silhouette mask as the union of enclosed white faces in an
+    expanded view crop, excluding dimension-furniture faces.
+
+    The outer-contour fill used by the primary mask includes every
+    face enclosed by dimension/extension lines (ball-bracket top
+    view: three furniture faces left of the plate diagonal, IoU
+    capped at 0.52) and is stretched by cutting-plane/leader lines
+    that extend past the part (heatsink front: section line makes
+    the mask 640 px tall for a 488 px part).  Face-union evidence:
+    expand the crop 25% (segmenter bounds can truncate the view),
+    take enclosed faces whose centroid/bbox belong to the original
+    bounds, drop faces bounded by dimension lines -- identified by
+    >= 2 arrowheads (elongated thick-ink blobs) on their boundary,
+    which material faces do not carry -- plus their sub-faces,
+    punch compact circular void faces with no nested feature face
+    (holes/bores; a boss face nesting a further ring is material),
+    add thick ink bars that have no interior face (heatsink fins
+    solid after closing), and trim edge rows/cols of tiny fill
+    (section/leader tails).  Same IoU/aspect thresholds apply.
+    """
+    import cv2
+
+    bx0 = float(view_bounds["x"]); by0 = float(view_bounds["y"])
+    bw0 = float(view_bounds["w"]); bh0 = float(view_bounds["h"])
+    ih, iw = img.shape[:2]
+    x0 = max(0, int(bx0 - 0.25 * bw0)); y0 = max(0, int(by0 - 0.25 * bh0))
+    x1 = min(iw, int(bx0 + 1.25 * bw0)); y1 = min(ih, int(by0 + 1.25 * bh0))
+    roi = img[y0:y1, x0:x1]
+    if roi.size == 0 or min(roi.shape[:2]) < 20:
+        return None
+    if float(np.mean(roi)) < 110:
+        roi = cv2.bitwise_not(roi)
+    _, th = cv2.threshold(
+        cv2.GaussianBlur(roi, (3, 3), 0), 0, 255,
+        cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+    closed = cv2.morphologyEx(
+        th, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8), iterations=2)
+    cnts, hier = cv2.findContours(
+        closed, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
+    if not cnts or hier is None:
+        return None
+    height, width = roi.shape[:2]
+    faces: List[int] = []
+    centroids: Dict[int, Tuple[float, float]] = {}
+    for i in range(len(cnts)):
+        if int(hier[0][i][3]) == -1:
+            continue
+        if float(cv2.contourArea(cnts[i])) < 60:
+            continue
+        x, y, w, h = cv2.boundingRect(cnts[i])
+        if x <= 1 or y <= 1 or x + w >= width - 1 or y + h >= height - 1:
+            continue
+        mom = cv2.moments(cnts[i])
+        if mom["m00"] == 0:
+            continue
+        cx = mom["m10"] / mom["m00"] + x0
+        cy = mom["m01"] / mom["m00"] + y0
+        if not (bx0 - 0.12 * bw0 <= cx <= bx0 + 1.12 * bw0
+                and by0 - 0.12 * bh0 <= cy <= by0 + 1.12 * bh0):
+            continue
+        ox = max(0.0, min(x + x0 + w, bx0 + bw0) - max(x + x0, bx0))
+        oy = max(0.0, min(y + y0 + h, by0 + bh0) - max(y + y0, by0))
+        if ox * oy < 0.70 * w * h:
+            continue
+        faces.append(i)
+        centroids[i] = (cx - x0, cy - y0)
+    if not faces:
+        return None
+
+    # Arrowheads: elongated thick-ink blobs (distance-transform core
+    # of a filled triangular arrowhead on a thin dimension line).
+    crop_max = float(max(width, height))
+    dt = cv2.distanceTransform(th, cv2.DIST_L2, 5)
+    blob = (dt >= 2.2).astype(np.uint8)
+    n_blob, _lab, stats, cents = cv2.connectedComponentsWithStats(blob, 8)
+    arrow_pts: List[Tuple[float, float]] = []
+    for j in range(1, n_blob):
+        _x, _y, w, h, a = (int(v) for v in stats[j])
+        if a < 12:
+            continue
+        if not (0.008 * crop_max <= max(w, h) <= 0.06 * crop_max):
+            continue
+        if min(w, h) > 0.02 * crop_max or min(w, h) < 3:
+            continue
+        if max(w, h) / max(min(w, h), 1) < 2.0:
+            continue
+        # Solid triangular core; circle-stroke/centerline crossings
+        # leave thin or sparse distance cores, not arrowheads.
+        if a < 0.45 * w * h:
+            continue
+        arrow_pts.append((float(cents[j][0]), float(cents[j][1])))
+
+    # Count arrowheads on each face's boundary band (face fill
+    # dilated 8 px): a dimension line bounding a furniture face
+    # carries arrowheads at both ends inside that band.
+    counts: Dict[int, int] = {i: 0 for i in faces}
+    if arrow_pts:
+        for i in faces:
+            x, y, w, h = cv2.boundingRect(cnts[i])
+            x0 = max(0, x - 10); y0 = max(0, y - 10)
+            x1 = min(width, x + w + 10); y1 = min(height, y + h + 10)
+            m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+            cv2.drawContours(
+                m, [cnts[i] - np.array([[[x0, y0]]])], -1, 255, -1)
+            m = cv2.dilate(m, np.ones((3, 3), np.uint8), iterations=8)
+            counts[i] = sum(
+                1 for ax_, ay_ in arrow_pts
+                if x0 <= ax_ < x1 and y0 <= ay_ < y1
+                and m[int(ay_) - y0, int(ax_) - x0] > 0)
+    furniture = {i for i in faces if counts[i] >= 2}
+    if furniture:
+        fm = np.zeros((height, width), np.uint8)
+        for i in furniture:
+            cv2.drawContours(fm, [cnts[i]], -1, 255, -1)
+        for i in faces:
+            if i in furniture:
+                continue
+            cx, cy = centroids[i]
+            if fm[int(cy), int(cx)] > 0:
+                furniture.add(i)
+    sel = [i for i in faces if i not in furniture]
+    if not sel:
+        return None
+
+    # Trim small faces that alone extend the mask bbox (dimension
+    # channels/text counters past the part outline).
+    for _ in range(8):
+        rects = {i: cv2.boundingRect(cnts[i]) for i in sel}
+        bx = min(r[0] for r in rects.values())
+        by = min(r[1] for r in rects.values())
+        bx1 = max(r[0] + r[2] for r in rects.values())
+        by1 = max(r[1] + r[3] for r in rects.values())
+        total0 = sum(float(cv2.contourArea(cnts[i])) for i in sel)
+        removed = False
+        for cond in (lambda r: r[0] == bx, lambda r: r[0] + r[2] == bx1,
+                     lambda r: r[1] == by, lambda r: r[1] + r[3] == by1):
+            edge_faces = [i for i in sel if cond(rects[i])]
+            rest = [i for i in sel if i not in edge_faces]
+            if not rest:
+                continue
+            if sum(float(cv2.contourArea(cnts[i]))
+                   for i in edge_faces) > 0.02 * total0:
+                continue
+            rr = [rects[i] for i in rest]
+            nbw = max(r[0] + r[2] for r in rr) - min(r[0] for r in rr)
+            nbh = max(r[1] + r[3] for r in rr) - min(r[1] for r in rr)
+            if nbw < 0.97 * (bx1 - bx) or nbh < 0.97 * (by1 - by):
+                sel = rest
+                removed = True
+                break
+        if not removed:
+            break
+    if not sel:
+        return None
+
+    def _nested(i: int) -> bool:
+        x, y, w, h = cv2.boundingRect(cnts[i])
+        for j in faces:
+            if j == i:
+                continue
+            jx, jy, jw, jh = cv2.boundingRect(cnts[j])
+            if (x < jx and y < jy and jx + jw < x + w and jy + jh < y + h
+                    and float(cv2.contourArea(cnts[j]))
+                    > 0.02 * float(cv2.contourArea(cnts[i]))):
+                return True
+        return False
+
+    rects = {i: cv2.boundingRect(cnts[i]) for i in sel}
+    mbx = min(r[0] for r in rects.values())
+    mby = min(r[1] for r in rects.values())
+    mbx1 = max(r[0] + r[2] for r in rects.values())
+    mby1 = max(r[1] + r[3] for r in rects.values())
+    total = sum(float(cv2.contourArea(cnts[i])) for i in sel)
+    voids: List[int] = []
+    for i in sel:
+        a = float(cv2.contourArea(cnts[i]))
+        x, y, w, h = rects[i]
+        per = max(float(cv2.arcLength(cnts[i], True)), 1e-6)
+        circ = 4.0 * math.pi * a / (per * per)
+        extent = a / max(float(w * h), 1.0)
+        margin = min(x - mbx, mbx1 - (x + w), y - mby, mby1 - (y + h))
+        if (circ >= 0.60 and 0.65 <= extent <= 0.86
+                and 0.75 <= w / max(float(h), 1.0) <= 1.33
+                and a <= 0.50 * total and not _nested(i)
+                and margin >= 0.06 * max(mbx1 - mbx, mby1 - mby)):
+            voids.append(i)
+
+    mask = np.zeros((height, width), np.uint8)
+    for i in sel:
+        if i not in voids:
+            cv2.drawContours(mask, [cnts[i]], -1, 255, -1)
+    # Thick ink bars with no interior face (fin bars solid after
+    # closing): opening removes thin lines, keeps solid bars.
+    thick = cv2.morphologyEx(
+        closed, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    n_thick, lab, stats, _cents = cv2.connectedComponentsWithStats(thick, 8)
+    for j in range(1, n_thick):
+        x, y, w, h, a = (int(v) for v in stats[j])
+        if a < 0.005 * total:
+            continue
+        if max(w, h) < 0.20 * max(mbx1 - mbx, mby1 - mby):
+            continue
+        if x < mbx - 0.30 * (mbx1 - mbx) or x + w > mbx1 + 0.30 * (mbx1 - mbx):
+            continue
+        if y < mby - 0.30 * (mby1 - mby) or y + h > mby1 + 0.30 * (mby1 - mby):
+            continue
+        mask[lab == j] = 255
+    mask = cv2.dilate(mask, np.ones((3, 3), np.uint8), iterations=2)
+    for i in voids:
+        cv2.drawContours(mask, [cnts[i]], -1, 0, -1)
+    # Trim edge rows/cols of tiny fill (section/leader line tails).
+    for _ in range(600):
+        ys, xs = np.where(mask > 0)
+        if len(ys) == 0:
+            return None
+        by, bx, by1, bx1 = int(ys.min()), int(xs.min()), int(ys.max()), int(xs.max())
+        trimmed = False
+        if float((mask[by, bx:bx1 + 1] > 0).mean()) < 0.10:
+            mask[by, :] = 0; trimmed = True
+        if float((mask[by1, bx:bx1 + 1] > 0).mean()) < 0.10:
+            mask[by1, :] = 0; trimmed = True
+        if float((mask[by:by1 + 1, bx] > 0).mean()) < 0.10:
+            mask[:, bx] = 0; trimmed = True
+        if float((mask[by:by1 + 1, bx1] > 0).mean()) < 0.10:
+            mask[:, bx1] = 0; trimmed = True
+        if not trimmed:
+            break
+    ys, xs = np.where(mask > 0)
+    if len(ys) == 0:
+        return None
+    by, bx, by1, bx1 = int(ys.min()), int(xs.min()), int(ys.max()), int(xs.max())
+    bw, bh = bx1 - bx + 1, by1 - by + 1
+    if min(bw, bh) < 8 or max(bw, bh) < 20:
+        return None
+    info = {
+        "face_union_faces": len(sel),
+        "face_union_furniture_faces_excluded": len(furniture),
+        "face_union_void_faces_punched": len(voids),
+    }
+    return mask[by:by1 + 1, bx:bx1 + 1], bw, bh, info
+
+
+def _shaded_face_signature(roi_gray: np.ndarray) -> Optional[Dict[str, Any]]:
+    """Light face shading that Otsu reads as solid ink.
+
+    Catalogue views shade material faces pale blue/grey (~220-240)
+    on white paper with near-black strokes.  Otsu then thresholds
+    between shading and paper, so the whole face becomes one ink
+    blob and every interior edge (recess ring, slot outline, hole
+    circles) vanishes: the drawing mask is the filled outline with
+    no voids punched, capping IoU for a correct solid whose
+    silhouette has a slot/bore void (slotted bushing top view:
+    drawing fill 0.776 vs model 0.605, IoU 0.713).  Signature: a
+    substantial mid-grey plateau plus dark strokes plus paper.
+    Unshaded line art (paper + strokes only) never matches.
+    """
+    if roi_gray is None or roi_gray.size == 0:
+        return None
+    vals = roi_gray.astype(np.float64)
+    mid = float(np.mean((vals >= 170.0) & (vals <= 250.0)))
+    dark = float(np.mean(vals < 170.0))
+    paper = float(np.mean(vals > 250.0))
+    if mid >= 0.15 and dark >= 0.01 and paper >= 0.05:
+        return {"shaded_face_fraction": round(mid, 3),
+                "dark_stroke_fraction": round(dark, 3)}
+    return None
+
+
 def _compute_aligned_view_comparison(
     original_image_path: Optional[Path],
     view_bounds: Optional[Dict[str, Any]],
     cad_result: Dict[str, Any],
     proj_axes: Tuple[int, int] = (0, 2),
     canvas_size: int = 220,
+    _dark_ink_retry: bool = False,
 ) -> Dict[str, Any]:
     """Compare projected 3D solid silhouette & contours against original view crop.
 
@@ -646,7 +930,15 @@ def _compute_aligned_view_comparison(
         if float(np.mean(roi)) < 110:
             roi = cv2.bitwise_not(roi)
 
-        _, th = cv2.threshold(cv2.GaussianBlur(roi, (3, 3), 0), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
+        if _dark_ink_retry:
+            # Shaded-face evidence: only near-black strokes are ink;
+            # pale face shading is paper.  Same mask/punch logic and
+            # thresholds downstream -- interior slot/bore rings
+            # become visible contours again.
+            th = np.where(cv2.GaussianBlur(roi, (3, 3), 0) < 170,
+                          255, 0).astype(np.uint8)
+        else:
+            _, th = cv2.threshold(cv2.GaussianBlur(roi, (3, 3), 0), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)
         # Morphological close thickens thin lines uniformly so line-thickness variation doesn't break contour matching.
         # On a narrow strip crop a 5x5x2 close fills the strip interior
         # entirely (erasing its inner contour / stroke evidence), so
@@ -820,6 +1112,43 @@ def _compute_aligned_view_comparison(
         # Backwards-compatible alias (nested-ring checks below).
         _is_compact_hole = _is_void_ring
 
+        def _is_spiky_concentric_ring(ci: int) -> bool:
+            """Closed ring whose contour is spiked by dashed centerlines.
+
+            Centerline dashes bridging a bore/step ring merge into its
+            stroke, inflating the bounding rect along the axes and
+            dropping extent/circularity below the compact-hole criteria
+            (bore Ø30 in a stepped ring: extent 0.50, circ 0.55), so
+            nested-ring descent rejected the bore and punched the whole
+            step disk as a void (IoU 0.67 for a correct solid).  The
+            ring is still identifiable: roughly square rect, high
+            solidity, and a clean concentric stroke-interior child
+            contour (area ratio 0.55-0.97) proving a closed ring
+            stroke.  Only used to descend/punch the innermost ring
+            interior, never to punch the spiky contour itself.
+            """
+            c_area = float(cv2.contourArea(cnts[ci]))
+            cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+            if cw <= 0 or ch_h <= 0 or not (0.70 <= cw / ch_h <= 1.43):
+                return False
+            perim = max(float(cv2.arcLength(cnts[ci], True)), 1e-6)
+            extent = c_area / max(float(cw * ch_h), 1.0)
+            circ = (4.0 * math.pi * c_area) / (perim * perim)
+            hull_area = max(float(cv2.contourArea(
+                cv2.convexHull(cnts[ci]))), 1e-6)
+            if extent < 0.42 or circ < 0.42 or c_area / hull_area < 0.82:
+                return False
+            for child in _children_of(ci):
+                g_area = float(cv2.contourArea(cnts[child]))
+                if not (0.55 * c_area <= g_area <= 0.97 * c_area):
+                    continue
+                gx, gy, gw, gh = cv2.boundingRect(cnts[child])
+                if (abs((gx + gw / 2.0) - (cx + cw / 2.0)) <= 0.20 * cw
+                        and abs((gy + gh / 2.0) - (cy + ch_h / 2.0))
+                        <= 0.20 * ch_h):
+                    return True
+            return False
+
         def _nested_feature_rings(ci: int) -> List[int]:
             """Inner rings proving ci is a stepped face, not a void.
 
@@ -859,7 +1188,8 @@ def _compute_aligned_view_comparison(
                     continue
                 if abs((gy + gh / 2.0) - (cy + ch_h / 2.0)) > 0.20 * ch_h:
                     continue
-                if _is_void_ring(gi, max_area_frac=0.88):
+                if (_is_void_ring(gi, max_area_frac=0.88)
+                        or _is_spiky_concentric_ring(gi)):
                     rings.append(gi)
             # A direct child and its own stroke interior can both be
             # listed; keep only the outermost ring per nest so the
@@ -916,8 +1246,54 @@ def _compute_aligned_view_comparison(
         def _punch_hole_or_descend(ci: int, max_area_frac: float, depth: int = 0,
                                    allow_slot: bool = True,
                                    partitioned_face: bool = False) -> None:
-            if depth > 4 or not _is_void_ring(ci, max_area_frac=max_area_frac,
-                                              allow_slot=allow_slot):
+            if depth > 4:
+                return
+            if not _is_void_ring(ci, max_area_frac=max_area_frac,
+                                 allow_slot=allow_slot):
+                # Centerline-spiked ring inside the main interior: it
+                # fails the compact-hole shape criteria, but a nested
+                # concentric ring still proves a stepped face (descend
+                # to the innermost void), and with no nested ring its
+                # clean stroke-interior child is the void to punch —
+                # the same hole interpretation a clean ring gets.
+                # Depth-1 compartments (allow_slot=False) never take
+                # this path.
+                if not allow_slot:
+                    return
+                rings = _nested_feature_rings(ci)
+                if rings:
+                    for gi in rings:
+                        _punch_hole_or_descend(gi, max_area_frac=0.88,
+                                               depth=depth + 1)
+                    return
+                if _is_spiky_concentric_ring(ci):
+                    c_area = float(cv2.contourArea(cnts[ci]))
+                    cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+                    for child in _children_of(ci):
+                        g_area = float(cv2.contourArea(cnts[child]))
+                        if not (0.55 * c_area <= g_area <= 0.97 * c_area):
+                            continue
+                        gx, gy, gw, gh = cv2.boundingRect(cnts[child])
+                        if (abs((gx + gw / 2.0) - (cx + cw / 2.0))
+                                > 0.20 * cw
+                                or abs((gy + gh / 2.0) - (cy + ch_h / 2.0))
+                                > 0.20 * ch_h):
+                            continue
+                        if not _is_void_ring(child, max_area_frac=0.88):
+                            continue
+                        cv2.drawContours(
+                            dm_raw,
+                            [cnts[child] - np.array([[[bx, by]]])],
+                            -1, 0, thickness=-1)
+                        cv2.drawContours(
+                            ring_void_mask,
+                            [cnts[child] - np.array([[[bx, by]]])],
+                            -1, 255, thickness=-1)
+                        out["centerline_spiked_ring_voids_punched"] = (
+                            int(out.get(
+                                "centerline_spiked_ring_voids_punched", 0))
+                            + 1)
+                        return
                 return
             rings = _nested_feature_rings(ci)
             if rings:
@@ -950,6 +1326,24 @@ def _compute_aligned_view_comparison(
                 abut_px = min(max(stroke_inset_px, 3.0), 6.0) + 1.5
                 if margin <= abut_px:
                     return
+                # Rect margin understates outline contact for curved
+                # outlines: a disk quadrant partitioned by centerlines
+                # has rect margin ~stroke+closing spread yet its arc
+                # abuts the outline stroke, and punching quadrants
+                # erases the disk face. Measure the actual contour
+                # gap to the outer fill boundary; a genuine bore
+                # compartment is separated from the outline by wall
+                # material wider than a stroke band.
+                _cand = np.zeros((bh, bw), dtype=np.uint8)
+                cv2.drawContours(_cand,
+                                 [cnts[ci] - np.array([[[bx, by]]])],
+                                 -1, 255, thickness=-1)
+                _gap_px = int(round(min(max(0.04 * min(bw, bh), 4.0),
+                                        16.0)))
+                _near = cv2.dilate(_cand, np.ones((3, 3), np.uint8),
+                                   iterations=_gap_px)
+                if np.any((_near > 0) & (_outer_fill == 0)):
+                    return
                 if partitioned_face and not _is_circular_void_face(ci):
                     return
             cv2.drawContours(dm_raw, [cnts[ci] - np.array([[[bx, by]]])], -1, 0, thickness=-1)
@@ -959,6 +1353,7 @@ def _compute_aligned_view_comparison(
                                  -1, 255, thickness=-1)
 
         slot_void_mask = None
+        _outer_fill = dm_raw.copy()
         direct_children = _children_of(outer_idx)
         if direct_children:
             main_int_idx = max(direct_children, key=lambda i: cv2.contourArea(cnts[i]))
@@ -1133,6 +1528,134 @@ def _compute_aligned_view_comparison(
                     out["slot_void_compartments_punched"] = len(
                         slot_void_idxs)
             _slot_void_set = {ci for ci, _m in slot_void_idxs}
+            # Depth-1 void compartments that ARE the largest interior
+            # (or abut the outline), so the main-interior / extra-child
+            # paths below never punch them:
+            #  (i) Large concentric bore in an end view: centerlines
+            #      partition the face interior into corner compartments
+            #      and the bore disk (spiked by centerline ink, so
+            #      circularity collapses) becomes a direct child. It
+            #      is identified by disk extent (~pi/4), near-square
+            #      rect, high solidity, contour points on a common
+            #      radius from the rect center, centering inside the
+            #      outline, and material sibling compartments around
+            #      it. A plain disk face has no such siblings and its
+            #      interior is ~the whole outer area; a stepped face
+            #      nesting a further ring descends to the innermost
+            #      ring instead (bore-vs-step discrimination kept).
+            #  (ii) L-profile void quadrant: dimension/extension lines
+            #      close the empty quadrant beside a bent leg into a
+            #      compartment bounded by the leg inner edge, the
+            #      diagonal gusset edge, and furniture lines. The
+            #      diagonal is a material partition (gusset triangle
+            #      on its other side stays material); the compartment
+            #      above it is void. Signature: strongly concave
+            #      outer contour, compartment spanning one axis while
+            #      occupying only part of the other (one large margin,
+            #      opposite margin at the outline), a long diagonal
+            #      boundary segment, and a thin L/strip sibling
+            #      compartment spanning both axes (the leg/base
+            #      material). A triangular/trapezoid plate FACE has
+            #      no thin-L sibling, lower extent, and margins on
+            #      every side, so it is never punched.
+            _abut_px = min(max(stroke_inset_px, 3.0), 6.0) + 1.5
+            _outer_extent = outer_area / max(float(bw * bh), 1.0)
+            _child_area = {i: float(cv2.contourArea(cnts[i]))
+                           for i in direct_children}
+
+            def _direct_child_void_kind(ci: int) -> Optional[str]:
+                c_area = _child_area[ci]
+                frac = c_area / outer_area
+                cx, cy, cw, ch_h = cv2.boundingRect(cnts[ci])
+                if cw <= 0 or ch_h <= 0:
+                    return None
+                extent = c_area / float(cw * ch_h)
+                hull = max(float(cv2.contourArea(
+                    cv2.convexHull(cnts[ci]))), 1e-6)
+                solidity = c_area / hull
+                margins = (cx - bx, (bx + bw) - (cx + cw),
+                           cy - by, (by + bh) - (cy + ch_h))
+                siblings = [sj for sj in direct_children if sj != ci]
+                # (i) concentric bore disk
+                if (0.08 <= frac <= 0.68 and 0.70 <= extent <= 0.86
+                        and 0.80 <= cw / float(ch_h) <= 1.25
+                        and solidity >= 0.90
+                        and min(margins) > _abut_px
+                        and abs((cx + cw / 2.0) - (bx + bw / 2.0))
+                        <= 0.12 * bw
+                        and abs((cy + ch_h / 2.0) - (by + bh / 2.0))
+                        <= 0.12 * bh
+                        and sum(_child_area[sj] for sj in siblings)
+                        >= 0.12 * outer_area):
+                    pts = cnts[ci][:, 0, :].astype(np.float64)
+                    if len(pts) >= 8:
+                        dist = np.hypot(pts[:, 0] - (cx + cw / 2.0),
+                                        pts[:, 1] - (cy + ch_h / 2.0))
+                        if float((dist > 0.93 * dist.max()).mean()) >= 0.60:
+                            return "bore"
+                # (ii) L-profile void quadrant beside a gusset diagonal
+                if (_outer_extent <= 0.80 and 0.35 <= frac <= 0.75
+                        and extent >= 0.75 and solidity >= 0.90):
+                    ml, mr, mt, mb = margins
+                    spans_x = ml <= 0.10 * bw and mr <= 0.10 * bw
+                    spans_y = mt <= 0.10 * bh and mb <= 0.10 * bh
+                    partial_x = ((ml >= 0.25 * bw and mr <= 0.10 * bw)
+                                 or (mr >= 0.25 * bw and ml <= 0.10 * bw))
+                    partial_y = ((mt >= 0.25 * bh and mb <= 0.10 * bh)
+                                 or (mb >= 0.25 * bh and mt <= 0.10 * bh))
+                    if (spans_x and partial_y) or (spans_y and partial_x):
+                        perim = max(float(cv2.arcLength(cnts[ci], True)),
+                                    1e-6)
+                        approx = cv2.approxPolyDP(
+                            cnts[ci], 0.01 * perim, True).reshape(-1, 2)
+                        has_diagonal = any(
+                            abs(int(approx[k][0])
+                                - int(approx[k - 1][0])) >= 0.08 * bw
+                            and abs(int(approx[k][1])
+                                    - int(approx[k - 1][1])) >= 0.08 * bh
+                            for k in range(len(approx)))
+                        thin_l_sibling = False
+                        for sj in siblings:
+                            sx_, sy_, sw_, sh_ = cv2.boundingRect(cnts[sj])
+                            if (_child_area[sj] >= 0.08 * outer_area
+                                    and sw_ >= 0.65 * bw
+                                    and sh_ >= 0.65 * bh
+                                    and _child_area[sj]
+                                    / max(float(sw_ * sh_), 1.0) <= 0.35):
+                                thin_l_sibling = True
+                                break
+                        if has_diagonal and thin_l_sibling:
+                            return "l_void"
+                return None
+
+            _handled_void_set = set()
+            _l_void_punched = False
+            for ci in direct_children:
+                if ci in _slot_void_set:
+                    continue
+                kind = _direct_child_void_kind(ci)
+                if kind is None:
+                    continue
+                _handled_void_set.add(ci)
+                rings = _nested_feature_rings(ci)
+                if rings:
+                    # Stepped face, not a void: punch only the
+                    # innermost nested ring (the actual bore).
+                    for gi in rings:
+                        _punch_hole_or_descend(gi, max_area_frac=0.88,
+                                               depth=1)
+                    continue
+                cv2.drawContours(dm_raw,
+                                 [cnts[ci] - np.array([[[bx, by]]])],
+                                 -1, 0, thickness=-1)
+                cv2.drawContours(ring_void_mask,
+                                 [cnts[ci] - np.array([[[bx, by]]])],
+                                 -1, 255, thickness=-1)
+                _key = ("concentric_bore_voids_punched" if kind == "bore"
+                        else "l_profile_voids_punched")
+                out[_key] = int(out.get(_key, 0)) + 1
+                if kind == "l_void":
+                    _l_void_punched = True
             # (b) extra depth-1 white interiors (bridged by centerlines/leaders).
             # Compact rings only: depth-1 rectangles are usually material
             # compartments partitioned by bore/step lines in an elevation
@@ -1140,14 +1663,41 @@ def _compute_aligned_view_comparison(
             # window punching applies to depth-2 rings inside the main
             # interior, where the ring is fully enclosed by material.
             for ci in direct_children:
-                if ci != main_int_idx and ci not in _slot_void_set:
+                if (ci != main_int_idx and ci not in _slot_void_set
+                        and ci not in _handled_void_set):
                     _punch_hole_or_descend(
                         ci, max_area_frac=0.65, allow_slot=False,
                         partitioned_face=partitioned_face)
             # (a) detached depth-2 closed hole/bore rings sitting strictly inside main_int_idx
-            if main_int_idx not in _slot_void_set:
+            if (main_int_idx not in _slot_void_set
+                    and main_int_idx not in _handled_void_set):
                 for gi in _children_of(main_int_idx):
                     _punch_hole_or_descend(gi, max_area_frac=0.88)
+            if _l_void_punched and len(body_idxs) == 1:
+                # The outer contour was closed by dimension/extension
+                # furniture lines, whose strokes (and any dimension
+                # text enclosed by them) remain in the filled mask as
+                # full-span strips outside the material. The profile
+                # silhouette is the material compartments plus their
+                # boundary-stroke band; furniture farther than a
+                # stroke band from every material compartment is not
+                # material. Intersection only: punched voids stay
+                # punched.
+                _material = np.zeros((bh, bw), dtype=np.uint8)
+                for ci in direct_children:
+                    if ci in _handled_void_set or ci in _slot_void_set:
+                        continue
+                    cv2.drawContours(
+                        _material, [cnts[ci] - np.array([[[bx, by]]])],
+                        -1, 255, thickness=-1)
+                if np.any(_material):
+                    _band = int(round(min(max(stroke_inset_px + 2.0, 3.0),
+                                          8.0)))
+                    _near_material = cv2.dilate(
+                        _material, np.ones((3, 3), np.uint8),
+                        iterations=_band)
+                    dm_raw = cv2.bitwise_and(dm_raw, _near_material)
+                    out["l_profile_furniture_trimmed"] = True
         # The filled drawing mask bounds the OUTSIDE of every boundary
         # stroke, so thin walls/strips measure stroke+closing spread too
         # thick on both faces (U-bracket front wall 28 px vs 22.5 px at
@@ -1183,54 +1733,157 @@ def _compute_aligned_view_comparison(
                     iterations=_erode_px)
                 dm_raw[(_dm_before_erode > 0) & (_void_band > 0)] = 255
             out["stroke_centerline_erode_px"] = _erode_px
-        # Use the exact same float padding (6%) as `_project_silhouette_mask()` so thin-walled
-        # brackets/channels align pixel-for-pixel instead of shifting by 4% (8 px) across scales!
-        pad = canvas_size * 0.06
-        usable = canvas_size - 2.0 * pad
-        sd = usable / float(max(bw, bh))
-        rw, rh = max(1, int(round(bw * sd))), max(1, int(round(bh * sd)))
-        d_res = cv2.resize(dm_raw, (rw, rh), interpolation=cv2.INTER_NEAREST)
-        canvas_d = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
-        ox = (canvas_size - rw) // 2
-        oy = (canvas_size - rh) // 2
-        canvas_d[oy:oy + rh, ox:ox + rw] = d_res
-
         verts = np.array(cad_result["mesh"]["vertices"], dtype=np.float64).reshape(-1, 3)
         idxs = np.array(cad_result["mesh"]["indices"], dtype=np.int32).reshape(-1, 3)
         canvas_m0 = _project_silhouette_mask(verts, idxs, proj_axes[0], proj_axes[1], size=canvas_size)
 
-        # Test 0°/90°/180°/270° rotation invariance to handle view orientation ambiguity fairly
-        best_iou, best_rot, best_cov = -1.0, 0, 0.0
-        edge_d = cv2.Canny(canvas_d, 60, 160)
-        for rot_deg, rot_code in ((0, None), (90, cv2.ROTATE_90_CLOCKWISE), (180, cv2.ROTATE_180), (270, cv2.ROTATE_90_COUNTERCLOCKWISE)):
-            cm = canvas_m0 if rot_code is None else cv2.rotate(canvas_m0, rot_code)
-            inter = int(np.logical_and(canvas_d > 0, cm > 0).sum())
-            union = int(np.logical_or(canvas_d > 0, cm > 0).sum())
-            iou = (inter / float(union)) if union > 0 else 0.0
-            if iou > best_iou:
-                best_iou = iou
-                best_rot = rot_deg
-                edge_m = cv2.dilate(cv2.Canny(cm, 60, 160), np.ones((5, 5), np.uint8), iterations=1)
-                denom = max(1, int((edge_d > 0).sum()))
-                best_cov = float(np.logical_and(edge_d > 0, edge_m > 0).sum()) / float(denom) * 100.0
+        def _evaluate(dm: np.ndarray, dm_w: int, dm_h: int,
+                      dm_ar: Optional[float],
+                      extents: Optional[Tuple[float, float]] = None,
+                      ) -> Dict[str, Any]:
+            # Use the exact same float padding (6%) as
+            # `_project_silhouette_mask()` so thin-walled
+            # brackets/channels align pixel-for-pixel instead of
+            # shifting by 4% (8 px) across scales!
+            pad = canvas_size * 0.06
+            usable = canvas_size - 2.0 * pad
+            sd = usable / float(max(dm_w, dm_h))
+            rw = max(1, int(round(dm_w * sd)))
+            rh = max(1, int(round(dm_h * sd)))
+            d_res = cv2.resize(dm, (rw, rh), interpolation=cv2.INTER_NEAREST)
+            canvas_d = np.zeros((canvas_size, canvas_size), dtype=np.uint8)
+            ox = (canvas_size - rw) // 2
+            oy = (canvas_size - rh) // 2
+            canvas_d[oy:oy + rh, ox:ox + rw] = d_res
+            # Test 0°/90°/180°/270° rotation invariance to handle view
+            # orientation ambiguity fairly. A projection may also be
+            # drawn from the opposite side of the part (left vs right
+            # side view, top vs bottom, front vs back), which mirrors
+            # the silhouette; no rotation can reproduce that
+            # (bent-bracket side view: leg on the opposite edge, IoU
+            # capped at 0.317). Try the mirrored projection under the
+            # same rotations. Thresholds unchanged.
+            best_iou, best_rot, best_cov = -1.0, 0, 0.0
+            best_mirrored = False
+            edge_d = cv2.Canny(canvas_d, 60, 160)
+            for mirrored in (False, True):
+                base_m = cv2.flip(canvas_m0, 1) if mirrored else canvas_m0
+                for rot_deg, rot_code in ((0, None), (90, cv2.ROTATE_90_CLOCKWISE), (180, cv2.ROTATE_180), (270, cv2.ROTATE_90_COUNTERCLOCKWISE)):
+                    cm0 = base_m if rot_code is None else cv2.rotate(base_m, rot_code)
+                    # +-1 px registration: both masks are placed by
+                    # integer rounding of a 6%-padded bbox, so a
+                    # one-pixel alignment offset is rasterization
+                    # noise, not geometry (exact U-bracket capped
+                    # at IoU 0.7795).  Thresholds unchanged.
+                    for dy in (-1, 0, 1):
+                        for dx in (-1, 0, 1):
+                            cm = np.roll(cm0, (dy, dx), axis=(0, 1))
+                            inter = int(np.logical_and(canvas_d > 0, cm > 0).sum())
+                            union = int(np.logical_or(canvas_d > 0, cm > 0).sum())
+                            iou = (inter / float(union)) if union > 0 else 0.0
+                            if iou <= best_iou:
+                                continue
+                            best_iou = iou
+                            best_rot = rot_deg
+                            best_mirrored = mirrored
+                            edge_m = cv2.dilate(cv2.Canny(cm, 60, 160), np.ones((5, 5), np.uint8), iterations=1)
+                            denom = max(1, int((edge_d > 0).sum()))
+                            best_cov = float(np.logical_and(edge_d > 0, edge_m > 0).sum()) / float(denom) * 100.0
+            # Fill fractions name a PARTIALLY cap's cause: a model
+            # silhouette void (bore/slot cut) against a filled
+            # drawing mask (shaded recess floor / unpunched ring)
+            # shows as drawing_fill >> model_fill at equal extents.
+            def _fill_frac(mask: np.ndarray) -> Optional[float]:
+                ys, xs = np.where(mask > 0)
+                if len(ys) == 0:
+                    return None
+                bh_ = int(ys.max()) - int(ys.min()) + 1
+                bw_ = int(xs.max()) - int(xs.min()) + 1
+                return round(float(len(ys)) / float(bw_ * bh_), 3)
 
+            res: Dict[str, Any] = {
+                "silhouette_iou": round(best_iou, 3),
+                "drawing_mask_fill_fraction": _fill_frac(canvas_d),
+                "model_silhouette_fill_fraction": _fill_frac(canvas_m0),
+                "contour_coverage_pct": round(best_cov, 1),
+                "best_rotation_deg": best_rot,
+                "best_mirrored": best_mirrored,
+                "drawing_aspect_h_over_w": dm_ar,
+                "drawing_extents_px": [round(float((extents or (dm_w, dm_h))[0]), 1),
+                                       round(float((extents or (dm_w, dm_h))[1]), 1)],
+                "aspect_deviation_pct": None,
+            }
+            # Aspect deviation must use the same orientation as the
+            # winning IoU rotation: a side elevation drawn as a
+            # vertical strip (best rotation 90°) has reciprocal h/w
+            # vs the model projection. Comparing unrotated aspects
+            # marked IoU-0.93 strips WARN. Threshold (15%) unchanged.
+            if model_ar and dm_ar:
+                eff = dm_ar if best_rot in (0, 180) else 1.0 / dm_ar
+                res["effective_drawing_aspect_h_over_w"] = round(eff, 3)
+                res["aspect_deviation_pct"] = round(
+                    abs(model_ar - eff) / eff * 100.0, 1)
+            ar_ok = (res["aspect_deviation_pct"] is not None
+                     and res["aspect_deviation_pct"] <= 15.0)
+            res["status"] = ("PASS" if (best_iou >= 0.78 and ar_ok)
+                             else ("WARN" if best_iou >= 0.55 else "FAIL"))
+            return res
+
+        result = _evaluate(dm_raw, bw, bh, draw_ar, extents=(ar_w, ar_h))
+        out["mask_source"] = "outer_contour_fill"
+        if result["status"] != "PASS":
+            # Face-union evidence (see _face_union_drawing_mask):
+            # the outer fill can include dimension-furniture faces
+            # and cutting-plane tails that cap IoU for a correct
+            # solid. Only adopted when it PASSes under the identical
+            # thresholds AND a furniture signature explains why the
+            # primary mask was wrong -- dimension-furniture faces
+            # excluded, a cutting-plane/leader tail trimmed (one
+            # alt extent far below the crop extent, the other
+            # matching it), or a truncated view recovered past the
+            # crop bounds.  Without such a signature the face union
+            # can fill slot/window voids the primary mask correctly
+            # punches, so it must not rescue a wrong solid.
+            alt = _face_union_drawing_mask(img, view_bounds)
+            if alt is not None:
+                alt_mask, alt_w, alt_h, alt_info = alt
+                alt_ar = round(alt_h / alt_w, 3) if alt_w > 0 else None
+                alt_result = _evaluate(alt_mask, alt_w, alt_h, alt_ar)
+                _cw = float(view_bounds.get("w", 0) or 1)
+                _ch = float(view_bounds.get("h", 0) or 1)
+                _furniture = alt_info.get(
+                    "face_union_furniture_faces_excluded", 0) >= 1
+                _tail_trim = (
+                    (alt_h <= 0.85 * _ch and alt_w >= 0.90 * _cw)
+                    or (alt_w <= 0.85 * _cw and alt_h >= 0.90 * _ch))
+                _truncation = alt_w > 1.05 * _cw or alt_h > 1.05 * _ch
+                if (alt_result["status"] == "PASS"
+                        and (_furniture or _tail_trim or _truncation)):
+                    result = alt_result
+                    out["mask_source"] = "face_union"
+                    out.update(alt_info)
         out["available"] = True
-        out["silhouette_iou"] = round(best_iou, 3)
-        out["contour_coverage_pct"] = round(best_cov, 1)
-        out["best_rotation_deg"] = best_rot
-        # Aspect deviation must use the same orientation as the winning
-        # IoU rotation: a side elevation drawn as a vertical strip
-        # (best rotation 90°) has reciprocal h/w vs the model projection.
-        # Comparing unrotated aspects marked IoU-0.93 strips WARN.
-        # Threshold (15%) unchanged.
-        if model_ar and draw_ar:
-            eff_draw_ar = draw_ar if best_rot in (0, 180) else 1.0 / draw_ar
-            out["effective_drawing_aspect_h_over_w"] = round(eff_draw_ar, 3)
-            out["aspect_deviation_pct"] = round(
-                abs(model_ar - eff_draw_ar) / eff_draw_ar * 100.0, 1
-            )
-        ar_ok = out["aspect_deviation_pct"] is not None and out["aspect_deviation_pct"] <= 15.0
-        out["status"] = "PASS" if (best_iou >= 0.78 and ar_ok) else ("WARN" if best_iou >= 0.55 else "FAIL")
+        out.update(result)
+        if result["status"] != "PASS" and not _dark_ink_retry:
+            # Shaded catalogue view: Otsu read the pale face shading
+            # as ink and erased interior edges.  Retry once with
+            # dark-stroke-only ink under identical thresholds; adopt
+            # only a PASS with the shading signature present, so a
+            # wrong solid (missing/oversize slot or bore) still
+            # fails against the true line evidence.
+            sig = _shaded_face_signature(roi)
+            if sig is not None:
+                retry = _compute_aligned_view_comparison(
+                    original_image_path, view_bounds, cad_result,
+                    proj_axes=proj_axes, canvas_size=canvas_size,
+                    _dark_ink_retry=True)
+                out["shaded_dark_ink_iou"] = retry.get(
+                    "silhouette_iou")
+                if retry.get("available") \
+                        and retry.get("status") == "PASS":
+                    retry["mask_source"] = "shaded_dark_ink"
+                    retry.update(sig)
+                    return retry
     except Exception as exc:
         logger.debug("Aligned view comparison skipped: %s", exc)
     return out
@@ -1525,6 +2178,65 @@ def verify_cad_against_drawing(
     if front_view_bounds and "front" not in vb:
         vb["front"] = front_view_bounds
 
+    # View pairing correction: segmenter view labels are guesses.
+    # When no front view was detected but top+side are present and
+    # sheet-aligned, the alignment itself identifies the front:
+    # views in a row share the vertical (Z) axis, so the "top" view
+    # beside a side view is the front (X-Z); views in a column share
+    # the horizontal (X) axis, so the "side" view above/below a top
+    # view is the front.  Guarded by aspect: the candidate's crop
+    # aspect must match the front projection aspect within the same
+    # 15% gate and mismatch its labelled projection by more, so a
+    # correctly labelled sheet is never re-paired.  Bent bracket:
+    # face view labelled top (aspect 1.022 vs front 1.023, top
+    # 0.401) row-aligned with the side view.
+    view_pairing_correction = None
+    if "front" not in vb and "top" in vb and "side" in vb:
+        _bb = cad_result.get("properties", {}).get("bounding_box", {})
+        _sx = float(_bb.get("size_x", 0.0) or 0.0)
+        _sy = float(_bb.get("size_y", 0.0) or 0.0)
+        _sz = float(_bb.get("size_z", 0.0) or 0.0)
+        _top_b, _side_b = vb["top"], vb["side"]
+
+        def _aspect_dev(crop: Dict[str, Any], u_mm: float,
+                        v_mm: float) -> Optional[float]:
+            cw = float(crop.get("w", 0) or 0)
+            ch = float(crop.get("h", 0) or 0)
+            if cw <= 0 or ch <= 0 or u_mm <= 0.1 or v_mm <= 0.1:
+                return None
+            draw_ar = ch / cw
+            # Orientation ambiguity: reciprocal aspect also matches.
+            return min(abs(v_mm / u_mm - draw_ar) / draw_ar,
+                       abs(u_mm / v_mm - draw_ar) / draw_ar) * 100.0
+
+        def _overlap(a0: float, a1: float, b0: float, b1: float) -> float:
+            return max(0.0, min(a1, b1) - max(a0, b0))
+
+        _row_overlap = _overlap(
+            float(_top_b.get("y", 0)), float(_top_b.get("y", 0)) + float(_top_b.get("h", 0)),
+            float(_side_b.get("y", 0)), float(_side_b.get("y", 0)) + float(_side_b.get("h", 0)))
+        _col_overlap = _overlap(
+            float(_top_b.get("x", 0)), float(_top_b.get("x", 0)) + float(_top_b.get("w", 0)),
+            float(_side_b.get("x", 0)), float(_side_b.get("x", 0)) + float(_side_b.get("w", 0)))
+        _row_aligned = _row_overlap >= 0.8 * min(
+            float(_top_b.get("h", 0) or 1), float(_side_b.get("h", 0) or 1))
+        _col_aligned = _col_overlap >= 0.8 * min(
+            float(_top_b.get("w", 0) or 1), float(_side_b.get("w", 0) or 1))
+        if _row_aligned and not _col_aligned:
+            _front_dev = _aspect_dev(_top_b, _sx, _sz)
+            _label_dev = _aspect_dev(_top_b, _sx, _sy)
+            if (_front_dev is not None and _label_dev is not None
+                    and _front_dev <= 15.0 and _label_dev > 15.0):
+                vb["front"] = vb.pop("top")
+                view_pairing_correction = "top->front (row-aligned with side)"
+        elif _col_aligned and not _row_aligned:
+            _front_dev = _aspect_dev(_side_b, _sx, _sz)
+            _label_dev = _aspect_dev(_side_b, _sy, _sz)
+            if (_front_dev is not None and _label_dev is not None
+                    and _front_dev <= 15.0 and _label_dev > 15.0):
+                vb["front"] = vb.pop("side")
+                view_pairing_correction = "side->front (column-aligned with top)"
+
     front_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("front"), cad_result, proj_axes=(0, 2))
     side_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("side"), cad_result, proj_axes=(1, 2))
     top_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("top"), cad_result, proj_axes=(0, 1))
@@ -1710,6 +2422,7 @@ def verify_cad_against_drawing(
         "verification_status": verification_status,
         "deterministic_verified": deterministic_verified,
         "verified_blockers": verified_blockers,
+        "view_pairing_correction": view_pairing_correction,
         "verification_image_path": str(out_image_path),
         "checks": {
             "CHECK_A_FRONT_PROJECTION": {
@@ -1732,3 +2445,992 @@ def verify_cad_against_drawing(
         "unconsumed_callouts": unconsumed_callouts,
         "orphan_features": orphan_features,
     }
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 2: generic concentric-circle / diameter-leader / interior
+# edge classification.
+#
+# A concentric circle in an end view is not automatically a counterbore
+# step: it may be a pitch (bolt) circle through hole centres, the part's
+# outer diameter, or a modeled bore/step.  Likewise a diameter leader
+# may dimension the profile OD or a pitch circle that has no drawn
+# circle at all, and a long interior segment may be a modeled loop edge,
+# a hole tangent/centreline, or a boundary-spanning step/bend chord at a
+# modeled level.  These helpers classify only on explicit geometric or
+# callout evidence within the caller's tolerance; anything else stays
+# "counterbore_step_unknown" / unmatched / unassigned and keeps blocking
+# (never guessed, gates unchanged).
+# ---------------------------------------------------------------------------
+
+def _pitch_circle_hole_count(diameter_mm: float,
+                             center: Optional[Tuple[float, float]],
+                             hole_centers: Any,
+                             tol_mm: float) -> int:
+    """Distinct hole centres lying on the circle (angularly spread)."""
+    if center is None or not hole_centers:
+        return 0
+    pts: List[Tuple[float, float]] = []
+    for h in hole_centers:
+        if isinstance(h, dict):
+            hx, hy = h.get("cx"), h.get("cy")
+        else:
+            hx, hy = h[0], h[1]
+        if hx is None or hy is None:
+            continue
+        if abs(math.hypot(float(hx) - center[0],
+                          float(hy) - center[1]) - diameter_mm / 2.0) <= tol_mm:
+            if not any(math.hypot(float(hx) - px, float(hy) - py) <= tol_mm
+                       for px, py in pts):
+                pts.append((float(hx), float(hy)))
+    if len(pts) < 3:
+        return len(pts)
+    angs = sorted(math.atan2(py - center[1], px - center[0])
+                  for px, py in pts)
+    gaps = [angs[i + 1] - angs[i] for i in range(len(angs) - 1)]
+    gaps.append(angs[0] + 2 * math.pi - angs[-1])
+    # Centres clustered in one arc are a hole row near the circle, not
+    # a pitch circle around the centre.
+    return len(pts) if max(gaps) < 1.5 * math.pi else 0
+
+
+def classify_concentric_circles(
+        diameters_mm: Any,
+        center: Optional[Tuple[float, float]] = None,
+        hole_centers: Any = (),
+        profile_diameter_mm: Optional[float] = None,
+        view_extent_mm: Optional[float] = None,
+        pcd_values_mm: Any = (),
+        modeled_diameters_mm: Any = (),
+        tol_mm: float = 0.15) -> List[Dict[str, Any]]:
+    """Classify each concentric diameter; unknown steps stay blocking.
+
+    Evidence, in order: a modeled diameter within ``tol_mm``; a pitch
+    circle (a P.C.D./bolt-circle callout value within tolerance, or
+    >=3 angularly spread hole centres on the circle); the outer
+    diameter (matches the profile diameter, or is the largest circle
+    and reaches the view extent); otherwise
+    ``counterbore_step_unknown`` -- depth still undetermined.
+    """
+    dias = sorted(float(d) for d in diameters_mm if float(d) > 0)
+    out: List[Dict[str, Any]] = []
+    for dia in dias:
+        kind, evidence = "counterbore_step_unknown", None
+        # Drawn circles are stroke-inflated (~0.1-0.2% at large
+        # diameters); classification evidence uses a scale-aware
+        # tolerance.  This never relaxes the +/-0.1 mm modeled-
+        # dimension gate -- it only names what the circle depicts.
+        ev_tol = max(tol_mm, 0.0025 * dia)
+        if any(abs(dia - float(m)) <= tol_mm
+               for m in modeled_diameters_mm or ()):
+            kind, evidence = "modeled", "modeled diameter"
+        elif any(abs(dia - float(p)) <= ev_tol
+                 for p in pcd_values_mm or ()):
+            kind, evidence = "pitch_circle", "P.C.D. callout value"
+        elif _pitch_circle_hole_count(dia, center, hole_centers,
+                                      tol_mm) >= 3:
+            kind, evidence = "pitch_circle", "hole centres on circle"
+        elif profile_diameter_mm and abs(dia - float(
+                profile_diameter_mm)) <= ev_tol:
+            kind, evidence = "outer_diameter", "profile diameter"
+        elif (view_extent_mm and dias and dia == dias[-1]
+              and dia >= 0.98 * float(view_extent_mm)):
+            kind, evidence = "outer_diameter", "largest circle at view extent"
+        out.append({"diameter_mm": round(dia, 3), "kind": kind,
+                    "evidence": evidence,
+                    "blocks_verified": kind == "counterbore_step_unknown"})
+    return out
+
+
+def match_diameter_leader(
+        value_mm: float,
+        circle_diameters_mm: Any = (),
+        center: Optional[Tuple[float, float]] = None,
+        hole_centers: Any = (),
+        profile_diameter_mm: Optional[float] = None,
+        pcd_values_mm: Any = (),
+        quantity: int = 1,
+        tol_mm: float = 0.15) -> Optional[Dict[str, Any]]:
+    """Match a diameter leader to drawn/modeled geometry, or None.
+
+    A leader may dimension a drawn circle, the profile outer diameter
+    (filtered out of hole-circle lists by circular-profile builders),
+    or a pitch/bolt circle through hole centres with no drawn circle.
+    Dual-unit sheets: a sub-3 mm value whose inch conversion matches
+    is the same dimension printed in inches.  No match within
+    ``tol_mm`` returns None -- the leader keeps blocking.
+    """
+    val = float(value_mm)
+    candidates = [(val, "mm")]
+    if 0 < val < 3.0:
+        candidates.append((val * 25.4, "inch_printed"))
+    for cand, unit_evidence in candidates:
+        if any(abs(cand - float(d)) <= tol_mm
+               for d in circle_diameters_mm or ()):
+            return {"kind": "circle", "value_mm": round(cand, 4),
+                    "unit_evidence": unit_evidence}
+        if profile_diameter_mm and abs(cand - float(
+                profile_diameter_mm)) <= tol_mm:
+            return {"kind": "outer_diameter", "value_mm": round(cand, 4),
+                    "unit_evidence": unit_evidence}
+        n_on = _pitch_circle_hole_count(cand, center, hole_centers, tol_mm)
+        if n_on >= 3 and (quantity <= 1 or n_on == quantity):
+            return {"kind": "pitch_circle", "value_mm": round(cand, 4),
+                    "hole_count": n_on, "unit_evidence": unit_evidence}
+        if any(abs(cand - float(p)) <= tol_mm
+               for p in pcd_values_mm or ()):
+            return {"kind": "pitch_circle", "value_mm": round(cand, 4),
+                    "unit_evidence": unit_evidence}
+    return None
+
+
+def _dist_point_to_segment(px: float, py: float,
+                           seg: Tuple[float, float, float, float]) -> float:
+    x1, y1, x2, y2 = seg
+    dx, dy = x2 - x1, y2 - y1
+    ln2 = dx * dx + dy * dy
+    if ln2 <= 0:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / ln2))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
+
+
+def classify_interior_segment(
+        seg: Tuple[float, float, float, float],
+        polygon: Any = (),
+        holes: Any = (),
+        modeled_edges: Any = (),
+        explain_rects: Any = (),
+        modeled_levels: Any = (),
+        tol_mm: float = 0.45) -> Optional[str]:
+    """Assign a long interior segment to modeled geometry, or None.
+
+    Midpoint-in-bbox tests miss segments whose geometry is exact but
+    whose midpoint falls outside the explaining feature.  Assignment
+    requires exact evidence: collinear overlap with a profile/modeled
+    edge; containment in an explain rect (whole segment, not just its
+    midpoint); a centreline through >=2 hole centres (or one centre
+    plus a modeled level); a tangent line to a modeled hole whose
+    endpoints reach the profile boundary or a modeled edge; or a
+    boundary-to-boundary chord at a modeled level (step/bend line the
+    builder modeled).  Anything else returns None and keeps blocking.
+    """
+    x1, y1, x2, y2 = (float(v) for v in seg)
+    length = math.hypot(x2 - x1, y2 - y1)
+    if length <= 0:
+        return None
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    poly = [(float(p[0]), float(p[1])) for p in polygon or ()]
+    poly_edges = [(poly[i][0], poly[i][1],
+                   poly[(i + 1) % len(poly)][0],
+                   poly[(i + 1) % len(poly)][1])
+                  for i in range(len(poly))] if len(poly) >= 2 else []
+
+    def _collinear_overlap(edge) -> bool:
+        ex1, ey1, ex2, ey2 = (float(v) for v in edge)
+        elen = math.hypot(ex2 - ex1, ey2 - ey1)
+        if elen <= 0 or abs(ux * (ey2 - ey1) / elen
+                            - uy * (ex2 - ex1) / elen) > 0.02:
+            return False
+        if _dist_point_to_segment(x1, y1, (ex1, ey1, ex2, ey2)) > tol_mm \
+                and abs(-uy * (x1 - ex1) + ux * (y1 - ey1)) > tol_mm:
+            return False
+        # Projection overlap along the segment axis.
+        proj = sorted((ux * (ex1 - x1) + uy * (ey1 - y1),
+                       ux * (ex2 - x1) + uy * (ey2 - y1)))
+        return min(length, proj[1]) - max(0.0, proj[0]) >= 0.5 * length
+
+    if any(_collinear_overlap(e) for e in poly_edges):
+        return "profile_edge"
+    if any(_collinear_overlap(e) for e in modeled_edges or ()):
+        return "modeled_edge"
+    for rx0, ry0, rx1, ry1 in explain_rects or ():
+        if (min(rx0, rx1) - 0.6 <= min(x1, x2)
+                and max(x1, x2) <= max(rx0, rx1) + 0.6
+                and min(ry0, ry1) - 0.6 <= min(y1, y2)
+                and max(y1, y2) <= max(ry0, ry1) + 0.6):
+            return "explained_rect"
+    hole_list = []
+    for h in holes or ():
+        if isinstance(h, dict):
+            dias = h.get("dias") or [h.get("diameter")]
+            hole_list.append((float(h["cx"]), float(h["cy"]),
+                              max(float(d) for d in dias if d)))
+        else:
+            hole_list.append((float(h[0]), float(h[1]), float(h[2])))
+    on_line = [h for h in hole_list
+               if abs(-uy * (h[0] - x1) + ux * (h[1] - y1)) <= tol_mm
+               and -tol_mm <= ux * (h[0] - x1) + uy * (h[1] - y1) \
+               <= length + tol_mm]
+    levels = [float(v) for v in modeled_levels or ()]
+    seg_level = y1 if abs(uy) <= 0.02 else (x1 if abs(ux) <= 0.02 else None)
+    at_level = seg_level is not None and any(
+        abs(seg_level - lv) <= tol_mm for lv in levels)
+    if len(on_line) >= 2 or (on_line and at_level):
+        return "hole_centreline"
+    endpoints_on_boundary = bool(poly_edges) and all(
+        min(_dist_point_to_segment(px, py, e) for e in poly_edges) <= tol_mm
+        for px, py in ((x1, y1), (x2, y2)))
+    if endpoints_on_boundary and at_level:
+        return "modeled_step_or_bend_chord"
+    for hx, hy, dia in hole_list:
+        # Tangent to the largest concentric circle at this centre.
+        if abs(abs(-uy * (hx - x1) + ux * (hy - y1)) - dia / 2.0) <= tol_mm \
+                and endpoints_on_boundary:
+            return "hole_tangent"
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 3 (worker L): companion-line / taper / reference /
+# thread-band evidence helpers.  Pure geometry + label arithmetic;
+# callers (vector builder) decide modeling.  A classification of
+# "detected_unmodeled" never explains geometry away: it names the
+# feature precisely so the blocker is one honest question.
+# ---------------------------------------------------------------------------
+
+def classify_companion_interior_lines(
+        lines: Any, profile_levels: Any, minor_extent: float,
+        inset: float = 0.0, label_values: Any = (),
+        face_spans: Any = (), tol_mm: float = 0.45) -> Dict[str, Any]:
+    """Classify long companion-elevation interior lines vs section levels.
+
+    ``lines``: [{level, span, intervals=[(a,b),...], major_extent}]
+    in companion minor-axis coordinates.  ``profile_levels`` are the
+    cross-section vertex levels on that axis; a line may sit at a
+    level or its mirror (companion viewed from the opposite side).
+    ``face_spans``: (lo, hi) profile-coordinate spans of profile
+    faces; their midpoints are legitimate centreline levels, and a
+    symmetric line pair about a face centre is a groove/hidden
+    feature (detected, still blocking unless modeled).
+    A line whose span is interrupted by a gap matching a label, at
+    a level one label from the minor edge, is a dimensioned notch
+    edge (detected, still blocking unless modeled).
+    Returns {explained: [...], detected_unmodeled: [...],
+    unexplained: [...]} with per-line evidence dicts.
+    """
+    levels = [float(v) for v in profile_levels or ()]
+    labels = [float(v) for v in label_values or ()
+              if isinstance(v, (int, float)) and float(v) > 0]
+    spans = [(float(a), float(b)) for a, b in face_spans or ()]
+    recs = []
+    for ln in lines or ():
+        if isinstance(ln, dict):
+            level = float(ln["level"])
+            span = float(ln.get("span") or 0.0)
+            intervals = [(float(a), float(b))
+                         for a, b in ln.get("intervals") or ()]
+            major = float(ln.get("major_extent") or span or 1.0)
+        else:
+            level, span = float(ln[0]), float(ln[1])
+            intervals, major = [], span
+        recs.append({"level": level, "span": span,
+                     "intervals": intervals, "major_extent": major})
+
+    def _mapped(profile_level: float):
+        return (inset + profile_level,
+                minor_extent - inset - profile_level)
+
+    explained, detected, unexplained = [], [], []
+    # Symmetric groove pairs first (two lines about a face centre).
+    used = set()
+    for lo, hi in spans:
+        for centre in _mapped(0.5 * (lo + hi)):
+            cand = [i for i, r in enumerate(recs)
+                    if i not in used
+                    and abs(r["level"] - centre) > 0.2
+                    and abs(r["level"] - centre) < 0.5 * (hi - lo)
+                    and r["span"] >= 0.5 * r["major_extent"]]
+            for i in cand:
+                for j in cand:
+                    if j <= i or i in used or j in used:
+                        continue
+                    if abs(0.5 * (recs[i]["level"]
+                                  + recs[j]["level"]) - centre) \
+                            <= 0.2:
+                        for k in (i, j):
+                            used.add(k)
+                            detected.append({
+                                **recs[k], "kind": "groove_pair",
+                                "face_span": [lo, hi],
+                                "centre_level": round(centre, 3),
+                                "pair_spacing_mm": round(abs(
+                                    recs[i]["level"]
+                                    - recs[j]["level"]), 3),
+                                "evidence": (
+                                    "symmetric pair about profile "
+                                    f"face centre {centre:.2f} mm "
+                                    f"(face {lo:g}–{hi:g} mm), "
+                                    f"spacing {abs(recs[i]['level'] - recs[j]['level']):.2f} mm"
+                                    " — groove/hidden feature not "
+                                    "in the section profile")})
+    for i, r in enumerate(recs):
+        if i in used:
+            continue
+        level = r["level"]
+        hit = next((pl for pl in levels
+                    if any(abs(level - m) <= tol_mm
+                           for m in _mapped(pl))), None)
+        if hit is not None:
+            explained.append({**r, "kind": "profile_level",
+                              "profile_level": hit})
+            continue
+        centre_hit = next(
+            ((lo, hi) for lo, hi in spans
+             if any(abs(level - m) <= 0.2
+                    for m in _mapped(0.5 * (lo + hi)))
+             and r["span"] >= 0.5 * r["major_extent"]), None)
+        if centre_hit is not None:
+            explained.append({**r, "kind": "face_centreline",
+                              "face_span": list(centre_hit)})
+            continue
+        # Dimensioned notch edge: interrupted span, gap = a label,
+        # level one (other) label from a minor edge.
+        notch = None
+        iv = sorted(r["intervals"])
+        if len(iv) >= 2:
+            gaps = [iv[k + 1][0] - iv[k][1]
+                    for k in range(len(iv) - 1)]
+            for gap in gaps:
+                gap_lab = next((v for v in labels
+                                if abs(v - gap) <= 0.35), None)
+                edge_lab = next(
+                    (v for v in labels
+                     if abs(v - level) <= tol_mm
+                     or abs(v - (minor_extent - level)) <= tol_mm),
+                    None)
+                if gap_lab is not None and edge_lab is not None:
+                    notch = (gap_lab, edge_lab, gap)
+                    break
+        if notch is not None:
+            detected.append({
+                **r, "kind": "dimensioned_notch_edge",
+                "gap_label_mm": notch[0], "edge_label_mm": notch[1],
+                "evidence": (
+                    f"span interrupted by a {notch[2]:.2f} mm gap "
+                    f"(label {notch[0]:g} mm) at level {level:.2f} mm, "
+                    f"{notch[1]:g} mm from the profile edge — "
+                    "notch/slot cut into the extrusion, not modeled "
+                    "by a constant cross-section")})
+            continue
+        unexplained.append({**r, "kind": "unexplained"})
+    return {"explained": explained,
+            "detected_unmodeled": detected,
+            "unexplained": unexplained}
+
+
+def interior_segment_diagnosis(
+        seg: Tuple[float, float, float, float], polygon: Any,
+        label_values: Any = (), tol_mm: float = 0.45
+        ) -> Optional[Dict[str, Any]]:
+    """Diagnose a long interior segment against the profile outline.
+
+    A segment parallel to a profile edge, spanning most of the
+    profile extent at an offset matching a label, is the face line
+    of an edge-on strip / step in an elevation misread as a face
+    profile (or a bend/tab edge in a bent-sheet face view).  The
+    diagnosis names offset + label; it does NOT assign the segment
+    to modeled geometry — the caller must model the strip/step or
+    keep blocking with this precise evidence.
+    """
+    x1, y1, x2, y2 = (float(v) for v in seg)
+    length = math.hypot(x2 - x1, y2 - y1)
+    poly = [(float(p[0]), float(p[1])) for p in polygon or ()]
+    if length <= 0 or len(poly) < 2:
+        return None
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    xs = [p[0] for p in poly]
+    ys = [p[1] for p in poly]
+    extent = max(max(xs) - min(xs), max(ys) - min(ys), 1e-9)
+    # A segment collinear with a long profile edge is boundary
+    # geometry, never an interior face line.
+    for i in range(len(poly)):
+        ex1, ey1 = poly[i]
+        ex2, ey2 = poly[(i + 1) % len(poly)]
+        elen = math.hypot(ex2 - ex1, ey2 - ey1)
+        if elen < 0.5 * extent:
+            continue
+        if abs(ux * (ey2 - ey1) / elen
+               - uy * (ex2 - ex1) / elen) <= 0.02 and \
+                abs(-uy * (x1 - ex1) + ux * (y1 - ey1)) <= tol_mm:
+            return None
+    best = None
+    for i in range(len(poly)):
+        ex1, ey1 = poly[i]
+        ex2, ey2 = poly[(i + 1) % len(poly)]
+        elen = math.hypot(ex2 - ex1, ey2 - ey1)
+        if elen < 0.5 * extent:
+            continue
+        if abs(ux * (ey2 - ey1) / elen
+               - uy * (ex2 - ex1) / elen) > 0.02:
+            continue  # not parallel
+        offset = abs(-uy * (x1 - ex1) + ux * (y1 - ey1))
+        if offset <= tol_mm:
+            continue  # collinear with the edge itself
+        lab = next((float(v) for v in label_values or ()
+                    if isinstance(v, (int, float))
+                    and abs(float(v) - offset) <= 0.1), None)
+        cand = {"kind": "parallel_face_line",
+                "offset_mm": round(offset, 3),
+                "label_mm": lab,
+                "span_fraction": round(length / extent, 3),
+                "edge": [ex1, ey1, ex2, ey2]}
+        if best is None or (lab is not None
+                            and best["label_mm"] is None) \
+                or offset < best["offset_mm"]:
+            best = cand
+    if best is not None and best["span_fraction"] >= 0.5:
+        return best
+    return None
+
+
+def match_taper_angle(segments: Any, angle_deg: float,
+                      tol_deg: float = 1.0) -> Dict[str, Any]:
+    """Match an angle callout against modeled revolve tapers.
+
+    Checks every segment's explicit r0->r1 slopes (outer and inner)
+    and staircase runs of >=3 monotonic step radii (linear fit) —
+    a cone approximated by steps still has a measurable slope.
+    Conventions tried: half-angle = callout, included angle =
+    callout (half = callout/2), per-side = callout.  Returns
+    {matched: [...], nearest: {...}|None}; no match is honest
+    evidence the cone is not modeled as drawn.
+    """
+    segs = [s for s in segments or () if isinstance(s, dict)]
+    candidates = []
+
+    def _add(kind, x0, x1, slope):
+        if x1 - x0 < 1.0:
+            return
+        half = math.degrees(math.atan(abs(slope)))
+        candidates.append({
+            "kind": kind, "x0": round(x0, 3), "x1": round(x1, 3),
+            "half_angle_deg": round(half, 3),
+            "included_angle_deg": round(2.0 * half, 3)})
+
+    for s in segs:
+        x0, x1 = float(s.get("x0") or 0.0), float(s.get("x1") or 0.0)
+        for pre in ("r_out", "r_in"):
+            r0, r1 = s.get(pre + "0"), s.get(pre + "1")
+            if isinstance(r0, (int, float)) \
+                    and isinstance(r1, (int, float)) and x1 > x0:
+                _add(pre + "_taper", x0, x1,
+                     (float(r1) - float(r0)) / (x1 - x0))
+    for pre in ("r_out", "r_in"):
+        run = []
+        for s in segs + [None]:
+            r = float(s.get(pre) or 0.0) if s else 0.0
+            if s is not None and r > 0 and (
+                    not run or (r - run[-1][1])
+                    * (run[-1][1] - run[0][1] or 1.0) >= 0):
+                run.append((0.5 * (float(s["x0"]) + float(s["x1"])), r,
+                            float(s["x0"]), float(s["x1"])))
+                continue
+            if len(run) >= 3 and run[-1][0] - run[0][0] >= 3.0:
+                n = len(run)
+                mx = sum(p[0] for p in run) / n
+                my = sum(p[1] for p in run) / n
+                den = sum((p[0] - mx) ** 2 for p in run)
+                if den > 0:
+                    slope = sum((p[0] - mx) * (p[1] - my)
+                                for p in run) / den
+                    resid = max(abs(p[1] - (my + slope * (p[0] - mx)))
+                                for p in run)
+                    if resid <= 0.6:
+                        _add(pre + "_staircase", run[0][2], run[-1][3],
+                             slope)
+            run = [(0.5 * (float(s["x0"]) + float(s["x1"])), r,
+                    float(s["x0"]), float(s["x1"]))] if s and r > 0 else []
+    matched = []
+    for c in candidates:
+        for conv, val in (("half_angle", c["half_angle_deg"]),
+                          ("included_angle", c["included_angle_deg"])):
+            if abs(val - angle_deg) <= tol_deg:
+                matched.append({**c, "convention": conv})
+    nearest = min(candidates,
+                  key=lambda c: min(abs(c["half_angle_deg"] - angle_deg),
+                                    abs(c["included_angle_deg"]
+                                        - angle_deg)),
+                  default=None)
+    return {"matched": matched, "nearest": nearest,
+            "candidates": candidates}
+
+
+def reference_range_evidence(range_lo: float, range_hi: float,
+                             governing_values: Any,
+                             modeled_spans: Any) -> Dict[str, Any]:
+    """Consume a parenthetical reference range only with proof.
+
+    Reference dimensions do not govern: consumption requires a
+    governing dimension inside the range AND a modeled span
+    matching that governing value within ±0.1 mm.  Otherwise the
+    evidence dict names the nearest modeled span for one precise
+    clarification.
+    """
+    gov = [float(v) for v in governing_values or ()
+           if isinstance(v, (int, float))
+           and range_lo - 0.1 <= float(v) <= range_hi + 0.1]
+    spans = [float(v) for v in modeled_spans or ()
+             if isinstance(v, (int, float))]
+    for g in gov:
+        hit = next((s for s in spans if abs(s - g) <= 0.1), None)
+        if hit is not None:
+            return {"consumed": True, "governing_mm": g,
+                    "modeled_span_mm": hit,
+                    "evidence": (
+                        f"reference range ({range_lo:g}-{range_hi:g}) "
+                        f"contains governing {g:g} mm and modeled "
+                        f"span {hit:g} mm matches it within ±0.1 mm")}
+    nearest = min(spans, key=lambda s: abs(s - 0.5 * (range_lo
+                                                       + range_hi)),
+                  default=None)
+    return {"consumed": False, "governing_in_range_mm": gov,
+            "nearest_modeled_span_mm": nearest,
+            "evidence": (
+                f"reference range ({range_lo:g}-{range_hi:g})"
+                + (f" contains governing {gov} mm but no modeled "
+                   f"span matches it within ±0.1 mm (nearest "
+                   f"{nearest:g} mm)" if gov and nearest is not None
+                   else " has no governing dimension / modeled span "
+                        "proof"))}
+
+
+def thread_band_candidates(segments: Any, major_mm: float,
+                           tap_mm: Optional[float]) -> List[Dict[str, Any]]:
+    """Modeled bore bands that could carry a thread callout.
+
+    A band qualifies when its bore diameter lies between tap drill
+    and major (thread depiction) or equals the tap drill within
+    ±0.1 mm (drilled pilot).  Empty = thread feature not modeled;
+    the caller names label evidence (tap-diameter dimension, depth
+    dimension) instead of guessing a location.
+    """
+    out = []
+    lo = (tap_mm - 0.1) if tap_mm else major_mm - 0.4
+    for s in segments or ():
+        if not isinstance(s, dict):
+            continue
+        r_in = float(s.get("r_in") or 0.0)
+        if r_in <= 0:
+            continue
+        dia = 2.0 * r_in
+        if lo <= dia <= major_mm + 0.4:
+            out.append({"x0": s.get("x0"), "x1": s.get("x1"),
+                        "bore_diameter_mm": round(dia, 3),
+                        "axial_length_mm": round(
+                            float(s.get("x1") or 0)
+                            - float(s.get("x0") or 0), 3)})
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 6 (worker S): companion-elevation step evidence.
+#
+# A concentric end-view circle is a modeled step only when the
+# companion elevation carries a horizontal step line at its radius;
+# the line's axial interval is then its depth evidence.  Shoulder
+# (vertical) levels in the elevation, paired against axial labels,
+# prove plate thickness / boss protrusion extents (e.g. a hub plate
+# 6.35 mm between levels 3.175 and 9.525 of a 12.7 mm overall, with
+# bolt pads protruding 3.175 mm each side -- the Ø4.907 pad circle
+# around each bolt hole is then a boss pad, not a counterbore).
+# No step line at the circle radius = depth genuinely undetermined:
+# the evidence names the nearest drawn step diameter and the axial
+# levels, so the blocker is one precise question, never a guess.
+# ---------------------------------------------------------------------------
+
+def elevation_step_evidence(
+        axial_segments: Any,
+        concentric_dias_mm: Any = (),
+        axial_labels_mm: Any = (),
+        bolt_circle: Optional[Dict[str, Any]] = None,
+        tol_mm: float = 0.22) -> Dict[str, Any]:
+    """Step-line / shoulder-level evidence from a companion elevation.
+
+    ``axial_segments``: (a0, r0, a1, r1) segments in mm, axial
+    coordinate a, signed radius r about the part axis.
+    ``bolt_circle``: optional {pcd_mm, hole_diameter_mm,
+    pad_diameter_mm} for bolt-pad protrusion evidence.
+    """
+    segs = []
+    for s in axial_segments or ():
+        try:
+            a0, r0, a1, r1 = (float(v) for v in s[:4])
+        except Exception:
+            continue
+        if math.hypot(a1 - a0, r1 - r0) > 1e-6:
+            segs.append((a0, r0, a1, r1))
+    if not segs:
+        return {"axial_levels_mm": [], "step_lines": [],
+                "concentric": [], "label_level_pairs": [],
+                "bolt_pad": None}
+    axial_len = max(max(s[0], s[2]) for s in segs) \
+        - min(min(s[0], s[2]) for s in segs)
+    a_min = min(min(s[0], s[2]) for s in segs)
+
+    # Shoulder levels: vertical segments clustered by axial position,
+    # support = total radial span drawn at the level.
+    levels: List[Dict[str, Any]] = []
+    for a0, r0, a1, r1 in segs:
+        if abs(a1 - a0) > 0.2 or abs(r1 - r0) < 0.35:
+            continue
+        lev = 0.5 * (a0 + a1) - a_min
+        hit = next((lv for lv in levels
+                    if abs(lv["level_mm"] - lev) <= 0.18), None)
+        if hit is None:
+            hit = {"level_mm": lev, "support_mm": 0.0,
+                   "max_radius_mm": 0.0, "segment_count": 0}
+            levels.append(hit)
+        hit["support_mm"] += abs(r1 - r0)
+        hit["max_radius_mm"] = max(hit["max_radius_mm"],
+                                   abs(r0), abs(r1))
+        hit["segment_count"] += 1
+    levels.sort(key=lambda lv: lv["level_mm"])
+    for lv in levels:
+        lv["level_mm"] = round(lv["level_mm"], 3)
+        lv["support_mm"] = round(lv["support_mm"], 3)
+        lv["max_radius_mm"] = round(lv["max_radius_mm"], 3)
+
+    # Horizontal step lines clustered by diameter, axial intervals
+    # merged per diameter.
+    step_map: Dict[float, List[Tuple[float, float]]] = {}
+    for a0, r0, a1, r1 in segs:
+        if abs(r1 - r0) > 0.2 or abs(a1 - a0) < 0.35:
+            continue
+        dia = 2.0 * abs(0.5 * (r0 + r1))
+        if dia < 1.0:
+            continue
+        key = next((k for k in step_map if abs(k - dia) <= tol_mm),
+                   None)
+        if key is None:
+            key = round(dia, 3)
+            step_map[key] = []
+        step_map[key].append((min(a0, a1) - a_min,
+                              max(a0, a1) - a_min))
+    step_lines = []
+    for dia in sorted(step_map):
+        iv = sorted(step_map[dia])
+        merged: List[List[float]] = []
+        for lo, hi in iv:
+            if merged and lo <= merged[-1][1] + 0.18:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        step_lines.append({
+            "diameter_mm": dia,
+            "axial_intervals_mm": [[round(lo, 3), round(hi, 3)]
+                                   for lo, hi in merged]})
+
+    concentric = []
+    for dia in sorted(float(d) for d in concentric_dias_mm or ()
+                      if float(d) > 0):
+        hit = next((sl for sl in step_lines
+                    if abs(sl["diameter_mm"] - dia) <= tol_mm), None)
+        if hit is not None:
+            concentric.append({
+                "diameter_mm": round(dia, 3),
+                "depth_determined": True,
+                "step_diameter_mm": hit["diameter_mm"],
+                "axial_intervals_mm": hit["axial_intervals_mm"],
+                "evidence": (
+                    f"companion elevation step line Ø"
+                    f"{hit['diameter_mm']:g} mm over axial "
+                    + ", ".join(f"{lo:g}–{hi:g}"
+                                for lo, hi in
+                                hit["axial_intervals_mm"])
+                    + " mm")})
+        else:
+            nearest = min(step_lines,
+                          key=lambda sl: abs(sl["diameter_mm"] - dia),
+                          default=None)
+            concentric.append({
+                "diameter_mm": round(dia, 3),
+                "depth_determined": False,
+                "nearest_step_diameter_mm": (
+                    nearest["diameter_mm"] if nearest else None),
+                "evidence": (
+                    f"no companion elevation step line at "
+                    f"Ø{dia:g} mm"
+                    + (f" (nearest drawn step Ø"
+                       f"{nearest['diameter_mm']:g} mm)"
+                       if nearest else "")
+                    + "; axial shoulder levels "
+                    + ", ".join(f"{lv['level_mm']:g}"
+                                for lv in levels)
+                    + " mm do not assign its depth")})
+
+    # Level pairs whose separation matches an axial label: the
+    # label dimensions the material between those shoulders
+    # (plate thickness), and the material outside the pair is the
+    # protrusion on each side.
+    pairs = []
+    for lab in axial_labels_mm or ():
+        lab = float(lab)
+        if lab <= 0 or lab >= axial_len - 0.05:
+            continue
+        for lo_lv in levels:
+            for hi_lv in levels:
+                if hi_lv["level_mm"] <= lo_lv["level_mm"]:
+                    continue
+                if abs((hi_lv["level_mm"] - lo_lv["level_mm"])
+                       - lab) <= 0.1:
+                    pairs.append({
+                        "label_mm": lab,
+                        "level_lo_mm": lo_lv["level_mm"],
+                        "level_hi_mm": hi_lv["level_mm"],
+                        "protrusion_lo_mm": round(
+                            lo_lv["level_mm"], 3),
+                        "protrusion_hi_mm": round(
+                            axial_len - hi_lv["level_mm"], 3)})
+    # Prefer the pair with the strongest shoulder support.
+    support = {lv["level_mm"]: lv["support_mm"] for lv in levels}
+    pairs.sort(key=lambda p: -(support.get(p["level_lo_mm"], 0.0)
+                               + support.get(p["level_hi_mm"], 0.0)))
+
+    bolt_pad = None
+    if bolt_circle and pairs:
+        pcd = float(bolt_circle.get("pcd_mm") or 0.0)
+        pad_d = float(bolt_circle.get("pad_diameter_mm") or 0.0)
+        pair = pairs[0]
+        # Pad material occupies the protrusion intervals; its
+        # projection edges are step lines with radius within one
+        # pad diameter of the bolt-circle radius, spanning a
+        # protrusion interval.
+        pad_intervals = []
+        for lo, hi in ((0.0, pair["level_lo_mm"]),
+                       (pair["level_hi_mm"], round(axial_len, 3))):
+            if hi - lo < 0.35:
+                continue
+            edge = any(
+                abs(sl["diameter_mm"] / 2.0 - pcd / 2.0) <= pad_d
+                and any(iv[0] <= lo + 0.35 and iv[1] >= hi - 0.35
+                        for iv in sl["axial_intervals_mm"])
+                for sl in step_lines)
+            if edge:
+                pad_intervals.append([round(lo, 3), round(hi, 3)])
+        if pad_intervals:
+            bolt_pad = {
+                "pad_diameter_mm": pad_d,
+                "pcd_mm": pcd,
+                "axial_intervals_mm": pad_intervals,
+                "evidence": (
+                    f"Ø{pad_d:g} mm circle around each bolt hole is "
+                    f"a boss pad protruding over axial "
+                    + ", ".join(f"{lo:g}–{hi:g}"
+                                for lo, hi in pad_intervals)
+                    + f" mm (plate {pair['label_mm']:g} mm between "
+                    f"levels {pair['level_lo_mm']:g}–"
+                    f"{pair['level_hi_mm']:g} mm), not a "
+                    "counterbore")}
+    return {"axial_length_mm": round(axial_len, 3),
+            "axial_levels_mm": levels,
+            "step_lines": step_lines,
+            "concentric": concentric,
+            "label_level_pairs": pairs,
+            "bolt_pad": bolt_pad}
+
+
+# ---------------------------------------------------------------------------
+# Phase 15 round 7 (worker U): thread-depth / concentric-step depth
+# evidence from drawn elevation geometry.
+#
+# A thread or concentric step depth is determined by the drawing
+# only when a section/elevation actually depicts it: paired axial
+# wall lines at the thread/step radius spanning a measurable axial
+# interval (through = full thickness, blind = interval ending at a
+# drawn shoulder/drill line).  A plain external elevation with no
+# hole depiction (mounting plate: front view is a bare 25 mm
+# rectangle, no section, no hidden lines) determines nothing --
+# standard engagement depths must never be substituted.  Likewise a
+# concentric end-view circle with no elevation step line at its
+# radius (hub pilot circles Ø31.954/Ø32.958, nearest step Ø30.424)
+# keeps one precise blocker naming what was searched.
+# ---------------------------------------------------------------------------
+
+def thread_depth_evidence(
+        axial_segments: Any,
+        major_mm: float,
+        thickness_mm: Optional[float] = None,
+        hole_centre_offsets_mm: Any = (0.0,),
+        tap_mm: Optional[float] = None,
+        tol_mm: float = 0.22) -> Dict[str, Any]:
+    """Thread depth from drawn section/elevation depiction lines.
+
+    ``axial_segments``: (a0, r0, a1, r1) segments in mm, axial
+    coordinate a, signed transverse coordinate r (same convention as
+    elevation_step_evidence).  ``hole_centre_offsets_mm``: projected
+    hole-centre r positions in that elevation (0 for a centred
+    hole; ±PCD/2 for a hole pair in the elevation plane).
+    Determined only by paired axial wall lines at
+    centre ± major/2 (or ± tap/2) sharing an axial interval that
+    either spans the full thickness (through) or ends at a drawn
+    transverse shoulder/drill line joining the walls (blind).
+    """
+    segs = []
+    for s in axial_segments or ():
+        try:
+            a0, r0, a1, r1 = (float(v) for v in s[:4])
+        except Exception:
+            continue
+        if math.hypot(a1 - a0, r1 - r0) > 1e-6:
+            segs.append((a0, r0, a1, r1))
+    if not segs or not major_mm or float(major_mm) <= 0:
+        return {"depth_determined": False, "depth_mm": None,
+                "through": None, "axial_interval_mm": None,
+                "evidence": ("no elevation/section segments supplied; "
+                             "thread depth is not depicted"),
+                "blocker": (f"M{float(major_mm or 0):g} thread depth "
+                            "is not depicted in any section/elevation "
+                            "— confirm thread depth (through or blind "
+                            "depth) before VERIFIED; no standard depth "
+                            "has been guessed.")}
+    a_min = min(min(s[0], s[2]) for s in segs)
+    a_max = max(max(s[0], s[2]) for s in segs)
+    span = float(thickness_mm) if thickness_mm else (a_max - a_min)
+    # Axial wall lines: constant r, measurable axial extent.
+    walls = []
+    for a0, r0, a1, r1 in segs:
+        if abs(r1 - r0) <= 0.2 and abs(a1 - a0) >= 0.35:
+            walls.append((0.5 * (r0 + r1), min(a0, a1) - a_min,
+                          max(a0, a1) - a_min))
+    # Transverse shoulder/drill lines: constant a, transverse extent.
+    shoulders = []
+    for a0, r0, a1, r1 in segs:
+        if abs(a1 - a0) <= 0.2 and abs(r1 - r0) >= 0.35:
+            shoulders.append((0.5 * (a0 + a1) - a_min,
+                              min(r0, r1), max(r0, r1)))
+    radii = [float(major_mm) / 2.0]
+    if tap_mm:
+        radii.append(float(tap_mm) / 2.0)
+    centres = [float(c) for c in hole_centre_offsets_mm or (0.0,)]
+    best = None
+    for centre in centres:
+        for rad in radii:
+            lo_walls = [w for w in walls
+                        if abs(w[0] - (centre - rad)) <= tol_mm]
+            hi_walls = [w for w in walls
+                        if abs(w[0] - (centre + rad)) <= tol_mm]
+            for lw in lo_walls:
+                for hw in hi_walls:
+                    lo = max(lw[1], hw[1])
+                    hi = min(lw[2], hw[2])
+                    if hi - lo < 0.35:
+                        continue
+                    # Interval must start at a face (within tol of
+                    # either end of the axial span).
+                    starts = [e for e in (lo, hi)
+                              if e <= tol_mm or e >= span - tol_mm]
+                    if not starts:
+                        continue
+                    through = lo <= tol_mm and hi >= span - tol_mm
+                    end = hi if lo <= tol_mm else lo
+                    shoulder = any(
+                        abs(sa - end) <= max(tol_mm, 0.3)
+                        and sr0 <= centre - rad + tol_mm
+                        and sr1 >= centre + rad - tol_mm
+                        for sa, sr0, sr1 in shoulders)
+                    # Drill point: two diagonal lines meeting near
+                    # the centre at the blind end also prove it.
+                    drill = any(
+                        abs(r1 - centre) <= tol_mm
+                        and abs((a1 - a_min) - end) <= 1.0
+                        and abs(r0 - (centre - rad)) <= tol_mm
+                        for a0, r0, a1, r1 in segs
+                        if abs(a1 - a0) > 0.2 and abs(r1 - r0) > 0.2)
+                    if not (through or shoulder or drill):
+                        continue
+                    cand = {"centre_offset_mm": round(centre, 3),
+                            "wall_radius_mm": round(rad, 3),
+                            "axial_interval_mm": [round(lo, 3),
+                                                  round(hi, 3)],
+                            "depth_mm": round(
+                                span if through else hi - lo, 3),
+                            "through": bool(through),
+                            "end_evidence": (
+                                "full thickness" if through else
+                                "shoulder line" if shoulder
+                                else "drill point")}
+                    if best is None or cand["depth_mm"] > best["depth_mm"]:
+                        best = cand
+    if best is not None:
+        return {"depth_determined": True,
+                "depth_mm": best["depth_mm"],
+                "through": best["through"],
+                "axial_interval_mm": best["axial_interval_mm"],
+                "centre_offset_mm": best["centre_offset_mm"],
+                "evidence": (
+                    f"paired thread wall lines at centre "
+                    f"{best['centre_offset_mm']:g} ± "
+                    f"{best['wall_radius_mm']:g} mm over axial "
+                    f"{best['axial_interval_mm'][0]:g}–"
+                    f"{best['axial_interval_mm'][1]:g} mm "
+                    f"({best['end_evidence']}); depth "
+                    f"{best['depth_mm']:g} mm"
+                    + (" (through)" if best["through"] else "")),
+                "blocker": None}
+    wall_radii = sorted({round(abs(w[0] - c), 3)
+                         for w in walls for c in centres})
+    return {"depth_determined": False, "depth_mm": None,
+            "through": None, "axial_interval_mm": None,
+            "axial_span_mm": round(span, 3),
+            "segment_count": len(segs),
+            "wall_line_radii_mm": wall_radii,
+            "evidence": (
+                f"no paired thread wall lines at radius "
+                f"{float(major_mm) / 2.0:g} mm"
+                + (f" or tap radius {float(tap_mm) / 2.0:g} mm"
+                   if tap_mm else "")
+                + f" about centre offset(s) {centres} in the "
+                f"elevation/section ({len(segs)} segments, axial "
+                f"span {span:g} mm; drawn axial wall-line radii "
+                f"{wall_radii} mm); thread extent is not depicted"),
+            "blocker": (
+                f"M{float(major_mm):g} thread depth is not "
+                "dimensioned and no section/elevation depicts the "
+                "thread extent — confirm thread depth (through or "
+                "blind depth) before VERIFIED; no standard depth "
+                "has been guessed.")}
+
+
+def concentric_circle_depth_evidence(
+        axial_segments: Any,
+        concentric_dias_mm: Any,
+        bore_diameter_mm: Optional[float] = None,
+        axial_labels_mm: Any = (),
+        tol_mm: float = 0.22) -> Dict[str, Any]:
+    """Depth/face-side evidence for concentric end-view circles.
+
+    Wraps elevation_step_evidence and names, per circle, either the
+    drawn step line proving its axial interval or the precise
+    blocker: every step diameter and shoulder level that was
+    searched, so one clarification question replaces guessing.
+    """
+    ev = elevation_step_evidence(
+        axial_segments, concentric_dias_mm, axial_labels_mm,
+        tol_mm=tol_mm)
+    step_dias = [sl["diameter_mm"] for sl in ev.get("step_lines") or []]
+    levels = [lv["level_mm"] for lv in ev.get("axial_levels_mm") or []]
+    circles = []
+    for c in ev.get("concentric") or []:
+        entry = dict(c)
+        if not c.get("depth_determined"):
+            entry["blocker"] = (
+                f"Concentric circle Ø{c['diameter_mm']:g} mm: no "
+                f"companion elevation step line at that diameter "
+                f"(drawn step diameters {step_dias} mm; axial "
+                f"shoulder levels {levels} mm"
+                + (f"; bore Ø{float(bore_diameter_mm):g} mm"
+                   if bore_diameter_mm else "")
+                + ") — its depth and face side are not determined "
+                "by the drawn views; confirm whether it is a "
+                "counterbore/step/pilot-ring diameter and its depth "
+                "and face side before VERIFIED.")
+        else:
+            entry["blocker"] = None
+        circles.append(entry)
+    return {"circles": circles,
+            "step_diameters_mm": step_dias,
+            "axial_levels_mm": levels,
+            "label_level_pairs": ev.get("label_level_pairs") or [],
+            "all_determined": bool(circles) and all(
+                c.get("depth_determined") for c in circles)}

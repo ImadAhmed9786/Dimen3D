@@ -41,6 +41,11 @@ def _norm_role(label: str, kind: str) -> str:
         return "hole_depth"
     if any(k in label_low for k in ("thickness", "thk", "plate thick")):
         return "thickness"
+    # A thread callout carrying a depth ('M10x1.5 DEEP 15', kind
+    # 'thread') is a thread dimension with a depth parameter, never
+    # a plate thickness.
+    if "thread" in txt or kind_low == "thread":
+        return "thread"
     if any(k in txt for k in ("depth", "dp")):
         if "pocket" in txt or "recess" in txt:
             return "pocket_depth"
@@ -53,7 +58,9 @@ def _norm_role(label: str, kind: str) -> str:
         return "wall_thickness"
     if any(k in txt for k in ("thickness", "thk", "plate thick")):
         return "thickness"
-    if any(k in txt for k in ("pcd", "bolt circle", "pitch circle", "spacing")):
+    if any(k in txt for k in ("pcd", "p.c.d", "b.c.d", "bolt circle",
+                              "pitch circle", "pitch diameter",
+                              "spacing")):
         return "hole_spacing"
     if any(k in txt for k in ("bore", "inner", "id ", "i.d")):
         return "inner_diameter"
@@ -110,6 +117,11 @@ def _make_dim_link(
         "confidence": round(float(dim.get("confidence", 0.85 if explicit else 0.5)), 2),
         "note": note,
     }
+    if isinstance(dim.get("depth_mm"), (int, float)) \
+            and float(dim["depth_mm"]) > 0:
+        link["depth_mm"] = round(float(dim["depth_mm"]), 4)
+    if dim.get("thru"):
+        link["thru"] = True
     if match_score is not None:
         link["match_score"] = round(float(match_score), 4)
     if candidates:
@@ -150,6 +162,181 @@ def _score_candidates(
         scored.append((dv + dist_pen, cv, c))
     scored.sort(key=lambda t: t[0])
     return scored
+
+
+def _envelope_round_diameter(params: Dict[str, Any]) -> Optional[float]:
+    """Outer diameter of a round-profile envelope, or None.
+
+    Evidence, never a guess: an explicit diameter parameter, or two
+    profile extents that agree (a round face spans the same length
+    and width) together with a tessellated boundary -- many interior
+    polygon levels on both profile axes.  A square plate has equal
+    extents but (near-)zero interior levels, so it never qualifies;
+    a rectangular plate fails the equal-extent test.
+    """
+    for key in ("outer_diameter_mm", "diameter_mm"):
+        raw = params.get(key)
+        if isinstance(raw, (int, float)) and float(raw) > 0:
+            return float(raw)
+    extents = []
+    for key in ("length_mm", "width_mm", "height_mm"):
+        raw = params.get(key)
+        if isinstance(raw, (int, float)) and float(raw) > 0:
+            extents.append(float(raw))
+    if len(extents) < 2:
+        return None
+    levels: Dict[str, int] = {}
+    for key in params:
+        m = re.fullmatch(r"([xyuv])_level_\d+_mm", str(key))
+        if m:
+            levels[m.group(1)] = levels.get(m.group(1), 0) + 1
+    if len(levels) < 2 or min(levels.values()) < 6:
+        return None
+    best: Optional[float] = None
+    for i in range(len(extents)):
+        for j in range(i + 1, len(extents)):
+            mean = 0.5 * (extents[i] + extents[j])
+            if abs(extents[i] - extents[j]) <= max(0.6, 0.01 * mean):
+                if best is None or mean > best:
+                    best = mean
+    return best
+
+
+def _derive_pitch_circles(
+        feat_list: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Bolt/pitch circles proven by modeled hole centres.
+
+    Generic plate builders model the holes but emit no bolt_circle
+    node, so a pitch leader the vector path already assigned (hole
+    centres on a common circle) had no FDG candidate and blocked as
+    low-confidence.  A pitch circle is derived only from >=3
+    equal-diameter modeled holes whose centres lie on one circle
+    (radius agreement within max(0.35 mm, 1%)) around the part
+    centre or the hole-group centroid, with angular spread covering
+    at least a half turn.  Existing bolt_circle nodes are not
+    duplicated.
+    """
+    holes = []
+    for f in feat_list:
+        if f.get("feature_type") not in (
+                "through_hole", "blind_hole", "counterbore",
+                "central_bore"):
+            continue
+        dia = (f.get("params") or {}).get("diameter_mm")
+        pos = f.get("position_mm") or []
+        if isinstance(dia, (int, float)) and float(dia) > 0 \
+                and len(pos) == 3:
+            holes.append(f)
+    if len(holes) < 3:
+        return []
+    # Pitch plane is perpendicular to the holes' dominant axis.
+    axis_votes = [0, 0, 0]
+    for f in holes:
+        orient = f.get("orientation") or [0.0, 0.0, 1.0]
+        if len(orient) == 3:
+            axis_votes[int(max(range(3),
+                               key=lambda i: abs(float(orient[i]))))] += 1
+    axis = int(max(range(3), key=lambda i: axis_votes[i]))
+    plane = [i for i in range(3) if i != axis]
+
+    def _xy(f: Dict[str, Any]) -> Tuple[float, float]:
+        pos = f["position_mm"]
+        return float(pos[plane[0]]), float(pos[plane[1]])
+
+    centres: List[Tuple[float, float]] = [(0.0, 0.0)]
+    cx = sum(_xy(f)[0] for f in holes) / len(holes)
+    cy = sum(_xy(f)[1] for f in holes) / len(holes)
+    if math.hypot(cx, cy) > 0.35:
+        centres.append((cx, cy))
+    existing = []
+    for f in feat_list:
+        if f.get("feature_type") in ("bolt_circle", "hole_pattern"):
+            for key in ("pcd_mm", "diameter_mm", "spacing_mm"):
+                raw = (f.get("params") or {}).get(key)
+                if isinstance(raw, (int, float)) and float(raw) > 0:
+                    existing.append(float(raw))
+                    break
+    out: List[Dict[str, Any]] = []
+    seen_groups = set()
+    for centre in centres:
+        radii = []
+        for f in holes:
+            x, y = _xy(f)
+            radii.append((math.hypot(x - centre[0], y - centre[1]), f))
+        radii.sort(key=lambda t: t[0])
+        used = [False] * len(radii)
+        for i, (r0, f0) in enumerate(radii):
+            if used[i] or r0 <= max(1.0, float(
+                    f0["params"]["diameter_mm"])):
+                continue
+            tol = max(0.35, 0.01 * r0)
+            group = [(r, f) for r, f in radii if abs(r - r0) <= tol]
+            if len(group) < 3:
+                continue
+            # Counterbores share the pitch centres at a larger
+            # diameter: take the largest equal-diameter subgroup.
+            by_dia = sorted(group, key=lambda t: float(
+                t[1]["params"]["diameter_mm"]))
+            subgroups: List[List[Tuple[float, Dict[str, Any]]]] = []
+            for item in by_dia:
+                dia = float(item[1]["params"]["diameter_mm"])
+                if subgroups and dia - float(
+                        subgroups[-1][0][1]["params"]
+                        ["diameter_mm"]) <= 0.35:
+                    subgroups[-1].append(item)
+                else:
+                    subgroups.append([item])
+            group = max(subgroups, key=len)
+            if len(group) < 3:
+                continue
+            dias = [float(f["params"]["diameter_mm"])
+                    for _r, f in group]
+            angs = sorted(
+                math.degrees(math.atan2(_xy(f)[1] - centre[1],
+                                        _xy(f)[0] - centre[0])) % 360.0
+                for _r, f in group)
+            gaps = [b - a for a, b in zip(angs, angs[1:])]
+            gaps.append(angs[0] + 360.0 - angs[-1])
+            if max(gaps) > 180.0:
+                continue
+            ids = tuple(sorted(str(f.get("id")) for _r, f in group))
+            if ids in seen_groups:
+                continue
+            seen_groups.add(ids)
+            for k, (_r, f) in enumerate(radii):
+                if str(f.get("id")) in ids:
+                    used[k] = True
+            pcd = 2.0 * sum(r for r, _f in group) / len(group)
+            if any(abs(pcd - e) <= 0.5 for e in existing):
+                continue
+            orient = [0.0, 0.0, 0.0]
+            orient[axis] = 1.0
+            pos = [0.0, 0.0, 0.0]
+            pos[plane[0]], pos[plane[1]] = centre
+            out.append({
+                "id": f"bolt_circle_pcd_derived_{len(out) + 1}",
+                "feature_type": "bolt_circle",
+                "associated_dimensions": [],
+                "position_mm": pos,
+                "orientation": orient,
+                "relationships": list(ids),
+                "confidence": 0.9,
+                "source_view": group[0][1].get("source_view", "front"),
+                "explicit_or_inferred": "explicit",
+                "params": {
+                    "diameter_mm": round(pcd, 3),
+                    "pcd_mm": round(pcd, 3),
+                    "count": len(group),
+                    "hole_diameter_mm": round(
+                        sum(dias) / len(dias), 3),
+                    "derived_from_hole_ids": list(ids),
+                    "evidence": (
+                        f"{len(group)} modeled hole centres on a "
+                        f"common circle Ø{pcd:.3f} mm"),
+                },
+            })
+    return out
+
 
 
 def resolve_identical_hole_ambiguities(fdg: Dict[str, Any]) -> None:
@@ -281,6 +468,25 @@ def build_feature_dim_graph(
         node.setdefault("params", {})
         feat_list.append(node)
 
+    # Round-profile envelopes carry their outer diameter as a
+    # parameter (equal extents + tessellated boundary levels), and
+    # modeled hole centres prove pitch circles the builders did not
+    # emit as nodes.  Both give diameter/pitch leaders the candidate
+    # the vector path already assigned them to.
+    for node in feat_list:
+        if node.get("feature_type") in (
+                "outer_envelope", "flange_profile", "revolved_body"):
+            params = node.setdefault("params", {})
+            if not isinstance(params.get("outer_diameter_mm"),
+                              (int, float)):
+                od = _envelope_round_diameter(params)
+                if od is not None:
+                    params["outer_diameter_mm"] = round(od, 3)
+                    params["outer_diameter_evidence"] = (
+                        "equal round-profile extents with "
+                        "tessellated boundary levels")
+    feat_list.extend(_derive_pitch_circles(feat_list))
+
     amb_list: List[str] = list(ambiguities or [])
     unassigned_dims: List[Dict[str, Any]] = []
 
@@ -386,11 +592,31 @@ def build_feature_dim_graph(
 
         # 2. Inner/outer diameters -> strictly scored match (with shared Nx group binding for quantity prefixes!)
         elif role in ("inner_diameter", "outer_diameter", "diameter", "counterbore_diameter"):
-            cands = _find_by_type("central_bore", "through_hole", "blind_hole", "counterbore", "stepped_segment", "revolved_body", "bolt_circle")
+            cands = _find_by_type(
+                "central_bore", "through_hole", "blind_hole",
+                "counterbore", "stepped_segment", "revolved_body",
+                "bolt_circle", "outer_envelope", "flange_profile",
+                "boss")
+            # An envelope is a diameter candidate only on round-
+            # profile evidence (outer_diameter_mm derived above or
+            # explicit) AND a tight value agreement: a leader far
+            # from the modeled OD is some other feature, never the
+            # envelope by relative-score proximity.
+            cands = [
+                c for c in cands
+                if c["feature_type"] not in (
+                    "outer_envelope", "flange_profile")
+                or (isinstance(
+                        (c.get("params") or {}).get(
+                            "outer_diameter_mm"), (int, float))
+                    and abs(float(c["params"]["outer_diameter_mm"])
+                            - val_mm) <= max(0.6, 0.015 * val_mm))]
             if role == "inner_diameter":
                 cands = _find_by_type("central_bore", "through_hole", "blind_hole") or cands
             elif role == "outer_diameter":
-                cands = _find_by_type("revolved_body", "stepped_segment") or cands
+                cands = [c for c in cands if c["feature_type"] in (
+                    "revolved_body", "stepped_segment",
+                    "outer_envelope", "flange_profile", "boss")] or cands
             elif role == "counterbore_diameter":
                 cands = _find_by_type("counterbore") or cands
 
@@ -497,6 +723,13 @@ def build_feature_dim_graph(
             matched, match_score, cand_list, note = _try_scored_link(
                 d, role, val_mm, _find_by_type("chamfer"), ("size_mm",), dx, dy
             )
+        elif role == "thread":
+            matched, match_score, cand_list, note = _try_scored_link(
+                d, role, val_mm,
+                _find_by_type("thread", "threaded_blind_hole",
+                              "top_face_thread_position"),
+                ("thread_major_mm", "diameter_mm", "major_mm"),
+                dx, dy)
         elif role == "hole_spacing":
             matched, match_score, cand_list, note = _try_scored_link(
                 d, role, val_mm, _find_by_type("bolt_circle", "hole_pattern"), ("pcd_mm", "spacing_mm"), dx, dy
@@ -504,6 +737,33 @@ def build_feature_dim_graph(
         else:
             note = f"Unassigned — role '{role}' has no feature-binding rule."
 
+        # Depth evidence on the callout must be modeled: a blind /
+        # threaded depth that no matched feature carries (or that
+        # disagrees with the modeled depth) keeps blocking instead
+        # of linking on diameter alone.
+        depth_mm = d.get("depth_mm")
+        if matched is not None and isinstance(depth_mm, (int, float)) \
+                and float(depth_mm) > 0 and not d.get("thru"):
+            mp = matched.get("params", {}) or {}
+            modeled_depths = [
+                float(mp[k]) for k in (
+                    "depth_mm", "thread_depth_mm",
+                    "counterbore_depth_mm", "axial_length_mm")
+                if isinstance(mp.get(k), (int, float))
+                and float(mp[k]) > 0]
+            if not any(abs(md - float(depth_mm)) <= 0.35
+                       for md in modeled_depths):
+                amb_list.append(
+                    f"Depth {float(depth_mm):g} mm on '{d.get('raw_text') or d.get('label')}' "
+                    f"is not modeled on '{matched['id']}'"
+                    + (f" (modeled depth {modeled_depths[0]:g} mm)."
+                       if modeled_depths else
+                       " (no modeled depth)."))
+                note = (
+                    f"Unassigned — callout depth "
+                    f"{float(depth_mm):g} mm not modeled on "
+                    f"'{matched['id']}'.")
+                matched = None
         if matched is not None:
             matched["associated_dimensions"].append(
                 _make_dim_link(d, role, explicit=is_explicit, note=note, match_score=match_score)
@@ -643,10 +903,20 @@ def verify_feature_dim_graph(
                     else:
                         act_v = size_z
                     code = "HEIGHT_ERROR"
-                elif role == "outer_diameter":
-                    # Check largest coaxial cylinder aligned with orient!
+                elif role in ("outer_diameter", "diameter"):
+                    # Largest coaxial cylinder aligned with orient.
+                    # A tessellated round profile has no analytic
+                    # cylinder at the OD, so on round-envelope
+                    # evidence the solid's transverse extent is the
+                    # measured outer diameter.
                     aligned = [c for c in cyls if abs(float(np.dot(c["axis"], orient))) > 0.9]
                     act_v = max((c["diameter"] for c in aligned), default=max(size_x, size_y, size_z))
+                    if (feat.get("params", {}) or {}).get(
+                            "outer_diameter_evidence"):
+                        ext_vec2 = [size_x, size_y, size_z]
+                        transverse = [ext_vec2[i] for i in range(3)
+                                      if i != ax_idx]
+                        act_v = max([act_v] + transverse)
                     code = "OUTER_DIAMETER_ERROR"
                 else:
                     continue

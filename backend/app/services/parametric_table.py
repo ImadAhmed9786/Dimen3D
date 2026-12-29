@@ -112,7 +112,7 @@ def symbol_of(token: str) -> Optional[str]:
 
     Phase 11: footnote-marked symbols ("AP∗", "U∗1") denote the bare
     symbol; Greek angle symbols ("θ", "Wθ") are symbols too. Garbled
-    variant/header rows on SMC-style sheets carry both.
+    variant/header rows on some catalog sheets carry both.
     """
     t = _clean(token)
     t = re.sub(r"[∗*]\d*$", "", t)
@@ -171,7 +171,7 @@ def is_range_or_list_cell(token: str) -> bool:
     """Range ("15~32") or list ("9,10") table cell.
 
     Phase 11: such cells are table-data evidence for row acceptance
-    (Misumi-style variant rows are mostly ranges/lists and were being
+    (some catalog variant rows are mostly ranges/lists and were being
     dropped as non-data), but they must never bind as a single value —
     they are recorded as non-binding cells on the variant instead.
     """

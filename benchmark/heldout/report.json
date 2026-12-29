@@ -1,20 +1,19 @@
 {
   "summary": {
     "n": 22,
-    "elapsed_s": 593.8,
+    "elapsed_s": 1857.1,
     "automatic": {
       "NEEDS CLARIFICATION": 22
     },
     "confirmed": {
-      "NEEDS CLARIFICATION": 21,
-      "PARTIALLY VERIFIED": 1
+      "NEEDS CLARIFICATION": 22
     },
     "failed_auto": 0,
     "failed_confirmed": 0
   },
   "results": [
     {
-      "id": "HELD_01",
+      "id": "FAIR_01",
       "file": "drawings/mfr_misumi_flat-bar-mounting-plate_HRCZA.pdf",
       "format": "vector_pdf",
       "part_type": "flat-bar mounting plate/bracket (parametric)",
@@ -51,7 +50,7 @@
       }
     },
     {
-      "id": "HELD_02",
+      "id": "FAIR_02",
       "file": "drawings/mfr_elesa_handwheel_VAD-XX.pdf",
       "format": "vector_pdf",
       "part_type": "revolved handwheel/flange hub (parametric)",
@@ -87,7 +86,7 @@
       }
     },
     {
-      "id": "HELD_03",
+      "id": "FAIR_03",
       "file": "drawings/mfr_elesa_handwheel_VHT-XX.pdf",
       "format": "vector_pdf",
       "part_type": "revolved lobed handwheel boss/flange (parametric)",
@@ -123,7 +122,7 @@
       }
     },
     {
-      "id": "HELD_04",
+      "id": "FAIR_04",
       "file": "drawings/mfr_igus_igubal-spherical-flange-bearing.pdf",
       "format": "vector_pdf",
       "part_type": "spherical flange bearing housing 2/4-hole (parametric)",
@@ -158,7 +157,7 @@
       }
     },
     {
-      "id": "HELD_05",
+      "id": "FAIR_05",
       "file": "drawings/mfr_smc_mini-free-mount-cylinder_CUJ.pdf",
       "format": "vector_pdf",
       "part_type": "mini free-mount cylinder block housing (parametric)",
@@ -188,14 +187,14 @@
       }
     },
     {
-      "id": "HELD_06",
+      "id": "FAIR_06",
       "file": "drawings/mfr_smc_guide-cylinder_MLGC.pdf",
       "format": "vector_pdf",
       "part_type": "guide cylinder housing/block (parametric)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 23,
+        "unclassified": 26,
         "missing": [
           "Glyph dimension label 'AL' is a symbol with no bound variant value; select a variant to bind it.",
           "Glyph dimension label 'oT' is a symbol with no bound variant value; select a variant to bind it.",
@@ -208,7 +207,7 @@
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
-        "unclassified": 23,
+        "unclassified": 26,
         "confirmations": [
           "units",
           "variant"
@@ -224,7 +223,7 @@
       }
     },
     {
-      "id": "HELD_07",
+      "id": "FAIR_07",
       "file": "drawings/std_jlab_roller_plate_D00000-01-11-2030.pdf",
       "format": "vector_pdf",
       "part_type": "roller plate, 4x threaded holes (inches)",
@@ -236,7 +235,7 @@
           "2 unclassified annotation(s) require engineer review: '.5', '.75'.",
           "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the top profile.",
           "top view has 4 circle(s) (\u00d816.67 mm) no builder could assign to modeled holes/bores.",
-          "top view profile has 15 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "top view profile has 32 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
           "detail view has 1 circle(s) (\u00d87.93 mm) no builder could assign to modeled holes/bores.",
           "detail view profile has 6 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
         ]
@@ -249,14 +248,14 @@
           "2 unclassified annotation(s) require engineer review: '.5', '.75'.",
           "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the top profile.",
           "top view has 4 circle(s) (\u00d816.67 mm) no builder could assign to modeled holes/bores.",
-          "top view profile has 15 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
+          "top view profile has 32 horizontal / 14 vertical levels \u2014 stepped/bent profile not determined by the available dimensions.",
           "detail view has 1 circle(s) (\u00d87.93 mm) no builder could assign to modeled holes/bores.",
           "detail view profile has 6 horizontal / 8 vertical levels \u2014 stepped/bent profile not determined by the available dimensions."
         ]
       }
     },
     {
-      "id": "HELD_08",
+      "id": "FAIR_08",
       "file": "drawings/std_jlab_gem_brackets_67506-00245.pdf",
       "format": "vector_pdf",
       "part_type": "flat/L/corner brackets detail sheet (inches)",
@@ -291,27 +290,27 @@
       }
     },
     {
-      "id": "HELD_09",
+      "id": "FAIR_09",
       "file": "drawings/std_rbc_m81934-1_straight_bushing.pdf",
       "format": "vector_pdf",
       "part_type": "straight bushing AS81934/1 (symbol dims + tolerance table)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 8,
+        "unclassified": 7,
         "missing": [
           "Glyph dimension label unreadable: What is the dimension label for the 39.128 pt V span at region [254.47, 122.64, 288.47, 169.77] (page points)? OCR candidates: none.",
           "Glyph dimension label unreadable: What is the dimension label for the 75.178 pt H span at region [286.31, 177.06, 369.48, 211.06] (page points)? OCR candidates: '(See Table)' (1.00).",
           "Linear dim '.020' (0.51 mm) disagrees with measured span (6.42 mm, \u0394=5.91 mm > 0.113 mm incl. printed label rounding).",
           "Linear dim '.030' (0.76 mm) disagrees with measured span (0.40 mm, \u0394=0.37 mm > 0.113 mm incl. printed label rounding).",
           "Units assumed in \u2014 confirm? (in evidence 8.7 vs mm 1.8; engineer confirmation required for VERIFIED.)",
-          "8 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '15\u00b0 \u00b1 2\u00b0', '-65\u00b0F to +325\u00b0F (-53.9\u00b0C to +162.8\u00b0C)', 'L'."
+          "7 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '15\u00b0 \u00b1 2\u00b0', '-65\u00b0F to +325\u00b0F (-53.9\u00b0C to +162.8\u00b0C)', 'L'."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
         "check_a": "PASS",
-        "unclassified": 8,
+        "unclassified": 7,
         "confirmations": [
           "units",
           "variant"
@@ -319,34 +318,34 @@
         "missing": [
           "Label-span mismatch (scale outlier) in view 'detail': label 'B' = 6.39 mm but its paired span measures 6.55 mm (\u0394=0.17 mm, ratio deviates 2.53% from view median) \u2014 clarification required: which feature does 'B' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'detail': label 'D' = 9.55 mm but its paired span measures 8.22 mm (\u0394=1.33 mm, ratio deviates 16.12% from view median) \u2014 clarification required: which feature does 'D' dimension? Excluded from scale calibration; does not poison the view scale.",
-          "8 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '15\u00b0 \u00b1 2\u00b0', '-65\u00b0F to +325\u00b0F (-53.9\u00b0C to +162.8\u00b0C)', 'L'.",
+          "7 unclassified annotation(s) require engineer review: 'M81934/1 CRES SELF-LUBRICATED STRAIGHT JOURNAL BEARING', 'AS81934 (formerly MIL-B-81934)', '15\u00b0 \u00b1 2\u00b0', '-65\u00b0F to +325\u00b0F (-53.9\u00b0C to +162.8\u00b0C)', 'L'.",
           "Dimension-line scale could not be calibrated within \u00b10.5% \u2014 confirm dimensions manually.",
           "1 bound dimension(s) not modeled (no solid built): '.030/(0.76mm)' (0.762 mm)."
         ]
       }
     },
     {
-      "id": "HELD_10",
+      "id": "FAIR_10",
       "file": "drawings/std_rbc_m81934-2_flanged_bushing.pdf",
       "format": "vector_pdf",
       "part_type": "flanged bushing AS81934/2 (symbol dims + tolerance table)",
       "auto": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 19,
+        "check_a": "WARN",
+        "unclassified": 18,
         "missing": [
           "Label-span mismatch (scale outlier) in view 'detail': label '.015' = 0.38 mm but its paired span measures 4.94 mm (\u0394=4.55 mm, ratio deviates 92.28% from view median) \u2014 clarification required: which feature does '.015' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'detail': label '(1.57mm)' = 1.57 mm but its paired span measures 0.46 mm (\u0394=1.11 mm, ratio deviates 237.66% from view median) \u2014 clarification required: which feature does '(1.57mm)' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'detail': label '(1.14mm)' = 1.14 mm but its paired span measures 5.32 mm (\u0394=4.18 mm, ratio deviates 78.58% from view median) \u2014 clarification required: which feature does '(1.14mm)' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'detail': label '(0.51mm)' = 0.51 mm but its paired span measures 0.29 mm (\u0394=0.22 mm, ratio deviates 78.58% from view median) \u2014 clarification required: which feature does '(0.51mm)' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Units assumed in \u2014 confirm? (in evidence 8.7 vs mm 1.8; engineer confirmation required for VERIFIED.)",
-          "19 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 Max.'."
+          "18 unclassified annotation(s) require engineer review: 'M81934/2 CRES SELF-LUBRICATED FLANGED JOURNAL BEARING', 'AS81934/2 (formerly MIL-B-81934)', '.010\u00b1 .005R', 'F (0.25mm \u00b10.13mm)', '.020 Max.'."
         ]
       },
       "confirmed": {
         "verdict": "NEEDS CLARIFICATION",
-        "check_a": "FAIL",
-        "unclassified": 19,
+        "check_a": "WARN",
+        "unclassified": 18,
         "confirmations": [
           "units",
           "variant"
@@ -354,15 +353,15 @@
         "missing": [
           "Glyph dimension label unreadable: What is the dimension label for the 31.895 pt V span at region [252.02, 120.79, 286.02, 160.69] (page points)? OCR candidates: '+M' (0.96), '11:B00V' (0.55).",
           "Glyph dimension label unreadable: What is the dimension label for the 35.781 pt V span at region [241.65, 118.34, 275.65, 162.12] (page points)? OCR candidates: 'Max.' (0.99), '+M' (1.00), '+:100' (0.91).",
-          "Label-span mismatch (scale outlier) in view 'front': label 'D' = 9.55 mm but its paired span measures 7.38 mm (\u0394=2.17 mm, ratio deviates 29.45% from view median) \u2014 clarification required: which feature does 'D' dimension? Excluded from scale calibration; does not poison the view scale.",
-          "Label-span mismatch (scale outlier) in view 'front': label 'F' = 1.59 mm but its paired span measures 0.67 mm (\u0394=0.92 mm, ratio deviates 137.68% from view median) \u2014 clarification required: which feature does 'F' dimension? Excluded from scale calibration; does not poison the view scale.",
-          "Label-span mismatch (scale outlier) in view 'front': label 'B' = 6.39 mm but its paired span measures 9.05 mm (\u0394=2.67 mm, ratio deviates 29.45% from view median) \u2014 clarification required: which feature does 'B' dimension? Excluded from scale calibration; does not poison the view scale.",
-          "Label-span mismatch (scale outlier) in view 'front': label '.100' = 0.10 mm but its paired span measures 10.69 mm (\u0394=10.59 mm, ratio deviates 99.06% from view median) \u2014 clarification required: which feature does '.100' dimension? Excluded from scale calibration; does not poison the view scale."
+          "Label-span mismatch (scale outlier) in view 'detail': label 'F' = 1.59 mm but its paired span measures 0.86 mm (\u0394=0.72 mm, ratio deviates 83.60% from view median) \u2014 clarification required: which feature does 'F' dimension? Excluded from scale calibration; does not poison the view scale.",
+          "Label-span mismatch (scale outlier) in view 'detail': label '.100' = 0.10 mm but its paired span measures 13.83 mm (\u0394=13.73 mm, ratio deviates 99.28% from view median) \u2014 clarification required: which feature does '.100' dimension? Excluded from scale calibration; does not poison the view scale.",
+          "Label-span mismatch (scale outlier) in view 'detail': label '.015' = 0.38 mm but its paired span measures 4.94 mm (\u0394=4.55 mm, ratio deviates 92.28% from view median) \u2014 clarification required: which feature does '.015' dimension? Excluded from scale calibration; does not poison the view scale.",
+          "Label-span mismatch (scale outlier) in view 'detail': label '(1.57mm)' = 1.57 mm but its paired span measures 0.46 mm (\u0394=1.11 mm, ratio deviates 237.66% from view median) \u2014 clarification required: which feature does '(1.57mm)' dimension? Excluded from scale calibration; does not poison the view scale."
         ]
       }
     },
     {
-      "id": "HELD_11",
+      "id": "FAIR_11",
       "file": "drawings/std_asme_b16-5_weldneck_flange_nps3_cl300.pdf",
       "format": "vector_pdf",
       "part_type": "ASME B16.5 weld-neck flange NPS3 Class300",
@@ -371,21 +370,26 @@
         "check_a": "FAIL",
         "unclassified": 0,
         "missing": [
-          "Parametric drawing: dimensions are symbols (B, CS, SS) keyed to a size table. Select a variant row to bind dimensions: Sch, Sch#2, Sch#3, Sch#4, Sch#5, Sch#6, XXS."
+          "Parametric drawing: dimensions are symbols (B, CS, SS) keyed to a size table. Select a variant row to bind dimensions: Sch, Sch#2, Sch#3, Sch#4, Sch#5, Sch#6, XXS.",
+          "Fillet radius callout(s) 'R 127' (R127 mm) not modeled as exact fillets \u2014 profile polygon extracted from geometry; confirm corner treatment.",
+          "Concentric circle(s) \u00d8126.964, \u00d8168.1, \u00d8209.523 mm around hole \u00d877.917 mm at (104.745, 104.745) mm indicate a counterbore/step whose depth is not determined \u2014 confirm before VERIFIED."
         ]
       },
       "confirmed": {
-        "verdict": "PARTIALLY VERIFIED",
+        "verdict": "NEEDS CLARIFICATION",
         "check_a": "FAIL",
         "unclassified": 0,
         "confirmations": [
           "variant"
         ],
-        "missing": []
+        "missing": [
+          "Fillet radius callout(s) 'R 127' (R127 mm) not modeled as exact fillets \u2014 profile polygon extracted from geometry; confirm corner treatment.",
+          "Concentric circle(s) \u00d8126.964, \u00d8168.1, \u00d8209.523 mm around hole \u00d877.917 mm at (104.745, 104.745) mm indicate a counterbore/step whose depth is not determined \u2014 confirm before VERIFIED."
+        ]
       }
     },
     {
-      "id": "HELD_12",
+      "id": "FAIR_12",
       "file": "drawings/std_ohio_dot_fixed_bearing_FB-1-82.pdf",
       "format": "vector_pdf",
       "part_type": "fixed bridge bearing housing/plates/pin (dimension table)",
@@ -399,7 +403,7 @@
           "Label-span mismatch (scale outlier) in view 'front': label '1 \"' = 25.40 mm but its paired span measures 279.40 mm (\u0394=254.00 mm, ratio deviates 90.91% from view median) \u2014 clarification required: which feature does '1 \"' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'front': label '1000' = 25400.00 mm but its paired span measures 779.40 mm (\u0394=24620.60 mm, ratio deviates 3158.90% from view median) \u2014 clarification required: which feature does '1000' dimension? Excluded from scale calibration; does not poison the view scale.",
           "8 unclassified annotation(s) require engineer review: 'C \"', 'K', '6\" (MIN.)', '1 \" PREFORMED', '1 \" \u00d8 x 1'-7\" ANCHOR RODS'.",
-          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile."
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined."
         ]
       },
       "confirmed": {
@@ -412,12 +416,12 @@
           "Label-span mismatch (scale outlier) in view 'front': label '1 \"' = 25.40 mm but its paired span measures 279.40 mm (\u0394=254.00 mm, ratio deviates 90.91% from view median) \u2014 clarification required: which feature does '1 \"' dimension? Excluded from scale calibration; does not poison the view scale.",
           "Label-span mismatch (scale outlier) in view 'front': label '1000' = 25400.00 mm but its paired span measures 779.40 mm (\u0394=24620.60 mm, ratio deviates 3158.90% from view median) \u2014 clarification required: which feature does '1000' dimension? Excluded from scale calibration; does not poison the view scale.",
           "8 unclassified annotation(s) require engineer review: 'C \"', 'K', '6\" (MIN.)', '1 \" PREFORMED', '1 \" \u00d8 x 1'-7\" ANCHOR RODS'.",
-          "Plate thickness not determined: no front/side elevation segmented and no thickness/stock dimension bound to the front profile."
+          "Generic plate: front view outer profile could not be closed from segmented geometry \u2014 profile not determined."
         ]
       }
     },
     {
-      "id": "HELD_13",
+      "id": "FAIR_13",
       "file": "drawings/std_skf_fsnl517_plummer_housing.pdf",
       "format": "vector_pdf",
       "part_type": "SKF FSNL517 split plummer housing (symbol dims + numeric table)",
@@ -443,7 +447,7 @@
       }
     },
     {
-      "id": "HELD_14",
+      "id": "FAIR_14",
       "file": "drawings/uni_vtu_plummer-block_details.pdf",
       "format": "raster_pdf",
       "part_type": "plummer block detail set (base/cap/brasses/bolt/shaft)",
@@ -475,7 +479,7 @@
       }
     },
     {
-      "id": "HELD_15",
+      "id": "FAIR_15",
       "file": "drawings/uni_avit_flanged-coupling_unprotected_details.pdf",
       "format": "raster_pdf",
       "part_type": "unprotected flanged coupling details",
@@ -507,7 +511,7 @@
       }
     },
     {
-      "id": "HELD_16",
+      "id": "FAIR_16",
       "file": "drawings/uni_avit_screw-jack_details.pdf",
       "format": "raster_pdf",
       "part_type": "screw jack body/nut/cup/spindle details",
@@ -539,7 +543,7 @@
       }
     },
     {
-      "id": "HELD_17",
+      "id": "FAIR_17",
       "file": "drawings/uni_avit_bushed-bearing_details.pdf",
       "format": "raster_pdf",
       "part_type": "bushed bearing body + bush",
@@ -567,7 +571,7 @@
       }
     },
     {
-      "id": "HELD_18",
+      "id": "FAIR_18",
       "file": "drawings/uni_avit_piston-with-pin_details.pdf",
       "format": "raster_pdf",
       "part_type": "piston with pin and rings",
@@ -599,7 +603,7 @@
       }
     },
     {
-      "id": "HELD_19",
+      "id": "FAIR_19",
       "file": "drawings/uni_avit_gib-and-cotter-joint_details.pdf",
       "format": "raster_pdf",
       "part_type": "gib and cotter joint fork/eye ends",
@@ -629,7 +633,7 @@
       }
     },
     {
-      "id": "HELD_20",
+      "id": "FAIR_20",
       "file": "drawings/uni_stannes_flange-coupling_protected_details.pdf",
       "format": "raster_pdf",
       "part_type": "protected flanged coupling details",
@@ -657,7 +661,7 @@
       }
     },
     {
-      "id": "HELD_21",
+      "id": "FAIR_21",
       "file": "drawings/uni_stannes_stuffing-box_details.pdf",
       "format": "raster_pdf",
       "part_type": "stuffing box body/gland/bush",
@@ -685,7 +689,7 @@
       }
     },
     {
-      "id": "HELD_22",
+      "id": "FAIR_22",
       "file": "drawings/uni_stannes_machine-vice_base-endplate.pdf",
       "format": "raster_pdf",
       "part_type": "machine vice base plate + end plate + screw",

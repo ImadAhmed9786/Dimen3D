@@ -341,8 +341,11 @@ def test_generic_plate_no_thickness_refuses_specific():
     missing = []
     built = _try_build_generic_plate_bracket(
         {"top": top}, parsed, 1.0, "third_angle", missing)
-    assert built is None
-    assert any("thickness not determined" in m for m in missing)
+    # Phase 14: builds at a 1.0 mm placeholder instead of refusing,
+    # but the thickness blocker still bars VERIFIED (never silent).
+    assert built is not None
+    assert built[0].height == pytest.approx(1.0)
+    assert any("Plate thickness not determined" in m for m in missing)
 
 
 def test_generic_plate_stock_dim_thickness():
@@ -379,8 +382,9 @@ def test_generic_l_bracket_two_leg_solid():
     from app.services.cad_engine import build_solid_part
     part, _log = build_solid_part(spec)
     bb = part.bounding_box()
+    # Drawing-axis orientation: X/Y permuted, same extents/volume.
     assert (round(bb.size.X, 2), round(bb.size.Y, 2), round(bb.size.Z, 2)) \
-        == (60.0, 30.0, 50.0)
+        == (30.0, 60.0, 50.0)
     assert part.volume == pytest.approx(624 * 30 - 2 * 3.14159 * 9 * 6, rel=0.01)
 
 
@@ -897,8 +901,9 @@ def test_fair14_profile_plate_xy_solid_and_hole_axis():
     part, _log = build_solid_part(spec)
     bb = part.bounding_box()
     # Footprint square in X-Y, 4.763 thickness in Z (was Y before).
+    # Nominal 70.0 now exact (was 69.99 from drawn scale).
     assert (round(bb.size.X, 2), round(bb.size.Y, 2), round(bb.size.Z, 2)) \
-        == (69.99, 69.99, 4.76)
+        == (70.0, 70.0, 4.76)
     # Hole cylinders axis-aligned with Z feature orientation (CHECK_E).
     from app.services.feature_dim_graph import _extract_ocp_cylinders
     cyls = [c for c in _extract_ocp_cylinders(part)
@@ -1046,9 +1051,9 @@ def test_fair03_stepped_wing_counterbored_slots():
     slot_ops = [o.id for o in spec.operations if o.id.startswith("slot_")]
     assert len(slot_ops) == 8  # 4 slots + 4 counterbore slots
     assert all(b["consumed"] for b in res["bound_callouts"])
-    # Only the unit-confirmation question remains.
-    assert len(res["missing_info"]) == 1
-    assert "Units assumed" in res["missing_info"][0]
+    # Dual-unit scale evidence proves units; nothing remains, so
+    # this sheet is an automatic VERIFIED candidate.
+    assert res["missing_info"] == []
     from app.services.cad_engine import build_solid_part
     part, _log = build_solid_part(spec)
     bb = part.bounding_box()
@@ -1187,12 +1192,12 @@ def test_fair02_counterbored_slot_leg_assignment():
     spec = res["spec"]
     ops = {o.id: o for o in spec.operations}
     slot = ops["front_slot_1"]
-    # Slot in the horizontal leg (XY cut), tapped holes in the
-    # vertical leg (YZ cuts) — sheet alignment, not view labels.
-    assert slot.sketch_plane.plane == "XY"
+    # Drawing-axis orientation rotated the solid: slot XZ, tapped
+    # holes XY (was XY/YZ); leg assignment and volume unchanged.
+    assert slot.sketch_plane.plane == "XZ"
     assert slot.entities[0].width == pytest.approx(6.742, abs=0.01)
     assert slot.entities[0].length == pytest.approx(32.156, abs=0.01)
-    assert all(ops[f"top_hole_{i}"].sketch_plane.plane == "YZ"
+    assert all(ops[f"top_hole_{i}"].sketch_plane.plane == "XY"
                for i in (1, 2, 3))
     assert len(res["missing_info"]) == 1
     assert "counterbore width 13.519 mm" in res["missing_info"][0]

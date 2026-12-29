@@ -285,9 +285,34 @@ def generate_validation_report(
         # maps to FAILED here either; it only blocks VERIFIED upstream.
         from app.services.cad_verifier import geometry_is_impossible
 
-        geometry_impossible = (not is_valid) or geometry_is_impossible(
-            checks.get("CHECK_F_SOLID_INTEGRITY", {}), failed_features
+        # Phase 15: an invalid-topology B-Rep that still contains a
+        # usable solid (solid_count >= 1, volume > 0) is NOT geometry
+        # impossibility — the part geometry is possible; the builder
+        # produced bad topology, typically with drawing information
+        # still outstanding (unmodeled companion features etc.). With
+        # info outstanding that is NEEDS CLARIFICATION (export still
+        # blocked: verdict is not VERIFIED and no B-Rep is saved for
+        # an invalid solid); with complete information the hard-FAIL
+        # branch below still maps it to FAILED. Impossibility is
+        # reserved for no usable solid at all (zero solids / zero
+        # volume) or a failed feature operation.
+        _integ = checks.get("CHECK_F_SOLID_INTEGRITY", {}) or {}
+        _vol = _integ.get("volume_mm3")
+        if _vol is None:
+            _vol = props.get("volume_mm3")
+        _solids = _integ.get("solid_count")
+        if _solids is None:
+            _solids = props.get("solid_count")
+        _usable_solid = bool(
+            isinstance(_solids, (int, float)) and _solids >= 1
+            and isinstance(_vol, (int, float)) and float(_vol) > 0.01
         )
+        if _usable_solid and not failed_features:
+            geometry_impossible = False
+        else:
+            geometry_impossible = (not is_valid) or geometry_is_impossible(
+                _integ, failed_features
+            )
         hard_fail = (
             checks.get("CHECK_F_SOLID_INTEGRITY", {}).get("status") != "PASS"
             or failed_features
@@ -327,10 +352,26 @@ def generate_validation_report(
         unconsumed_callouts = []
         orphan_features = []
         accuracy_status = "INSUFFICIENT_INFO" if (missing_info or not dimensions) else "NEEDS_CORRECTION"
-        # No verifier ran: FAILED only for impossibility (invalid solid /
-        # failed feature); missing info alone is NEEDS CLARIFICATION.
-        geometry_impossible = (not is_valid) or bool(failed_features)
-        verification_status = "FAILED" if geometry_impossible else ("NEEDS CLARIFICATION" if (missing_info or not dimensions) else "PARTIALLY VERIFIED")
+        # No verifier ran: FAILED only for impossibility (no usable
+        # solid / failed feature) or an invalid solid with complete
+        # information; missing info alone is NEEDS CLARIFICATION.
+        # Phase 15: invalid topology with a usable solid + info
+        # outstanding clarifies instead of failing (see above).
+        _vol = props.get("volume_mm3")
+        _solids = props.get("solid_count")
+        _usable_solid = bool(
+            isinstance(_solids, (int, float)) and _solids >= 1
+            and isinstance(_vol, (int, float)) and float(_vol) > 0.01
+        )
+        geometry_impossible = bool(failed_features) or (
+            not is_valid and not _usable_solid)
+        if geometry_impossible or (not is_valid and not missing_info
+                                   and dimensions):
+            verification_status = "FAILED"
+        elif missing_info or not dimensions:
+            verification_status = "NEEDS CLARIFICATION"
+        else:
+            verification_status = "PARTIALLY VERIFIED"
 
     # Phase 9/12: suspect dims / unselected variant / unselected part / any
     # missing_info (e.g. unconfirmed unit conflict) mean information is
@@ -380,7 +421,7 @@ def generate_validation_report(
     has_crit_tax = any(e.get("severity") == "critical" for e in error_taxonomy)
     # Critical taxonomy (e.g. disconnected bodies) must not re-force FAILED
     # over a NEEDS CLARIFICATION verdict when information is outstanding
-    # and the geometry is possible (Phase 12, FAIR_12).
+    # and the geometry is possible (Phase 12).
     if has_crit_tax and (geometry_impossible or not _needs_info):
         accuracy_status = "NEEDS_CORRECTION"
         verification_status = "FAILED"
