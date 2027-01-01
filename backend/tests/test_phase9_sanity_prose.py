@@ -185,9 +185,16 @@ def test_dimensional_tokens_stay_unclassified_and_blocking():
     # Phase 12: explicit-unit / fit / hole / quantity / angle tokens now
     # classify as BOUND dimensions (recorded with value, reconciled against
     # the modeled spec downstream; unmatched bound dims block there).
-    bound = ["±0.1", "100 mm", "25.4 mm", "Ø 25.4 THRU", "4xØ10", "36h7", "50H7", "H7"]
+    # Phase 15: bare labels ("36", "36.5") also bind -- but ONLY with
+    # strong metric evidence elsewhere on the sheet (explicit mm dims
+    # below); the value is recorded for reconciliation, not dismissed.
+    # Alone, a bare number still stays unclassified and blocking.
+    # Phase 21: inch fraction with explicit inch mark ("1/2\"") binds as
+    # fraction_dimension (value preserved, reconciled downstream).
+    bound = ["±0.1", "100 mm", "25.4 mm", "Ø 25.4 THRU", "4xØ10", "36h7", "50H7", "H7",
+             "36", "36.5", "1/2\""]
     dimensional = [
-        "36", "36.5", "(25)", "10-20", "1/2\"",
+        "(25)", "10-20",
         "Ø10", "R5", "4x holes Ø8 THRU",
         "dH7", "D1", "L1", "L=120", "D = 36",
         "100 x 60", "M8x1.25 pilot hole depth",  # see note below
@@ -203,6 +210,10 @@ def test_dimensional_tokens_stay_unclassified_and_blocking():
     non_geo, unclassified = _classify(dimensional + bound)
     assert set(unclassified) == set(dimensional), non_geo
     assert all(t in non_geo for t in bound), non_geo
+    # Bare numbers without sheet unit evidence never bind.
+    for bare in ("36", "36.5"):
+        _, alone_unclassified = _classify([bare])
+        assert alone_unclassified == [bare]
 
 
 def test_existing_categories_preserved():

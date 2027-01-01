@@ -182,6 +182,8 @@ def _run_fair3(eid):
     from app.database import init_db
     from app.main import app
 
+    if not (FAIR3 / "manifest.json").exists():
+        pytest.skip("fair3 drawings not present")
     manifest = json.loads((FAIR3 / "manifest.json").read_text())
     entry = next(e for e in manifest if e["id"] == eid)
     fp = FAIR3 / entry["file"]

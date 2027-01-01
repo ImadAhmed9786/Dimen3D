@@ -152,7 +152,9 @@ export const api = {
     payload: {
       confirmations: Array<{
         key: string;
-        value_mm: number;
+        value_mm?: number;
+        value?: string;
+        candidate_id?: string;
         feature_id?: string;
         role?: string;
         evidence?: string;

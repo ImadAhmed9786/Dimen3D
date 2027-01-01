@@ -35,6 +35,12 @@ export interface MissingDimEntry {
   note: string;
 }
 
+export interface EvidenceGuard {
+  weak: boolean;
+  question: string;
+  reasons: string[];
+}
+
 export interface EstimateMissingResult {
   part_type: PartType;
   anchor_mm: number;
@@ -45,6 +51,8 @@ export interface EstimateMissingResult {
   updated_parameters: ParametricModelSpec;
   ai_vision_used: boolean;
   ai_reasoning: string | null;
+  evidence_guard_blocked?: boolean;
+  evidence_guard_question?: string;
 }
 
 export type DimensionKind =
@@ -431,6 +439,7 @@ export interface CadResult {
   feature_tree: CadFeatureNode[];
   mesh: CadMesh;
   properties: SolidProperties;
+  is_placeholder?: boolean;
 }
 
 export interface ExportRecord {
@@ -467,6 +476,9 @@ export interface ValidationReport {
     status: string;
   }>;
   accuracy_status?: 'VERIFIED' | 'NEEDS_CORRECTION' | 'INSUFFICIENT_INFO';
+  verification_status?: string;
+  preview_is_placeholder?: boolean;
+  placeholder_reason?: string;
   verification_image_url?: string;
   checks?: Record<string, Record<string, unknown>>;
   iteration_history?: Array<{
@@ -509,6 +521,20 @@ export interface ConversionSummary {
   updated_at: string;
 }
 
+export interface DepictionCandidate {
+  candidate_id: string;
+  role: string;
+  value_mm: number;
+  measured_mm: number;
+  symbol: string | null;
+  residual_mm: number | null;
+  margin_mm: number | null;
+  exact_scale: boolean;
+  status: string;
+  hole_count?: number;
+  hole_diameter_mm?: number;
+}
+
 export interface ConversionDetail extends ConversionSummary {
   preview_url: string | null;
   analysis: {
@@ -529,6 +555,15 @@ export interface ConversionDetail extends ConversionSummary {
       missing_info: string[];
     };
     extracted_profile?: { vertex_count: number; hole_count: number; aspect_h_over_w: number };
+    evidence_guard?: EvidenceGuard;
+    catalog_binding?: {
+      confirmable_candidates?: DepictionCandidate[];
+      confirmed_candidates_applied?: Array<{
+        candidate_id: string; role: string; applied: boolean;
+        value_mm?: number | null; reason?: string;
+      }>;
+      remaining_symbols?: string[];
+    } | null;
     rotate_deg?: number;
     pdf_info?: {
       page_count: number;

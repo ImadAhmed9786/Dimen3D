@@ -603,6 +603,92 @@ def _raster_ortho_subviews(comps: List[Dict[str, Any]], rw: float,
     return out
 
 
+def _raster_stacked_subviews(comps: List[Dict[str, Any]], rw: float,
+                             rh: float) -> List[Dict[str, Any]]:
+    """Phase 42: stacked top+front projection pair in one raster image.
+
+    Symmetric companion to _raster_ortho_subviews (side-by-side
+    front+side sharing height): catalog raster drawings also stack a
+    near-square plan view over/under a shallow front elevation sharing
+    its width. Only the unambiguous pair -- exactly two geometry
+    groups, strong horizontal overlap, widths within 25%, one
+    near-square face and one shallow companion -- is classified
+    top/front; anything else returns [] (no guessed view roles)."""
+    large = [c for c in comps
+             if c["w"] >= 0.32 * rw and c["h"] >= 5.0 and c["area"] >= 25]
+    if len(large) < 2:
+        return []
+    groups: List[List[Dict[str, Any]]] = []
+    for c in sorted(large, key=lambda c: c["bbox"][1]):
+        placed = False
+        for g in groups:
+            gx0 = min(x["bbox"][0] for x in g)
+            gx1 = max(x["bbox"][2] for x in g)
+            gy0 = min(x["bbox"][1] for x in g)
+            gy1 = max(x["bbox"][3] for x in g)
+            y_gap = max(c["bbox"][1] - gy1, gy0 - c["bbox"][3], 0.0)
+            x_ov = min(c["bbox"][2], gx1) - max(c["bbox"][0], gx0)
+            # Merge only near-touching components (halves of one
+            # view); a stacked companion sits across a dimension
+            # gap, so a loose merge would fuse the pair into one.
+            if y_gap <= max(6.0, 0.03 * rh) and x_ov >= 0.5 * min(
+                    c["w"], gx1 - gx0):
+                g.append(c)
+                placed = True
+                break
+        if not placed:
+            groups.append([c])
+    boxes = []
+    for g in groups:
+        bb = [min(x["bbox"][0] for x in g), min(x["bbox"][1] for x in g),
+              max(x["bbox"][2] for x in g), max(x["bbox"][3] for x in g)]
+        if bb[2] - bb[0] >= 16.0 and bb[3] - bb[1] >= 10.0:
+            boxes.append({"bbox": [round(v, 2) for v in bb],
+                          "w": round(bb[2] - bb[0], 2),
+                          "h": round(bb[3] - bb[1], 2),
+                          "components": len(g)})
+    if len(boxes) != 2:
+        return []
+    boxes.sort(key=lambda b: b["bbox"][1])
+    a, b = boxes
+    x_ov = min(a["bbox"][2], b["bbox"][2]) - max(a["bbox"][0],
+                                                 b["bbox"][0])
+    if x_ov < 0.7 * min(a["w"], b["w"]):
+        return []
+    if abs(a["w"] - b["w"]) > 0.25 * max(a["w"], b["w"]):
+        return []  # not projection-aligned companions
+    face, elev = (a, b) if a["h"] >= b["h"] else (b, a)
+    if not (0.65 <= face["h"] / max(face["w"], 1.0) <= 1.5):
+        return []
+    if elev["h"] > 0.55 * face["h"]:
+        return []  # two face views: roles ambiguous, do not guess
+    out = []
+    for box, vt in ((face, "top"), (elev, "front")):
+        bb = box["bbox"]
+        out.append({
+            "bbox": bb, "ink_bbox": list(bb),
+            "w": box["w"], "h": box["h"],
+            "cx": round(0.5 * (bb[0] + bb[2]), 2),
+            "cy": round(0.5 * (bb[1] + bb[3]), 2),
+            "segs": [], "circles": [],
+            "view_type": vt,
+            "classification_source": "raster_ink_subview",
+            "source": "raster_image",
+            "ink_component_count": box["components"],
+            "isometric_suspect": False,
+            "is_elevation": vt == "front",
+            "circular_face": None,
+            "end_view_likely": vt == "top",
+            "has_hatching": False,
+            "diag_length_frac": 0.0,
+            "iso_axis_diag_frac": 0.0,
+            "best_pair_score": round(
+                x_ov / max(min(a["w"], b["w"]), 1.0), 3),
+            "plan_profile_likely": vt == "top",
+        })
+    return out
+
+
 def _raster_line_art_views(page: Any, pw: float,
                            ph: float) -> List[Dict[str, Any]]:
     """Embedded raster line drawings (catalog sheets whose views are
@@ -701,8 +787,9 @@ def _raster_line_art_views(page: Any, pw: float,
             # than the tight ink bbox above.
             _comps = _raster_ink_components(
                 gray < 170.0, zoom, float(r.x0), float(r.y0))
-            _subviews = [] if isometric else _raster_ortho_subviews(
-                _comps, rw, rh)
+            _subviews = [] if isometric else (
+                _raster_ortho_subviews(_comps, rw, rh)
+                or _raster_stacked_subviews(_comps, rw, rh))
             _hole_ink: List[Dict[str, Any]] = []
             if isometric and _comps:
                 _main = max(_comps, key=lambda c: c["w"] * c["h"])

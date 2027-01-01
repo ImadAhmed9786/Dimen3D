@@ -438,6 +438,165 @@ def resolve_identical_hole_ambiguities(fdg: Dict[str, Any]) -> None:
     fdg["summary"] = summary
 
 
+# Phase 46: linear (unknown/linear-kind) dimension assignment.
+# A bare linear label carries no role word, so it previously had NO
+# binding rule and always blocked as unconsumed, even when its
+# arrowhead span was witnessed and its value matched exactly one
+# modeled linear parameter.  Binding now requires ALL of: span /
+# witness evidence on the dim (never value-only OCR text), an exact
+# +-0.1 mm match to a modeled LINEAR parameter (diameter/radius/
+# pitch-circle/thread parameters excluded -- those need their
+# symbol), axis consistency when the dim axis is known, and a
+# unique (feature, parameter) hit after view scoping (multiple keys
+# on the SAME feature at the same value, e.g. a square envelope,
+# still bind to that one feature).  Anything else stays unassigned
+# with the candidate list.  Gates unchanged.
+_LINEAR_KEYS_H = ("length_mm", "width_mm", "spacing_mm", "pitch_mm",
+                  "x_from_left_mm", "x_from_centre_mm",
+                  "axial_length_mm", "hex_across_flats_mm")
+_LINEAR_KEYS_V = ("height_mm", "total_height_mm", "thickness_mm",
+                  "base_thickness_mm", "depth_mm",
+                  "counterbore_depth_mm", "width_mm",
+                  "y_from_bottom_mm", "y_from_centre_mm")
+_SPAN_EVIDENCE_SOURCES = ("vector_dim_line", "vector_ordinate_dim",
+                          "explicit_vector", "dimension_line",
+                          "arrowhead_bound")
+
+
+def _has_span_evidence(d: Dict[str, Any]) -> bool:
+    if str(d.get("source") or "") in _SPAN_EVIDENCE_SOURCES:
+        return True
+    for k in ("measured_span_pt", "span_px", "span_mm", "tip1",
+              "bound_evidence", "bound_to", "witness_tips"):
+        v = d.get(k)
+        if isinstance(v, (int, float)) and float(v) > 0:
+            return True
+        if v:
+            return True
+    return bool(d.get("axis")) and bool(d.get("view_type"))
+
+
+def _linear_exact_hits(feat_list, d, val_mm):
+    axis = str(d.get("axis") or "").upper()
+    keys = (_LINEAR_KEYS_H if axis == "H" else
+            _LINEAR_KEYS_V if axis == "V" else
+            tuple(dict.fromkeys(_LINEAR_KEYS_H + _LINEAR_KEYS_V)))
+    hits = []
+    for f in feat_list:
+        for k in keys:
+            v = (f.get("params") or {}).get(k)
+            if isinstance(v, (int, float)) and float(v) > 0 \
+                    and abs(float(v) - val_mm) <= 0.1:
+                hits.append((f, k, float(v)))
+    view = str(d.get("view_type") or "").strip().lower()
+    if len({h[0]["id"] for h in hits}) > 1 and view:
+        scoped = [h for h in hits
+                  if str(h[0].get("source_view") or "").strip().lower()
+                  == view]
+        if len({h[0]["id"] for h in scoped}) == 1:
+            hits = scoped
+    return hits
+
+
+def _resolve_duplicate_and_identical(graph: Dict[str, Any]) -> None:
+    """Phase 46: multi-view repeats + identical-feature ties.
+
+    (a) A callout repeated verbatim in another view (same role,
+    value within +-0.1 mm, same normalized raw text, no quantity
+    prefix) whose twin already linked is corroboration of the same
+    feature, not a second unmodeled feature.
+    (b) A scored tie between >=2 candidates of the SAME feature
+    type whose modeled parameter equals the callout within
+    +-0.1 mm is indistinguishable (generalizes the identical-hole
+    rule to chamfers/fillets/threads/steps/slots/depths/spacings);
+    link to all tied.  Mixed-type or value-mismatched ties stay
+    ambiguous.  Thresholds unchanged."""
+    features = {f.get("id"): f for f in graph.get("features") or []}
+    linked = {}
+    for f in graph.get("features") or []:
+        for a in f.get("associated_dimensions") or []:
+            raw = re.sub(r"\s+", "", str(a.get("raw_text") or "")).lower()
+            if raw and isinstance(a.get("value_mm"), (int, float)):
+                linked.setdefault((a.get("role"), raw), []).append(
+                    (f, float(a["value_mm"])))
+    kept, resolved_notes = [], []
+    for dim in graph.get("unassigned_dimensions") or []:
+        role, value = dim.get("role"), dim.get("value_mm")
+        raw = str(dim.get("raw_text") or "")
+        qty = re.match(r"\s*\(?\d+\s*[xX\u00d7](?=[\s\u00d8\u00f8\d])", raw)
+        targets, why = [], ""
+        if not qty and isinstance(value, (int, float)):
+            key = (role, re.sub(r"\s+", "", raw).lower())
+            twins = [(f, v) for f, v in linked.get(key, [])
+                     if abs(v - float(value)) <= 0.1]
+            if twins:
+                targets = list({f["id"]: f for f, _v in twins}.values())
+                why = ("verbatim multi-view repeat of a linked "
+                       "callout; corroborates the same feature")
+        if not targets and isinstance(value, (int, float)) and role in (
+                "chamfer", "fillet_radius", "thread", "step_length",
+                "step_height", "slot_length", "slot_width",
+                "hole_depth", "pocket_depth", "wall_thickness",
+                "hole_spacing"):
+            cands = dim.get("candidates") or []
+            scores = [float(c["score"]) for c in cands
+                      if isinstance(c.get("score"), (int, float))]
+            tied = [c for c in cands
+                    if isinstance(c.get("score"), (int, float))
+                    and scores
+                    and float(c["score"]) <= min(scores) + AMBIGUITY_MARGIN
+                    and isinstance(c.get("feature_value_mm"), (int, float))
+                    and abs(float(c["feature_value_mm"])
+                            - float(value)) <= 0.1]
+            types = {c.get("feature_type") for c in tied}
+            # A thread tied between plain holes is NOT resolved:
+            # which hole is threaded is real, unmodeled information.
+            if role == "thread" and not all(
+                    "thread" in str(t) for t in types):
+                types = set()
+            if len(tied) >= 2 and len(types) == 1:
+                targets = [features[c["feature_id"]] for c in tied
+                           if c.get("feature_id") in features]
+                why = (f"tie between {len(targets)} identical "
+                       f"{next(iter(types))} features at the callout "
+                       "value; indistinguishable")
+        if not targets:
+            kept.append(dim)
+            continue
+        for f in targets:
+            f.setdefault("associated_dimensions", []).append({
+                "dim_id": dim.get("dim_id"), "role": role,
+                "value_mm": value, "raw_text": raw,
+                "source": dim.get("source"),
+                "explicit": dim.get("explicit", False),
+                "confidence": dim.get("confidence"),
+                "note": f"{role} {float(value):g} mm: {why}.",
+                "match_score": dim.get("match_score")})
+        resolved_notes.append((role, float(value)))
+    if not resolved_notes:
+        return
+    graph["unassigned_dimensions"] = kept
+    remaining = {(d.get("role"), float(d["value_mm"]))
+                 for d in kept if isinstance(d.get("value_mm"), (int, float))}
+    graph["ambiguities"] = [
+        a for a in graph.get("ambiguities") or []
+        if not any((r, v) not in remaining and (
+            a.startswith(f"Ambiguous {r} {v:g} mm")
+            or a.startswith(f"Low-confidence {r} {v:g} mm"))
+            for r, v in resolved_notes)]
+    graph["resolved_ambiguities"] = list(
+        graph.get("resolved_ambiguities") or []) + [
+        f"{r} {v:g} mm resolved (duplicate/identical-feature rule)."
+        for r, v in resolved_notes]
+    summary = graph.get("summary") or {}
+    summary["unassigned_dim_count"] = len(kept)
+    summary["ambiguity_count"] = len(graph["ambiguities"])
+    summary["explicit_associated_dim_count"] = sum(
+        1 for f in graph.get("features") or []
+        for a in f.get("associated_dimensions") or [] if a.get("explicit"))
+    graph["summary"] = summary
+
+
 def build_feature_dim_graph(
     features: List[Dict[str, Any]],
     extracted_dims: List[Dict[str, Any]],
@@ -582,8 +741,48 @@ def build_feature_dim_graph(
         cand_list: List[Dict[str, Any]] = []
         note = ""
 
+        # 0. Phase 25: parametric variant values. A bound symbol value
+        # (engineer-selected size-table row) is consumed only when it
+        # matches exactly one modeled feature parameter within
+        # +-0.1 mm; zero or multiple matches stay unassigned with a
+        # precise note (never force-linked by symbol name alone).
+        if str(d.get("kind") or "") == "parametric_symbol":
+            _hits = []
+            for _f in feat_list:
+                for _k, _v in (_f.get("params") or {}).items():
+                    if isinstance(_v, (int, float)) and _v > 0 \
+                            and any(tok in _k for tok in (
+                                "length", "width", "height",
+                                "diameter", "thickness", "depth",
+                                "pitch", "spacing")) \
+                            and abs(float(_v) - val_mm) <= 0.1:
+                        _hits.append((_f, _k, float(_v)))
+            _distinct = {(h[0]["id"], h[1]) for h in _hits}
+            if len(_distinct) == 1:
+                matched = _hits[0][0]
+                match_score = 0.0
+                note = (f"Parametric symbol "
+                        f"'{d.get('symbol') or d.get('label')}' "
+                        f"{val_mm:g} mm matches modeled "
+                        f"{matched['id']}.{_hits[0][1]}="
+                        f"{_hits[0][2]:g} mm within +-0.1 mm "
+                        "(unique feature-parameter match).")
+            elif _hits:
+                note = (f"Unassigned — parametric symbol "
+                        f"'{d.get('symbol') or d.get('label')}' "
+                        f"{val_mm:g} mm matches "
+                        f"{len(_distinct)} modeled parameters; "
+                        "which feature does it dimension?")
+                amb_list.append(note)
+            else:
+                note = (f"Unassigned — parametric symbol "
+                        f"'{d.get('symbol') or d.get('label')}' "
+                        f"{val_mm:g} mm matches no modeled feature "
+                        "parameter within +-0.1 mm; the variant "
+                        "value is not modeled.")
+
         # 1. Outer envelope dimensions (explicit axis role)
-        if role in ("length", "width", "height", "thickness"):
+        elif role in ("length", "width", "height", "thickness"):
             envs = _find_by_type("outer_envelope", "revolved_body")
             if envs:
                 matched = envs[0]
@@ -621,6 +820,32 @@ def build_feature_dim_graph(
                 cands = _find_by_type("counterbore") or cands
 
             qty = _extract_callout_qty(d) if role == "diameter" else None
+            # Phase 27: a quantity Ø leader may dimension corner
+            # arcs (4x Ø40.44 = four R20.22 profile corners), not
+            # holes.  Bind only to a modeled corner_arc feature
+            # with matching diameter and count >= quantity.
+            if qty is not None:
+                _arc = next((
+                    c for c in _find_by_type("corner_arc")
+                    if isinstance((c.get("params") or {}).get(
+                        "diameter_mm"), (int, float))
+                    and abs(float(c["params"]["diameter_mm"])
+                            - val_mm) <= 0.1
+                    and int((c.get("params") or {}).get(
+                        "count") or 0) >= qty), None)
+                if _arc is not None:
+                    _arc["associated_dimensions"].append(
+                        _make_dim_link(
+                            d, role, explicit=is_explicit,
+                            note=(f"{qty}× Ø{val_mm:g} mm bound to "
+                                  f"corner arcs R{val_mm / 2:g} mm "
+                                  f"({_arc['id']}, "
+                                  f"{_arc['params'].get('count')} "
+                                  "corners), not holes."),
+                            match_score=0.0))
+                    if is_explicit:
+                        _arc["explicit_or_inferred"] = "explicit"
+                    continue
             if qty is not None and cands:
                 hole_cands = [c for c in cands if c["feature_type"] in ("through_hole", "blind_hole", "counterbore", "central_bore")]
                 dim_vt = str(d.get("view_type") or "").strip().lower()
@@ -724,16 +949,80 @@ def build_feature_dim_graph(
                 d, role, val_mm, _find_by_type("chamfer"), ("size_mm",), dx, dy
             )
         elif role == "thread":
-            matched, match_score, cand_list, note = _try_scored_link(
-                d, role, val_mm,
-                _find_by_type("thread", "threaded_blind_hole",
-                              "top_face_thread_position"),
-                ("thread_major_mm", "diameter_mm", "major_mm"),
-                dx, dy)
+            _thread_cands = _find_by_type(
+                "thread", "threaded_blind_hole",
+                "top_face_thread_position")
+            if _thread_cands:
+                matched, match_score, cand_list, note = _try_scored_link(
+                    d, role, val_mm, _thread_cands,
+                    ("thread_major_mm", "diameter_mm", "major_mm"),
+                    dx, dy)
+            else:
+                # Builders often model a threaded hole as a plain
+                # hole at the major diameter.  Bind only an exact
+                # +-0.1 mm, unique modeled hole; zero/multiple
+                # exact holes stay unassigned (never scored).
+                _exact = [c for c in _find_by_type(
+                    "through_hole", "blind_hole", "counterbore",
+                    "central_bore")
+                    if isinstance((c.get("params") or {}).get(
+                        "diameter_mm"), (int, float))
+                    and abs(float(c["params"]["diameter_mm"])
+                            - val_mm) <= 0.1]
+                if len(_exact) == 1:
+                    matched = _exact[0]
+                    match_score = 0.0
+                    note = (f"Thread M{val_mm:g} bound to modeled "
+                            f"hole {matched['id']} at exactly the "
+                            "major diameter (unique exact hole; no "
+                            "thread feature modeled).")
+                else:
+                    note = (f"Unassigned — thread M{val_mm:g} matches "
+                            f"{len(_exact)} modeled hole(s) at the "
+                            "major diameter; which hole is threaded?")
+                    cand_list = [
+                        {"feature_id": c["id"],
+                         "feature_type": c["feature_type"],
+                         "score": 0.0,
+                         "feature_value_mm": float(
+                             c["params"]["diameter_mm"])}
+                        for c in _exact]
         elif role == "hole_spacing":
             matched, match_score, cand_list, note = _try_scored_link(
                 d, role, val_mm, _find_by_type("bolt_circle", "hole_pattern"), ("pcd_mm", "spacing_mm"), dx, dy
             )
+        elif role in ("unknown", "linear"):
+            if not _has_span_evidence(d):
+                note = (f"Unassigned — linear {val_mm:g} mm label "
+                        "has no dimension-line span evidence; which "
+                        "feature does it dimension?")
+            else:
+                _hits = _linear_exact_hits(feat_list, d, val_mm)
+                _feat_ids = {h[0]["id"] for h in _hits}
+                if len(_feat_ids) == 1:
+                    matched = _hits[0][0]
+                    match_score = 0.0
+                    note = (f"Linear {val_mm:g} mm (span-witnessed) "
+                            f"matches modeled {matched['id']}."
+                            f"{'/'.join(sorted({h[1] for h in _hits}))}"
+                            " within +-0.1 mm (unique linear "
+                            "parameter).")
+                elif _hits:
+                    note = (f"Unassigned — linear {val_mm:g} mm "
+                            f"matches {len(_feat_ids)} modeled "
+                            "features exactly; which feature does "
+                            "the dimension line span?")
+                    cand_list = [
+                        {"feature_id": h[0]["id"],
+                         "feature_type": h[0]["feature_type"],
+                         "score": 0.0,
+                         "feature_value_mm": h[2]} for h in _hits]
+                    amb_list.append(note)
+                else:
+                    note = (f"Unassigned — linear {val_mm:g} mm "
+                            "(span-witnessed) matches no modeled "
+                            "linear parameter within +-0.1 mm; the "
+                            "spanned feature is not modeled.")
         else:
             note = f"Unassigned — role '{role}' has no feature-binding rule."
 
@@ -798,6 +1087,7 @@ def build_feature_dim_graph(
     # Identical-hole ties are not ambiguity, on every path that
     # builds a graph (quantity-prefixed groups already bound above).
     resolve_identical_hole_ambiguities(graph)
+    _resolve_duplicate_and_identical(graph)
     return graph
 
 
@@ -819,16 +1109,111 @@ def _extract_ocp_cylinders(part: Any) -> List[Dict[str, Any]]:
                 c = surf.Cylinder()
                 loc = c.Location()
                 ax = c.Axis().Direction()
+                # Phase 18: face bounds so axial dimensions (depth /
+                # groove width / position) verify against the actual
+                # cylindrical face extent, not just its diameter.
+                bounds_min = bounds_max = None
+                try:
+                    from OCP.Bnd import Bnd_Box
+                    from OCP.BRepBndLib import BRepBndLib
+                    _box = Bnd_Box()
+                    BRepBndLib.AddOptimal_s(face, _box, False, False)
+                    _xmin, _ymin, _zmin, _xmax, _ymax, _zmax = _box.Get()
+                    bounds_min = np.array([_xmin, _ymin, _zmin], dtype=float)
+                    bounds_max = np.array([_xmax, _ymax, _zmax], dtype=float)
+                except Exception:
+                    bounds_min = bounds_max = None
                 cyls.append({
                     "diameter": float(c.Radius()) * 2.0,
                     "loc": np.array([float(loc.X()), float(loc.Y()), float(loc.Z())], dtype=float),
                     "axis": np.array([float(ax.X()), float(ax.Y()), float(ax.Z())], dtype=float),
                     "reversed": bool(face.Orientation() == TopAbs_REVERSED),
+                    "bounds_min": bounds_min,
+                    "bounds_max": bounds_max,
                 })
             exp.Next()
     except Exception as exc:
         logger.debug("Cylinder extraction failed: %s", exc)
     return cyls
+
+
+def _extract_ocp_planes(part: Any) -> List[Dict[str, Any]]:
+    """Analytic planar faces (point on plane, unit normal)."""
+    planes: List[Dict[str, Any]] = []
+    try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Plane
+        from OCP.TopAbs import TopAbs_FACE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+
+        exp = TopExp_Explorer(part.wrapped, TopAbs_FACE)
+        while exp.More():
+            face = TopoDS.Face_s(exp.Current())
+            surf = BRepAdaptor_Surface(face)
+            if surf.GetType() == GeomAbs_Plane:
+                pl = surf.Plane()
+                loc = pl.Location()
+                ax = pl.Axis().Direction()
+                planes.append({
+                    "loc": np.array([float(loc.X()), float(loc.Y()),
+                                     float(loc.Z())], dtype=float),
+                    "normal": np.array([float(ax.X()), float(ax.Y()),
+                                        float(ax.Z())], dtype=float),
+                })
+            exp.Next()
+    except Exception as exc:
+        logger.debug("Plane extraction failed: %s", exc)
+    return planes
+
+
+def _extract_ocp_cones(part: Any) -> List[Dict[str, Any]]:
+    """Analytic conical faces (apex-side location, axis, ref radius
+    at location, semi-angle, face bounds)."""
+    cones: List[Dict[str, Any]] = []
+    try:
+        from OCP.BRepAdaptor import BRepAdaptor_Surface
+        from OCP.GeomAbs import GeomAbs_Cone
+        from OCP.TopAbs import TopAbs_FACE
+        from OCP.TopExp import TopExp_Explorer
+        from OCP.TopoDS import TopoDS
+
+        exp = TopExp_Explorer(part.wrapped, TopAbs_FACE)
+        while exp.More():
+            face = TopoDS.Face_s(exp.Current())
+            surf = BRepAdaptor_Surface(face)
+            if surf.GetType() == GeomAbs_Cone:
+                co = surf.Cone()
+                loc = co.Location()
+                ax = co.Axis().Direction()
+                bounds_min = bounds_max = None
+                try:
+                    from OCP.Bnd import Bnd_Box
+                    from OCP.BRepBndLib import BRepBndLib
+                    _box = Bnd_Box()
+                    BRepBndLib.AddOptimal_s(face, _box, False, False)
+                    _xmin, _ymin, _zmin, _xmax, _ymax, _zmax = \
+                        _box.Get()
+                    bounds_min = np.array([_xmin, _ymin, _zmin],
+                                          dtype=float)
+                    bounds_max = np.array([_xmax, _ymax, _zmax],
+                                          dtype=float)
+                except Exception:
+                    pass
+                cones.append({
+                    "loc": np.array([float(loc.X()), float(loc.Y()),
+                                     float(loc.Z())], dtype=float),
+                    "axis": np.array([float(ax.X()), float(ax.Y()),
+                                      float(ax.Z())], dtype=float),
+                    "ref_radius": float(co.RefRadius()),
+                    "semi_angle_rad": float(co.SemiAngle()),
+                    "bounds_min": bounds_min,
+                    "bounds_max": bounds_max,
+                })
+            exp.Next()
+    except Exception as exc:
+        logger.debug("Cone extraction failed: %s", exc)
+    return cones
 
 
 def _dist_point_to_line(pt: np.ndarray, line_pt: np.ndarray, line_dir: np.ndarray) -> float:
@@ -948,11 +1333,14 @@ def verify_feature_dim_graph(
                         "message": f"{fid} {role}: expected {exp_v:.2f} mm, actual {act_v:.2f} mm (Δ={delta:.2f} mm).",
                     })
 
-        elif ftype in ("through_hole", "blind_hole", "central_bore", "counterbore"):
+        elif ftype in ("through_hole", "blind_hole", "central_bore", "counterbore",
+                       "groove", "opening", "setscrew_hole", "radial_hole"):
             # Match a cylinder whose axis is parallel to feature orientation AND closest to feature center!
             target_d = float(feat.get("params", {}).get("diameter_mm") or 0.0)
             for a in assoc:
-                if a["role"] in ("diameter", "inner_diameter", "counterbore_diameter") and a.get("explicit"):
+                if a["role"] in ("diameter", "inner_diameter", "counterbore_diameter",
+                                 "groove_diameter", "opening_diameter",
+                                 "bore_diameter") and a.get("explicit"):
                     target_d = float(a["value_mm"])
                     break
             if target_d > 0.2:
@@ -1034,6 +1422,350 @@ def verify_feature_dim_graph(
                             "severity": "major",
                             "message": f"{fid} center displaced by {pos_err:.2f} mm from drawing position {pos.round(1).tolist()}.",
                         })
+                    # Phase 18: axial associated dimensions verify
+                    # against the aggregate axial span of coaxial faces
+                    # at this diameter (a bore interrupted by a groove
+                    # is two faces; its depth is the full span).
+                    _ax_idx = int(np.argmax(np.abs(orient)))
+
+                    def _span_of(dia_mm):
+                        spans = [
+                            (float(c["bounds_min"][_ax_idx]),
+                             float(c["bounds_max"][_ax_idx]))
+                            for c in aligned
+                            if abs(c["diameter"] - dia_mm) <= 0.1
+                            and c.get("bounds_min") is not None
+                            and c.get("bounds_max") is not None
+                            and _dist_point_to_line(
+                                pos, c["loc"], c["axis"]) <= pos_tol_mm]
+                        if not spans:
+                            return None
+                        return (min(s[0] for s in spans),
+                                max(s[1] for s in spans))
+
+                    _span = _span_of(target_d)
+                    _solid_lo = float(bb.get(
+                        ("min_x", "min_y", "min_z")[_ax_idx], 0.0) or 0.0)
+                    _solid_hi = float(bb.get(
+                        ("max_x", "max_y", "max_z")[_ax_idx], 0.0) or 0.0)
+                    for a in assoc:
+                        _role = a.get("role")
+                        if _role not in (
+                                "bore_depth", "counterbore_depth",
+                                "opening_depth", "hole_depth", "depth",
+                                "groove_width", "groove_position",
+                                "groove_to_shoulder") \
+                                or not a.get("explicit"):
+                            continue
+                        _exp = float(a["value_mm"])
+                        _act = None
+                        if _span is not None:
+                            if _role in ("bore_depth", "counterbore_depth",
+                                         "opening_depth", "hole_depth",
+                                         "depth", "groove_width"):
+                                _act = _span[1] - _span[0]
+                            elif _role == "groove_position":
+                                _act = (_span[0] - _solid_lo
+                                        if a.get("datum") != "top"
+                                        else _solid_hi - _span[1])
+                            elif _role == "groove_to_shoulder":
+                                _ref_d = float((feat.get("params") or {})
+                                               .get("reference_diameter_mm")
+                                               or 0.0)
+                                _ref = _span_of(_ref_d) if _ref_d else None
+                                if _ref is not None:
+                                    _act = (_ref[1] - _span[1]
+                                            if a.get("datum") != "top"
+                                            else _span[0] - _ref[0])
+                        _delta = (abs(_act - _exp) if _act is not None
+                                  else _exp)
+                        _ok = _act is not None and _delta <= _tol(_exp)
+                        checks.append({
+                            "feature_id": fid,
+                            "parameter": f"{fid}.{_role}",
+                            "kind": _role,
+                            "expected_mm": round(_exp, 3),
+                            "actual_mm": (round(_act, 3)
+                                          if _act is not None else 0.0),
+                            "delta_mm": round(_delta, 3),
+                            "tolerance_mm": round(_tol(_exp), 3),
+                            "source": "feature_cylinder_axial_span",
+                            "status": "PASS" if _ok else "FAIL",
+                        })
+                        if not _ok:
+                            feat_ok = False
+                            mismatches.append({
+                                "code": "AXIAL_DIMENSION_ERROR",
+                                "feature_id": fid,
+                                "role": _role,
+                                "expected_mm": round(_exp, 3),
+                                "actual_mm": (round(_act, 3)
+                                              if _act is not None else 0.0),
+                                "delta_mm": round(_delta, 3),
+                                "severity": "critical",
+                                "message": (
+                                    f"{fid} {_role}: expected {_exp:.2f} "
+                                    f"mm, actual "
+                                    f"{_act if _act is None else round(_act, 2)}"
+                                    f" mm."),
+                            })
+
+        elif ftype == "corner_arc":
+            # Verify arc diameter + count against cylindrical
+            # faces whose axis is the plate-thickness orientation:
+            # distinct arc centres at the target radius.
+            params = feat.get("params") or {}
+            dia_t = float(params.get("diameter_mm") or 0.0)
+            count_t = int(params.get("count") or 0)
+            feat_checked = True
+            centres = []
+            for c in cyls:
+                if abs(float(np.dot(c["axis"], orient))) <= 0.9:
+                    continue
+                if abs(c["diameter"] - dia_t) > 0.1:
+                    continue
+                # Centre projected onto the radial plane.
+                loc = c["loc"] - float(np.dot(c["loc"], orient)) \
+                    * orient
+                if not any(np.linalg.norm(loc - o) <= 0.5
+                           for o in centres):
+                    centres.append(loc)
+            act_d = dia_t if centres else 0.0
+            dd = abs(act_d - dia_t)
+            checks.append({
+                "feature_id": fid,
+                "parameter": f"{fid}.diameter",
+                "kind": "corner_arc_diameter",
+                "expected_mm": round(dia_t, 3),
+                "actual_mm": round(act_d, 3),
+                "delta_mm": round(dd, 3),
+                "tolerance_mm": round(_tol(dia_t), 3),
+                "source": "brep_cylindrical_faces",
+                "status": "PASS" if centres and dd <= _tol(dia_t)
+                else "FAIL"})
+            if not centres:
+                feat_ok = False
+            if count_t:
+                ok_c = len(centres) >= count_t
+                checks.append({
+                    "feature_id": fid,
+                    "parameter": f"{fid}.count",
+                    "kind": "corner_arc_count",
+                    "expected_mm": float(count_t),
+                    "actual_mm": float(len(centres)),
+                    "delta_mm": float(abs(len(centres) - count_t)),
+                    "tolerance_mm": 0.0,
+                    "source": "brep_cylindrical_faces",
+                    "status": "PASS" if ok_c else "FAIL"})
+                if not ok_c:
+                    feat_ok = False
+                    mismatches.append({
+                        "code": "CORNER_ARC_COUNT_ERROR",
+                        "feature_id": fid,
+                        "expected_mm": float(count_t),
+                        "actual_mm": float(len(centres)),
+                        "delta_mm": float(abs(len(centres)
+                                              - count_t)),
+                        "severity": "critical",
+                        "message": f"{fid} expected {count_t} "
+                                   f"corner arcs, found "
+                                   f"{len(centres)}."})
+
+        elif ftype == "tapered_outer":
+            # Verify against the analytic conical face: diameter
+            # rate from semi-angle, end diameters from cone radius
+            # at the face axial bounds (solid centred on axis).
+            params = feat.get("params") or {}
+            rate_t = float(params.get("taper_rate") or 0.0)
+            d0_t = float(params.get("diameter_start_mm") or 0.0)
+            d1_t = float(params.get("diameter_end_mm") or 0.0)
+            len_t = float(params.get("length_mm") or 0.0)
+            cones = [c for c in _extract_ocp_cones(part)
+                     if abs(float(np.dot(c["axis"], orient))) > 0.9]
+            feat_checked = True
+            if not cones or rate_t <= 0:
+                feat_ok = False
+                checks.append({
+                    "feature_id": fid,
+                    "parameter": f"{fid}.taper_rate",
+                    "kind": "taper_rate",
+                    "expected_mm": round(rate_t, 6),
+                    "actual_mm": 0.0,
+                    "delta_mm": round(rate_t, 6),
+                    "tolerance_mm": 0.001,
+                    "source": "brep_conical_face",
+                    "status": "FAIL"})
+                mismatches.append({
+                    "code": "TAPER_MISSING",
+                    "feature_id": fid,
+                    "expected_mm": round(rate_t, 6),
+                    "actual_mm": 0.0,
+                    "delta_mm": round(rate_t, 6),
+                    "severity": "critical",
+                    "message": f"{fid} conical face not found."})
+            else:
+                cone = cones[0]
+                rate_a = 2.0 * abs(math.tan(cone["semi_angle_rad"]))
+                d_rate = abs(rate_a - rate_t)
+                # Rate delta expressed over the barrel length so
+                # the ±0.1 mm dimension gate applies in mm.
+                d_mm = d_rate * max(len_t, 1.0)
+                checks.append({
+                    "feature_id": fid,
+                    "parameter": f"{fid}.taper_rate",
+                    "kind": "taper_rate",
+                    "expected_mm": round(rate_t, 6),
+                    "actual_mm": round(rate_a, 6),
+                    "delta_mm": round(d_mm, 4),
+                    "tolerance_mm": round(_tol(max(d0_t, 1.0)), 3),
+                    "source": "brep_conical_face",
+                    "status": "PASS" if d_mm <= _tol(max(d0_t, 1.0))
+                    else "FAIL"})
+                if d_mm > _tol(max(d0_t, 1.0)):
+                    feat_ok = False
+                # End diameters: transverse extent of the cone
+                # face bounds at its axial extremes is the larger
+                # end; the smaller follows from rate x axial span.
+                if cone["bounds_min"] is not None and d0_t and d1_t:
+                    ax_idx = int(np.argmax(np.abs(orient)))
+                    span = float(cone["bounds_max"][ax_idx]
+                                 - cone["bounds_min"][ax_idx])
+                    trans = [i for i in range(3) if i != ax_idx]
+                    d_large_a = max(
+                        float(cone["bounds_max"][i]
+                              - cone["bounds_min"][i])
+                        for i in trans)
+                    d_small_a = d_large_a - rate_a * span
+                    # Large end may be buried in a flange: the
+                    # cone face then starts past it; extrapolate
+                    # the cone line over the remaining length.
+                    if len_t > span:
+                        d_large_a = d_large_a + rate_a * (
+                            len_t - span)
+                    for label, exp_d, act_d in (
+                            ("diameter_large",
+                             max(d0_t, d1_t), d_large_a),
+                            ("diameter_small",
+                             min(d0_t, d1_t), d_small_a)):
+                        dd = abs(act_d - exp_d)
+                        checks.append({
+                            "feature_id": fid,
+                            "parameter": f"{fid}.{label}",
+                            "kind": "diameter",
+                            "expected_mm": round(exp_d, 3),
+                            "actual_mm": round(act_d, 3),
+                            "delta_mm": round(dd, 3),
+                            "tolerance_mm": round(_tol(exp_d), 3),
+                            "source": "brep_conical_face_bounds",
+                            "status": "PASS" if dd <= _tol(exp_d)
+                            else "FAIL"})
+                        if dd > _tol(exp_d):
+                            feat_ok = False
+
+        elif ftype in ("hub_keyway", "split_slot"):
+            # Verify against analytic planar faces: two side
+            # planes at ±width/2 (normal tangential) and, for a
+            # hub keyway, the floor plane at top_radius_mm
+            # (normal radial).  Frame from feature position
+            # (point in the slot) + axial orientation.
+            params = feat.get("params") or {}
+            width_t = float(params.get("width_mm") or 0.0)
+            top_t = float(params.get("top_radius_mm") or 0.0)
+            radial = pos - float(np.dot(pos, orient)) * orient
+            rn = np.linalg.norm(radial)
+            if width_t > 0.2 and rn > 0.5:
+                radial = radial / rn
+                tangential = np.cross(orient, radial)
+                planes = _extract_ocp_planes(part)
+                side_offsets = sorted(
+                    float(np.dot(p["loc"], tangential))
+                    for p in planes
+                    if abs(float(np.dot(p["normal"], tangential))) > 0.9
+                    and abs(float(np.dot(p["normal"], orient))) < 0.1)
+                # Pair symmetric about the slot centre plane
+                # (tangential offset of the feature position).
+                centre_off = float(np.dot(pos, tangential))
+                best_pair = None
+                for o1 in side_offsets:
+                    for o2 in side_offsets:
+                        if o2 <= o1:
+                            continue
+                        err = abs((o2 - o1) - width_t) + abs(
+                            0.5 * (o1 + o2) - centre_off)
+                        if best_pair is None or err < best_pair[0]:
+                            best_pair = (err, o2 - o1)
+                feat_checked = True
+                if best_pair is None:
+                    feat_ok = False
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.width",
+                        "kind": "keyway_width",
+                        "expected_mm": round(width_t, 3),
+                        "actual_mm": 0.0,
+                        "delta_mm": round(width_t, 3),
+                        "tolerance_mm": round(_tol(width_t), 3),
+                        "source": "brep_planar_faces",
+                        "status": "FAIL"})
+                    mismatches.append({
+                        "code": "KEYWAY_MISSING",
+                        "feature_id": fid,
+                        "expected_mm": round(width_t, 3),
+                        "actual_mm": 0.0,
+                        "delta_mm": round(width_t, 3),
+                        "severity": "critical",
+                        "message": f"{fid} side planes not found "
+                                   f"(width {width_t:.2f} mm)."})
+                else:
+                    act_w = best_pair[1]
+                    d_w = abs(act_w - width_t)
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.width",
+                        "kind": "keyway_width",
+                        "expected_mm": round(width_t, 3),
+                        "actual_mm": round(act_w, 3),
+                        "delta_mm": round(d_w, 3),
+                        "tolerance_mm": round(_tol(width_t), 3),
+                        "source": "brep_planar_faces",
+                        "status": "PASS" if d_w <= _tol(width_t)
+                        else "FAIL"})
+                    if d_w > _tol(width_t):
+                        feat_ok = False
+                if top_t > 0.5:
+                    floor_offsets = [
+                        float(np.dot(p["loc"], radial))
+                        for p in planes
+                        if abs(float(np.dot(p["normal"], radial))) > 0.9
+                        and abs(float(np.dot(p["normal"], orient))) < 0.1]
+                    act_top = min(
+                        floor_offsets,
+                        key=lambda v: abs(v - top_t),
+                        default=0.0)
+                    d_t = abs(act_top - top_t)
+                    checks.append({
+                        "feature_id": fid,
+                        "parameter": f"{fid}.floor_radius",
+                        "kind": "keyway_floor_radius",
+                        "expected_mm": round(top_t, 3),
+                        "actual_mm": round(act_top, 3),
+                        "delta_mm": round(d_t, 3),
+                        "tolerance_mm": round(_tol(top_t), 3),
+                        "source": "brep_planar_faces",
+                        "status": "PASS" if d_t <= _tol(top_t)
+                        else "FAIL"})
+                    if d_t > _tol(top_t):
+                        feat_ok = False
+                        mismatches.append({
+                            "code": "KEYWAY_FLOOR_ERROR",
+                            "feature_id": fid,
+                            "expected_mm": round(top_t, 3),
+                            "actual_mm": round(act_top, 3),
+                            "delta_mm": round(d_t, 3),
+                            "severity": "critical",
+                            "message": f"{fid} floor radius "
+                                       f"expected {top_t:.2f}, "
+                                       f"actual {act_top:.2f} mm."})
 
         elif ftype == "slot":
             # Verify interior center of slot is empty (void probe!)
@@ -1086,6 +1818,47 @@ def verify_feature_dim_graph(
                         "source": "coaxial_cylinder",
                         "status": "PASS" if ok else "FAIL",
                     })
+                    # Phase 20: step length verifies against the
+                    # axial span of the coaxial face at this diameter
+                    # (individual face spans, not aggregate, so a
+                    # repeated diameter elsewhere cannot inflate it).
+                    _len_t = float(feat.get("params", {}).get(
+                        "length_mm") or 0.0)
+                    _ax = int(np.argmax(np.abs(orient)))
+                    _spans = [
+                        abs(float(c["bounds_max"][_ax])
+                            - float(c["bounds_min"][_ax]))
+                        for c in aligned
+                        if abs(c["diameter"] - od_t) <= 0.1
+                        and c.get("bounds_min") is not None
+                        and c.get("bounds_max") is not None]
+                    if _len_t > 0.05 and _spans:
+                        _act = min(_spans,
+                                   key=lambda v: abs(v - _len_t))
+                        _d = abs(_act - _len_t)
+                        _ok = _d <= _tol(_len_t)
+                        checks.append({
+                            "feature_id": fid,
+                            "parameter": f"{fid}.length",
+                            "kind": "length",
+                            "expected_mm": round(_len_t, 3),
+                            "actual_mm": round(_act, 3),
+                            "delta_mm": round(_d, 3),
+                            "tolerance_mm": round(_tol(_len_t), 3),
+                            "source": "coaxial_cylinder_span",
+                            "status": "PASS" if _ok else "FAIL",
+                        })
+                        if not _ok:
+                            feat_ok = False
+                            mismatches.append({
+                                "code": "STEP_LENGTH_ERROR",
+                                "feature_id": fid,
+                                "expected_mm": round(_len_t, 3),
+                                "actual_mm": round(_act, 3),
+                                "delta_mm": round(_d, 3),
+                                "severity": "major",
+                                "message": f"Stepped segment '{fid}' length expected {_len_t:.2f}, actual {_act:.2f} mm.",
+                            })
                     if not ok:
                         feat_ok = False
                         mismatches.append({

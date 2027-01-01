@@ -58,11 +58,26 @@ Pt = Tuple[float, float]
 _SYMBOL_RE = re.compile(r"^[A-Za-z]{1,3}\d{0,2}$")
 _FIT_SYMBOL_RE = re.compile(r"^([A-Za-z]{1,2})([Hh]\d)$")          # dH7
 _NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?|\.\d+)(?:±(\d+(?:[.,]\d+)?))?$")
-_DIA_RE = re.compile(r"^(?:(\d+)\s*[x×X-]\s*)?[Ø∅øΦφ⌀]\s*(\d+(?:[.,]\d+)?|\.\d+)"
-                     r"(?:([A-Za-z][A-Za-z]?\d{1,2}))?$")  # Ø63H7 fit suffix
+# ISO fit class: 1-2 letters + IT grade (H7, h6, js6, H12, H13).
+_FIT_CLASS = r"[A-Za-z]{1,2}\d{1,2}"
+# Signed tolerance suffix: -0.1 / +0.1 / +0.1/-0.05 (decimal required for
+# a single sign, so identifiers/ranges like 1234-1 never parse as tol).
+_TOL_SUFFIX = (r"(?:([+-])(\d+[.,]\d+|\.\d+)"
+               r"(?:/([+-])(\d+[.,]\d+|\.\d+))?|±(\d+(?:[.,]\d+)?))")
+_DIA_RE = re.compile(
+    r"^(?:(\d+)[x×X-])?[Ø∅øΦφ⌀](\d+(?:[.,]\d+)?|\.\d+)"
+    r"(?:(" + _FIT_CLASS + r"))?(?:" + _TOL_SUFFIX + r")?"
+    r"(?:[↧↓](\d+(?:[.,]\d+)?))?$")  # Ø63H7 / Ø70-0.1 / Ø10↧15
+_FIT_DIM_RE = re.compile(
+    r"^(?:(\d+)[x×X])?(\d+(?:[.,]\d+)?|\.\d+)(" + _FIT_CLASS + r")$")
+_TOL_DIM_RE = re.compile(
+    r"^(?:(\d+)[x×X])?(\d+(?:[.,]\d+)?|\.\d+)" + _TOL_SUFFIX + r"$")
 _UNIT_SUFFIX_RE = re.compile(r"^(.+?)(mm|inch(?:es)?|in\.?|\")$", re.IGNORECASE)
-_RADIUS_RE = re.compile(r"^[Rr](\d+(?:[.,]\d+)?)$")
-_THREAD_RE = re.compile(r"^M(\d+(?:[.,]\d+)?)(?:[x×X](\d+(?:[.,]\d+)?))?$")
+_RADIUS_RE = re.compile(r"^(?:(\d+)[x×X])?[Rr](\d+(?:[.,]\d+)?)$")
+_DEPTH_RE = re.compile(r"^[↧↓](\d+(?:[.,]\d+)?)$")
+_THREAD_RE = re.compile(r"^(?:(\d+)[x×X-])?M(\d+(?:[.,]\d+)?)"
+                        r"(?:[x×X](\d+(?:[.,]\d+)?))?"
+                        r"(?:-(\d[A-Za-z]))?(?:[↧↓](\d+(?:[.,]\d+)?))?$")
 _ANGLE_RE = re.compile(r"^(\d+(?:[.,]\d+)?)°$")
 _COUNT_RE = re.compile(r"^(\d+)\s*[x×X]\s*(\d+(?:[.,]\d+)?)$")
 # OCR look-alikes that must not be silently resolved: I1 / 11 could be l1.
@@ -73,21 +88,84 @@ def _f(s: str) -> float:
     return float(s.replace(",", "."))
 
 
+def _fit_grade_ok(fit: Optional[str]) -> bool:
+    """ISO fit class: letters exclude I/L/O/Q/W/X (X is the qty
+    separator, so 4x6 is a count, never fit x6), IT grade 1..18.
+    Rejects OCR fusions like H99 / letter-digit junk."""
+    if not fit:
+        return False
+    m = re.match(r"^([A-Za-z]{1,2})(\d{1,2})$", fit)
+    if not m or any(c in "ILOQWXiloqwx" for c in m.group(1)):
+        return False
+    return 1 <= int(m.group(2)) <= 18
+
+
+def _tol_fields(groups: Sequence[Optional[str]]) -> Dict[str, Any]:
+    """Tolerance fields from _TOL_SUFFIX groups (sign,mag,sign,mag,pm).
+
+    ``tolerance`` keeps the legacy scalar: magnitude for ±, signed value
+    for a unilateral tolerance, None for asymmetric (plus/minus carry
+    the truth; a fabricated symmetric scalar would be silently wrong).
+    """
+    sign1, mag1, sign2, mag2, pm = groups
+    if pm:
+        mag = _f(pm)
+        return {"tolerance": mag, "tolerance_plus": mag,
+                "tolerance_minus": -mag}
+    if not sign1:
+        return {"tolerance": None, "tolerance_plus": None,
+                "tolerance_minus": None}
+    v1 = _f(mag1) if sign1 == "+" else -_f(mag1)
+    if not sign2:
+        return {"tolerance": v1,
+                "tolerance_plus": v1 if v1 > 0 else None,
+                "tolerance_minus": v1 if v1 < 0 else None}
+    v2 = _f(mag2) if sign2 == "+" else -_f(mag2)
+    plus = max(v1, v2) if max(v1, v2) > 0 else None
+    minus = min(v1, v2) if min(v1, v2) < 0 else None
+    return {"tolerance": None, "tolerance_plus": plus,
+            "tolerance_minus": minus}
+
+
+def _tol_plausible(value: float, tol: Dict[str, Any]) -> bool:
+    """A tolerance larger than ~20% of nominal (or >5 units) is far more
+    likely an identifier/range/OCR fusion than a machining tolerance."""
+    mags = [abs(v) for v in (tol["tolerance_plus"], tol["tolerance_minus"])
+            if v is not None]
+    return bool(mags) and max(mags) <= max(1.0, 0.2 * abs(value)) \
+        and max(mags) <= 5.0
+
+
 def parse_glyph_label(text: str) -> Optional[Dict[str, Any]]:
     """Parse one OCR token as a dimension label, or return None.
 
-    Returns {kind, symbol, value, unit, count, tolerance, ambiguous,
-    alt_interpretation}.  ``value`` is set only for genuinely numeric
-    labels; symbol labels carry ``symbol`` and ``value=None``.
+    Returns legacy keys {kind, symbol, value, unit, count, tolerance,
+    ambiguous, alt_interpretation, raw_text} plus structured fields
+    {fit, is_diameter, diameter_candidate, tolerance_plus,
+    tolerance_minus, depth, ambiguity_reason}.  ``value`` is set only
+    for genuinely numeric labels; symbol labels carry ``symbol``.
+
+    Phase 17 (outline-text sheets, where OCR drops the Ø glyph):
+    ``55H12``/``52H7`` parse as kind=fit_dimension and ``70-0.1`` as a
+    toleranced linear, both with diameter_candidate=True and
+    ambiguous=True -- the nominal value is read, but diameter-vs-linear
+    is NOT claimed; only caller context (span geometry, a detected Ø
+    prefix glyph, a leader) may bind that.  An explicit Ø
+    (``Ø52H7``, ``Ø70-0.1``) sets is_diameter=True, ambiguous=False.
     """
     raw = (text or "").strip()
     t = re.sub(r"\s+", "", raw).strip("()[]")
-    if not t or len(t) > 14 or re.search(r"[^\x00-\x7FØ∅øΦφ⌀°±×]", t):
+    if not t or len(t) > 18 or re.search(r"[^\x00-\x7FØ∅øΦφ⌀°±×↧↓]", t):
         return None
-    base: Dict[str, Any] = {"kind": None, "symbol": None, "value": None,
-                            "unit": None, "count": None, "tolerance": None,
-                            "ambiguous": bool(_AMBIGUOUS_RE.match(t)),
-                            "alt_interpretation": None, "raw_text": raw}
+    base: Dict[str, Any] = {
+        "kind": None, "symbol": None, "value": None, "unit": None,
+        "count": None, "tolerance": None, "fit": None,
+        "is_diameter": False, "diameter_candidate": False,
+        "tolerance_plus": None, "tolerance_minus": None, "depth": None,
+        "ambiguous": bool(_AMBIGUOUS_RE.match(t)),
+        "ambiguity_reason": ("lookalike glyph (I/l/1 or O/0)"
+                             if _AMBIGUOUS_RE.match(t) else None),
+        "alt_interpretation": None, "raw_text": raw}
     # Explicit unit suffix ("8.0mm", "0.31in", '[12.70]mm'): the label
     # carries its own unit; never let the sheet factor override it.
     suffix_unit = None
@@ -96,17 +174,75 @@ def parse_glyph_label(text: str) -> Optional[Dict[str, Any]]:
         suffix_unit = "mm" if sm.group(2).lower() == "mm" else "in"
         t = sm.group(1)
         base["ambiguous"] = bool(_AMBIGUOUS_RE.match(t))
+        if not base["ambiguous"]:
+            base["ambiguity_reason"] = None
     m = _DIA_RE.match(t)
-    if m:
+    if m and (m.group(3) is None or _fit_grade_ok(m.group(3))):
+        tol = _tol_fields(m.groups()[3:8])
+        if any(v is not None for v in tol.values()) \
+                and not _tol_plausible(_f(m.group(2)), tol):
+            return None
         return {**base, "kind": "diameter", "value": _f(m.group(2)),
-                "unit": suffix_unit,
+                "unit": suffix_unit, "is_diameter": True,
                 "count": int(m.group(1)) if m.group(1) else None,
+                "fit": m.group(3), **tol,
+                "depth": _f(m.group(9)) if m.group(9) else None,
                 "alt_interpretation": (f"fit {m.group(3)}"
                                        if m.group(3) else None)}
+    m = _DEPTH_RE.match(t)
+    if m:
+        return {**base, "kind": "depth", "value": _f(m.group(1)),
+                "unit": suffix_unit, "depth": _f(m.group(1))}
     m = _THREAD_RE.match(t)
-    if m and "." not in m.group(1) or (m and m.group(2)):
-        return {**base, "kind": "thread", "value": _f(m.group(1)), "unit": "mm",
+    # Legacy guard: M<decimal> alone may be a symbol (M8.5 table entry);
+    # a pitch / count / fit / depth suffix makes it a thread callout.
+    if m and ("." not in m.group(2) or m.group(3) or m.group(1)
+              or m.group(4) or m.group(5)):
+        return {**base, "kind": "thread", "value": _f(m.group(2)),
+                "unit": "mm",
+                "count": int(m.group(1)) if m.group(1) else None,
+                "fit": m.group(4),
+                "depth": _f(m.group(5)) if m.group(5) else None,
                 "alt_interpretation": f"symbol {t}"}
+    m = _RADIUS_RE.match(t)
+    if m and (m.group(1) or "." in m.group(2) or "," in m.group(2)):
+        # Qty prefix (2xR5) or decimal radius (R2.5) is not a parametric
+        # symbol; bare R<integer> stays a symbol below (R1 ambiguity).
+        return {**base, "kind": "radius", "value": _f(m.group(2)),
+                "unit": suffix_unit,
+                "count": int(m.group(1)) if m.group(1) else None}
+    m = _FIT_DIM_RE.match(t)
+    if m and _fit_grade_ok(m.group(3)):
+        value = _f(m.group(2))
+        return {**base, "kind": "fit_dimension", "value": value,
+                "unit": suffix_unit, "fit": m.group(3),
+                "count": int(m.group(1)) if m.group(1) else None,
+                "diameter_candidate": True, "ambiguous": True,
+                "ambiguity_reason": (
+                    "fit suffix without Ø: diameter (Ø dropped by OCR) "
+                    "or linear fit dimension; context must bind"),
+                "alt_interpretation": f"diameter Ø{value:g} fit {m.group(3)}"}
+    m = _TOL_DIM_RE.match(t)
+    if m:
+        value = _f(m.group(2))
+        tol = _tol_fields(m.groups()[2:7])
+        if not _tol_plausible(value, tol):
+            return None
+        symmetric = tol["tolerance_plus"] is not None \
+            and tol["tolerance_minus"] is not None \
+            and abs(tol["tolerance_plus"] + tol["tolerance_minus"]) < 1e-9
+        # ± keeps legacy behaviour (binds as linear); a single sign is
+        # new surface (could be a range/identifier fragment), so it
+        # stays ambiguous until context binds diameter-vs-linear.
+        return {**base, "kind": "linear", "value": value,
+                "unit": suffix_unit, **tol,
+                "count": int(m.group(1)) if m.group(1) else None,
+                "diameter_candidate": True,
+                "ambiguous": not symmetric,
+                "ambiguity_reason": (None if symmetric else
+                                     "signed tolerance without Ø: "
+                                     "diameter candidate; context must bind"),
+                "alt_interpretation": f"diameter Ø{value:g} (Ø may be dropped)"}
     m = _ANGLE_RE.match(t)
     if m:
         return {**base, "kind": "angle", "value": _f(m.group(1)), "unit": "deg"}
@@ -116,17 +252,22 @@ def parse_glyph_label(text: str) -> Optional[Dict[str, Any]]:
                 "value": _f(m.group(2)), "unit": suffix_unit}
     m = _NUM_RE.match(t)
     if m:
+        tol = _tol_fields((None, None, None, None, m.group(2)))
         return {**base, "kind": "linear", "value": _f(m.group(1)),
                 "unit": suffix_unit,  # None = sheet unit, caller converts
-                "tolerance": _f(m.group(2)) if m.group(2) else None}
+                **tol,
+                "diameter_candidate": bool(m.group(2)),
+                "alt_interpretation": (
+                    f"diameter Ø{_f(m.group(1)):g} (Ø may be dropped)"
+                    if m.group(2) else None)}
     m = _FIT_SYMBOL_RE.match(t)
     if m:
         return {**base, "kind": "symbol", "symbol": t}
     if _SYMBOL_RE.match(t):
         out = {**base, "kind": "symbol", "symbol": t}
         rm = _RADIUS_RE.match(t)
-        if rm:  # R1: parametric symbol or radius 1 -- do not pick silently
-            out["alt_interpretation"] = f"radius {_f(rm.group(1)):g} mm"
+        if rm and not rm.group(1):  # R1: symbol or radius -- do not pick
+            out["alt_interpretation"] = f"radius {_f(rm.group(2)):g} mm"
         return out
     return None
 
@@ -341,8 +482,58 @@ def _variants(img, axis: str, angle_deg: float):
         yield make(f"strip_{rot:g}", stripped, rot)
 
 
+_OCR_CACHE_VERSION = "glyph-ocr-v1"
+
+
 def _run_engine(engine: Callable, img) -> List[Tuple[Any, str, float]]:
-    """Normalise RapidOCR-style output to [(box, text, confidence)]."""
+    """Normalise RapidOCR-style output to [(box, text, confidence)].
+
+    Phase 31 exact cache: identical crop bytes (same sheet, same
+    span, same variant) return the identical OCR result from disk
+    instead of re-running the engine -- benchmark reruns of catalog
+    sheets were dominated by repeated glyph OCR. Key includes crop
+    shape + bytes hash + cache version; any crop change misses.
+    """
+    cache_path = None
+    # Only the real RapidOCR engine is cacheable: stub engines in
+    # tests return different readings for identical crops.
+    if "RapidOCR" not in type(engine).__name__:
+        cache_path = None
+        try:
+            res = engine(img, use_cls=False)
+        except TypeError:
+            res = engine(img)
+        if isinstance(res, tuple):
+            res = res[0]
+        out = []
+        for item in res or []:
+            try:
+                out.append((item[0], str(item[1]).strip(),
+                            float(item[2])))
+            except (TypeError, IndexError, ValueError):
+                continue
+        return out
+    try:
+        import hashlib
+        import json
+        import os
+        import tempfile
+        raw = img.tobytes() if hasattr(img, "tobytes") else b""
+        if raw:
+            key = hashlib.sha256(
+                _OCR_CACHE_VERSION.encode()
+                + str(getattr(img, "shape", "")).encode() + raw
+            ).hexdigest()
+            cache_dir = os.path.join(tempfile.gettempdir(),
+                                     "dimen3d_glyph_cache")
+            os.makedirs(cache_dir, exist_ok=True)
+            cache_path = os.path.join(cache_dir, key + ".json")
+            if os.path.exists(cache_path):
+                with open(cache_path) as fh:
+                    return [(item[0], item[1], float(item[2]))
+                            for item in json.load(fh)]
+    except Exception:
+        cache_path = None
     try:
         res = engine(img, use_cls=False)
     except TypeError:
@@ -355,6 +546,15 @@ def _run_engine(engine: Callable, img) -> List[Tuple[Any, str, float]]:
             out.append((item[0], str(item[1]).strip(), float(item[2])))
         except (TypeError, IndexError, ValueError):
             continue
+    if cache_path:
+        try:
+            import json
+            with open(cache_path, "w") as fh:
+                json.dump([[[[float(x), float(y)] for x, y in box],
+                            text, conf]
+                           for box, text, conf in out], fh)
+        except Exception:
+            pass
     return out
 
 
@@ -562,7 +762,7 @@ def bind_extractable_text_label(
         if not parsed or parsed["value"] is None or parsed["ambiguous"]:
             continue
         if parsed["kind"] not in ("linear", "diameter", "thread",
-                                  "angle", "count"):
+                                  "angle", "count", "radius", "depth"):
             continue
         outside = max(0.0, abs(along) - span_pt / 2)
         dist = perp + 0.35 * outside
@@ -619,6 +819,9 @@ def bind_extractable_text_label(
                 "raw_text": f"{hi['text']}/{lo['text']}",
                 "kind": "linear", "symbol": None, "value": round(mm, 4),
                 "unit": "mm", "count": None, "tolerance": None,
+                "fit": None, "is_diameter": False,
+                "diameter_candidate": False, "tolerance_plus": None,
+                "tolerance_minus": None, "depth": None,
                 "alt_interpretation": None, "confidence": 0.99,
                 "label_bbox_pt": bbox,
                 "dual_pair": {"mm_text": hi["text"],
@@ -643,6 +846,10 @@ def bind_extractable_text_label(
             "raw_text": best["text"], "kind": p["kind"], "symbol": None,
             "value": p["value"], "unit": p["unit"],
             "count": p["count"], "tolerance": p["tolerance"],
+            "fit": p["fit"], "is_diameter": p["is_diameter"],
+            "diameter_candidate": p["diameter_candidate"],
+            "tolerance_plus": p["tolerance_plus"],
+            "tolerance_minus": p["tolerance_minus"], "depth": p["depth"],
             "alt_interpretation": p["alt_interpretation"],
             "confidence": 0.99,
             "label_bbox_pt": [round(v, 1) for v in best["bbox"]]}
@@ -726,7 +933,8 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
         entry["candidates"] = [
             {"text": c["text"], "confidence": c["confidence"],
              "score": c["score"], "bbox_pt": c["bbox_pt"],
-             "variant": c["variant"]} for c in cands[:5]]
+             "variant": c["variant"], "parsed": c["parsed"]}
+            for c in cands[:5]]
 
         parseable = [c for c in cands if c["parsed"]]
         # Outside-span candidates (short-span extension zone) only count
@@ -763,7 +971,16 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
                     # confident reading may bind (neighbour-label guard).
                     reason = "low_ocr_confidence_outside_span"
                 elif rival is not None and \
-                        top["score"] - rival["score"] < min_margin:
+                        top["score"] - rival["score"] < min_margin and not (
+                            # Phase 38: decisive OCR confidence margin
+                            # identifies the label even when proximity
+                            # scoring ties (label offset from span
+                            # midpoint).  Lookalike-ambiguous tops
+                            # already refused above; a rival reading
+                            # within 0.25 confidence keeps ambiguity.
+                            top["confidence"] >= 0.95
+                            and rival["confidence"]
+                            <= top["confidence"] - 0.25):
                     reason = "ambiguous_candidates"
                 else:
                     p = top["parsed"]
@@ -772,6 +989,11 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
                         "kind": p["kind"], "symbol": p["symbol"],
                         "value": p["value"], "unit": p["unit"],
                         "count": p["count"], "tolerance": p["tolerance"],
+                        "fit": p["fit"], "is_diameter": p["is_diameter"],
+                        "diameter_candidate": p["diameter_candidate"],
+                        "tolerance_plus": p["tolerance_plus"],
+                        "tolerance_minus": p["tolerance_minus"],
+                        "depth": p["depth"],
                         "alt_interpretation": p["alt_interpretation"],
                         "confidence": top["confidence"],
                         "label_bbox_pt": top["bbox_pt"],
@@ -780,6 +1002,24 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
             cand_txt = ", ".join(
                 f"{c['text']!r} ({c['confidence']:.2f})"
                 for c in entry["candidates"][:3]) or "none"
+            # Phase 31: a descriptor label (BOLT CIRCLE DIA. /
+            # MAX O.D.) is readable -- the span's value lives in a
+            # non-symbol table column. Ask for that value precisely
+            # instead of calling the label unreadable.
+            _desc = next((c for c in entry["candidates"]
+                          if c["confidence"] >= 0.85 and re.search(
+                              r"bolt\s*circle|max\s*o\.?d\.?|outside\s*dia",
+                              c["text"], re.IGNORECASE)), None)
+            _question = (
+                f"Span is labeled '{_desc['text'].strip()}' but that "
+                "value is not a bound variant symbol — confirm the "
+                "bolt-circle / outside-diameter value for the "
+                "selected variant before VERIFIED."
+                if _desc else
+                f"What is the dimension label for the "
+                f"{region['measured_span_pt']:g} pt {region['axis']} span "
+                f"at region {region['bbox_pt']} (page points)? "
+                f"OCR candidates: {cand_txt}.")
             clarifications.append({
                 "id": f"glyph_{span_id}",
                 "span_id": span_id,
@@ -789,11 +1029,7 @@ def ocr_glyph_labels(page: Any, spans: Sequence[Dict[str, Any]],
                 "measured_span_pt": region["measured_span_pt"],
                 "axis": region["axis"],
                 "candidates": entry["candidates"],
-                "question": (
-                    f"What is the dimension label for the "
-                    f"{region['measured_span_pt']:g} pt {region['axis']} span "
-                    f"at region {region['bbox_pt']} (page points)? "
-                    f"OCR candidates: {cand_txt}."),
+                "question": _question,
             })
             entry["clarification_reason"] = reason
         labels.append(entry)

@@ -295,11 +295,43 @@ export const CadWorkspace: React.FC = () => {
     }
   };
 
+  // Evidence guard / placeholder + export verdict (defensive: fields may be absent on old payloads)
+  const evidenceGuard = conv?.analysis?.evidence_guard;
+  const isPlaceholderPreview = Boolean(
+    conv?.report?.preview_is_placeholder || conv?.cad_result?.is_placeholder || evidenceGuard?.weak,
+  );
+  const placeholderQuestion = evidenceGuard?.question || conv?.report?.placeholder_reason || null;
+  const rawVerificationStatus = conv?.report?.verification_status
+    ?.trim()
+    .toUpperCase()
+    .replace(/_/g, ' ');
+  const verdictLabel =
+    rawVerificationStatus ||
+    (conv?.report?.accuracy_status === 'VERIFIED'
+      ? 'VERIFIED'
+      : conv?.report?.accuracy_status === 'INSUFFICIENT_INFO'
+        ? 'NEEDS CLARIFICATION'
+        : conv?.report?.accuracy_status === 'NEEDS_CORRECTION'
+          ? 'FAILED'
+          : conv?.report?.accuracy_status
+            ? String(conv.report.accuracy_status).replace(/_/g, ' ')
+            : 'MISSING REPORT');
+  const verdictAllowsExport =
+    verdictLabel === 'VERIFIED' || verdictLabel === 'PARTIALLY VERIFIED' || verdictLabel === 'PARTIALLY';
+  const exportBlocked = !verdictAllowsExport || isPlaceholderPreview;
+  const exportBlockedReason = !verdictAllowsExport
+    ? `Export blocked: verdict is ${verdictLabel} — only VERIFIED (or PARTIALLY with logged override) can export.`
+    : 'Export blocked: preview is an UNVERIFIED PLACEHOLDER — not the part. Only VERIFIED (or PARTIALLY with logged override) can export.';
+
   const handleExport = async (
     fmt: 'step' | 'iges' | 'stl' | 'dxf' | 'sldprt',
     override = false,
   ) => {
     if (!conv) return;
+    if (exportBlocked) {
+      setError(exportBlockedReason);
+      return;
+    }
     if (!user) {
       openAuthModal('signup', 'Create a free account to claim 3 CAD export credits (previewing 3D is always free).');
       return;
@@ -459,6 +491,21 @@ export const CadWorkspace: React.FC = () => {
           </button>
         </div>
       </header>
+
+      {isPlaceholderPreview && (
+        <div className="shrink-0 px-3 py-2 bg-red-500/15 border-b-2 border-red-500/60 text-red-100" role="alert">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+            <div className="min-w-0 text-xs space-y-0.5">
+              <span className="font-bold tracking-wide text-red-200">UNVERIFIED PLACEHOLDER — not the part</span>
+              {placeholderQuestion && <span className="block">{placeholderQuestion}</span>}
+              {evidenceGuard?.weak && evidenceGuard.reasons.length > 0 && (
+                <span className="block text-red-200/90">{evidenceGuard.reasons.join(' · ')}</span>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Row 2: SolidWorks-Style CAD Operations Toolbar */}
       <div className="h-10 shrink-0 bg-surface border-b border-border px-3 flex items-center gap-1.5 overflow-x-auto">
@@ -923,6 +970,12 @@ export const CadWorkspace: React.FC = () => {
             ) : (
               /* Export Tab */
               <div className="space-y-3 text-xs">
+                {exportBlocked && (
+                  <div className="p-2.5 rounded bg-red-500/10 border border-red-500/50 text-[11px] text-red-200 flex items-start gap-1.5" role="alert">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-red-400" />
+                    <span>{exportBlockedReason}</span>
+                  </div>
+                )}
                 {/* B-Rep Mass & Volume Summary */}
                 {conv.cad_result?.properties && (() => {
                   const props = conv.cad_result.properties;
@@ -1001,9 +1054,10 @@ export const CadWorkspace: React.FC = () => {
                       </div>
                       <button
                         type="button"
-                        disabled={!conv.parameters || exportBusy === fmt}
+                        disabled={!conv.parameters || exportBusy === fmt || exportBlocked}
+                        title={exportBlocked ? exportBlockedReason : undefined}
                         onClick={() => handleExport(fmt)}
-                        className="w-full py-1.5 rounded bg-electric hover:bg-electric-hover disabled:opacity-50 text-white font-semibold"
+                        className="w-full py-1.5 rounded bg-electric hover:bg-electric-hover disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold"
                       >
                         {exportBusy === fmt ? `Exporting ${fmt.toUpperCase()}...` : `Generate ${fmt.toUpperCase()}`}
                       </button>
@@ -1034,7 +1088,8 @@ export const CadWorkspace: React.FC = () => {
                   </div>
                   <button
                     type="button"
-                    disabled={!caps?.solidworks.available || exportBusy === 'sldprt'}
+                    disabled={!caps?.solidworks.available || exportBusy === 'sldprt' || exportBlocked}
+                    title={exportBlocked ? exportBlockedReason : undefined}
                     onClick={() => handleExport('sldprt')}
                     className="w-full py-1.5 rounded border border-border text-slate-300 disabled:opacity-40 disabled:cursor-not-allowed hover:bg-panel"
                   >

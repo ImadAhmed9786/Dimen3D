@@ -1,11 +1,15 @@
 import React, { useEffect, useState } from 'react';
 import { AlertTriangle, CheckCircle2, Ruler, Sparkles, Box } from 'lucide-react';
 import { api } from '../api/client';
-import type { EstimateMissingResult, MissingDimEntry, ParametricModelSpec } from '../types';
+import type { EstimateMissingResult, EvidenceGuard, MissingDimEntry, ParametricModelSpec } from '../types';
+
+const EVIDENCE_GUARD_BLOCKED_REASON =
+  'Blocked: classification evidence too weak — aspect-ratio fill would fabricate dimensions. Enter/confirm dimensions manually.';
 
 interface Props {
   conversionId: string;
   spec: ParametricModelSpec;
+  evidenceGuard?: EvidenceGuard | null;
   initialReport?: {
     part_type: ParametricModelSpec['part_type'];
     anchor_mm: number;
@@ -22,6 +26,7 @@ interface Props {
 export const MissingDimensionPanel: React.FC<Props> = ({
   conversionId,
   spec,
+  evidenceGuard,
   initialReport,
   onApplySpec,
   onBuildWithSpec,
@@ -41,6 +46,7 @@ export const MissingDimensionPanel: React.FC<Props> = ({
   );
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const guardWeak = Boolean(evidenceGuard?.weak);
 
   // Sync automatically whenever a new analysis report arrives
   useEffect(() => {
@@ -67,6 +73,11 @@ export const MissingDimensionPanel: React.FC<Props> = ({
         use_ai_vision: Boolean(opts.use_ai_vision),
       });
       setResult(res);
+      if (res.evidence_guard_blocked) {
+        // Backend refused aspect-ratio fill: surface its question, apply/build nothing.
+        setError(res.evidence_guard_question || EVIDENCE_GUARD_BLOCKED_REASON);
+        return;
+      }
       if (opts.apply_aspect_ratio || opts.use_ai_vision) {
         onApplySpec(res.updated_parameters);
       }
@@ -131,7 +142,13 @@ export const MissingDimensionPanel: React.FC<Props> = ({
               )}
             </h3>
             <p className="text-xs text-slate-400">
-              Enter any missing dimensions inline below, or click <strong className="text-amber-300">Auto-Fill &amp; Build 3D</strong> to derive them proportionally from the drawing's aspect ratio.
+              {guardWeak ? (
+                <>Enter/confirm missing dimensions manually inline below — aspect-ratio auto-fill is blocked (see warning).</>
+              ) : (
+                <>
+                  Enter any missing dimensions inline below, or click <strong className="text-amber-300">Auto-Fill &amp; Build 3D</strong> to derive them proportionally from the drawing's aspect ratio.
+                </>
+              )}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -145,9 +162,10 @@ export const MissingDimensionPanel: React.FC<Props> = ({
             </button>
             <button
               type="button"
-              disabled={Boolean(busy)}
+              disabled={Boolean(busy) || guardWeak}
+              title={guardWeak ? EVIDENCE_GUARD_BLOCKED_REASON : undefined}
               onClick={() => runCheck({ apply_aspect_ratio: true })}
-              className="px-2.5 py-1.5 text-xs font-medium rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 flex items-center gap-1.5 disabled:opacity-50"
+              className="px-2.5 py-1.5 text-xs font-medium rounded border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-200 flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
             >
               <Ruler className="w-3.5 h-3.5" />
               {busy === 'ratio' ? 'Estimating...' : 'Fill by Aspect Ratio'}
@@ -155,9 +173,10 @@ export const MissingDimensionPanel: React.FC<Props> = ({
             {onBuildWithSpec && (
               <button
                 type="button"
-                disabled={Boolean(busy)}
+                disabled={Boolean(busy) || guardWeak}
+                title={guardWeak ? EVIDENCE_GUARD_BLOCKED_REASON : undefined}
                 onClick={() => runCheck({ apply_aspect_ratio: true, build_after: true })}
-                className="px-2.5 py-1.5 text-xs font-semibold rounded bg-electric hover:bg-electric-hover text-white flex items-center gap-1.5 disabled:opacity-50"
+                className="px-2.5 py-1.5 text-xs font-semibold rounded bg-electric hover:bg-electric-hover text-white flex items-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Box className="w-3.5 h-3.5" />
                 {busy === 'build' ? 'Building...' : 'Auto-Fill & Build 3D'}
@@ -174,6 +193,24 @@ export const MissingDimensionPanel: React.FC<Props> = ({
             </button>
           </div>
         </div>
+
+        {/* Evidence guard: classification too weak to fabricate dims by aspect ratio */}
+        {guardWeak && (
+          <div className="p-3 rounded bg-red-500/10 border border-red-500/50 text-xs text-red-100 space-y-1.5" role="alert">
+            <div className="flex items-start gap-2 font-semibold text-red-200">
+              <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-red-400" />
+              <span>{evidenceGuard?.question || 'Classification evidence is too weak to build this part automatically.'}</span>
+            </div>
+            {evidenceGuard?.reasons && evidenceGuard.reasons.length > 0 && (
+              <ul className="list-disc pl-9 space-y-0.5 text-red-200/90">
+                {evidenceGuard.reasons.map((reason, i) => (
+                  <li key={i}>{reason}</li>
+                ))}
+              </ul>
+            )}
+            <p className="pl-6 text-amber-200">{EVIDENCE_GUARD_BLOCKED_REASON}</p>
+          </div>
+        )}
 
         {/* Classification rationale banner */}
         {spec.classification_note && (
@@ -284,12 +321,12 @@ export const MissingDimensionPanel: React.FC<Props> = ({
                           {row.suggested_by_aspect_ratio != null && (
                             <button
                               type="button"
-                              disabled={Boolean(busy)}
+                              disabled={Boolean(busy) || guardWeak}
                               onClick={() =>
                                 confirmRowOneClick(row, row.suggested_by_aspect_ratio!, 'aspect_ratio_candidate')
                               }
-                              className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 font-mono text-[10px]"
-                              title="One-click confirm aspect-ratio candidate (marked engineer_confirmed)"
+                              className="px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-200 hover:bg-amber-500/30 font-mono text-[10px] disabled:opacity-50 disabled:cursor-not-allowed"
+                              title={guardWeak ? EVIDENCE_GUARD_BLOCKED_REASON : 'One-click confirm aspect-ratio candidate (marked engineer_confirmed)'}
                             >
                               Use {row.suggested_by_aspect_ratio} mm
                             </button>

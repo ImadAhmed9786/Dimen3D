@@ -209,9 +209,14 @@ def test_tolerance_finish_limit_and_applicability_shapes():
     assert abs(lim["limit_max"] - 11.200 * 25.4) < 1e-9
     assert abs(lim["limit_min"] - 11.195 * 25.4) < 1e-9
     assert cats["Use to locate mini (M8 size) components."] == "general_note"
-    # A plain fraction is not a limit pair.
-    _, unclassified, _ = _classify(["5/32"], unit="in")
-    assert unclassified == ["5/32"]
+    # Phase 21: a plain fraction on an inch sheet binds as an
+    # inch fraction dimension (value preserved; downstream must
+    # model it within +/-0.1 mm or clarify) -- it is not a limit
+    # pair and no longer blocks as unclassified.
+    _, unclassified, bound = _classify(["5/32"], unit="in")
+    assert unclassified == []
+    assert bound["5/32"]["kind"] == "fraction_dimension"
+    assert abs(bound["5/32"]["value_mm"] - 5 / 32 * 25.4) < 1e-9
 
 
 # ---- verdict mapping: invalid solid / kernel exception -----------------

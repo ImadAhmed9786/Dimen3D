@@ -394,6 +394,20 @@ def generate_validation_report(
     # Phase 4 Step 3: Non-empty unclassified callouts strictly block VERIFIED (never silently drop!)
     non_geo_callouts = list(analysis.get("non_geometric_callouts") or [])
     unclassified_callouts = list(analysis.get("unclassified_callouts") or [])
+    # Phase 23: an unclassified token whose text is a dimension
+    # consumed by a buildable bound candidate (e.g. section-view
+    # keyway floor height duplicating the radial ordinate) is
+    # resolved evidence, not dropped -- only when EVERY
+    # unclassified text was consumed as a bound dimension.
+    _consumed_raws = {
+        str(r) for r in (
+            (parameters.get("feature_graph") or {}).get(
+                "bound_dimension_raws") or [])}
+    if unclassified_callouts and _consumed_raws and all(
+            str(u.get("text") or "").strip() in _consumed_raws
+            for u in unclassified_callouts
+            if isinstance(u, dict)):
+        unclassified_callouts = []
     if unclassified_callouts and verification_status == "VERIFIED":
         verification_status = "NEEDS CLARIFICATION"
 

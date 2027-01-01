@@ -243,6 +243,214 @@ def _guard_title_seed_dims(dims: List[Dict[str, Any]],
     return guarded
 
 
+
+_TABLE_CELL_RE = re.compile(
+    r"^([+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    r"|\d+(?:\.\d+)?\s*[~\-–]\s*\d+(?:\.\d+)?"
+    r"|M\d+(?:\.\d+)?(?:\s*[xX×]\s*\d+(?:\.\d+)?)?"
+    r"|[A-Z]{2,6}\d{0,4}(?:[-/][A-Z0-9]+)*"
+    r"|[—–\-∗*·•]+)$", re.IGNORECASE)
+
+
+def _guard_table_cell_dims(dims: List[Dict[str, Any]],
+                           texts: List[Dict[str, Any]]) -> List[str]:
+    """Phase 25: catalog size-table cells are not drawing dimensions.
+
+    A dense aligned grid of short tokens (>=4 rows, >=16 cells, >=3
+    columns, majority data cells) is a size/spec table. Bare-number
+    and thread dims whose every occurrence sits inside such a grid
+    and which carry no dimension-line span are variant-table values:
+    they stay in the dim list for audit at sub-candidate confidence
+    (never envelope seeds, never unconsumed callouts). The parametric
+    variant question / bound callouts still block VERIFIED until a
+    variant is selected and modeled. Explicit-unit, diameter, radius
+    and span-bound dims are never guarded.
+    """
+    words = []
+    for t in texts or []:
+        txt = str(t.get("text", "")).strip()
+        if not txt or len(txt) > 16 or " " in txt:
+            continue
+        try:
+            x, y = float(t["x"]), float(t["y"])
+        except (TypeError, ValueError, KeyError):
+            continue
+        words.append({"text": txt, "x": x, "y": y,
+                      "data": bool(_TABLE_CELL_RE.match(txt))
+                      or bool(re.search(r"\d", txt)
+                              and re.search(r"[#?%$!&]", txt))})
+    if len(words) < 16:
+        return []
+    # Row clustering (y tolerance in text-coordinate units).
+    rows: List[List[Dict[str, Any]]] = []
+    for w in sorted(words, key=lambda w: (w["y"], w["x"])):
+        if rows and abs(w["y"] - rows[-1][0]["y"]) <= 4.0:
+            rows[-1].append(w)
+        else:
+            rows.append([w])
+    dense = [r for r in rows if len(r) >= 4
+             and sum(1 for w in r if w["data"]) >= 0.6 * len(r)]
+    if len(dense) < 4:
+        return []
+    # Cluster dense rows into tables by y-gap + x-range overlap.
+    clusters: List[List[List[Dict[str, Any]]]] = []
+    for r in dense:
+        rx0 = min(w["x"] for w in r)
+        rx1 = max(w["x"] for w in r)
+        placed = False
+        for cl in clusters:
+            cy = max(w["y"] for row in cl for w in row)
+            cx0 = min(w["x"] for row in cl for w in row)
+            cx1 = max(w["x"] for row in cl for w in row)
+            overlap = min(cx1, rx1) - max(cx0, rx0)
+            if 0 <= r[0]["y"] - cy <= 48.0 and \
+                    overlap > 0.35 * max(rx1 - rx0, 1.0):
+                cl.append(r)
+                placed = True
+                break
+        if not placed:
+            clusters.append([r])
+    boxes = []
+    for cl in clusters:
+        cells = [w for row in cl for w in row]
+        if len(cl) < 4 or len(cells) < 16:
+            continue
+        if sum(1 for w in cells if w["data"]) < 0.6 * len(cells):
+            continue
+        cols = []
+        for x in sorted(w["x"] for w in cells):
+            if not cols or x - cols[-1] > 14.0:
+                cols.append(x)
+        if len(cols) < 3:
+            continue
+        boxes.append((min(w["x"] for w in cells) - 8.0,
+                      min(w["y"] for w in cells) - 8.0,
+                      max(w["x"] for w in cells) + 24.0,
+                      max(w["y"] for w in cells) + 16.0))
+    if not boxes:
+        return []
+    positions: Dict[str, List[Tuple[float, float]]] = {}
+    for t in texts or []:
+        try:
+            positions.setdefault(
+                str(t.get("text", "")).strip(), []).append(
+                (float(t["x"]), float(t["y"])))
+        except (TypeError, ValueError, KeyError):
+            continue
+
+    def _in_box(x, y):
+        return any(b[0] <= x <= b[2] and b[1] <= y <= b[3]
+                   for b in boxes)
+
+    guarded: List[str] = []
+    for d in dims:
+        if d.get("span_px") or d.get("measured_span_pt"):
+            continue
+        if d.get("kind") not in (None, "unknown", "linear", "thread"):
+            continue
+        raw = str(d.get("raw_text") or "").strip()
+        if not raw or re.search(r"(mm|inch|°)\s*$", raw,
+                                re.IGNORECASE):
+            continue
+        occ = positions.get(raw) or []
+        # Dim x/y (when present) is its own occurrence proof.
+        if d.get("x") is not None and d.get("y") is not None:
+            occ = [(float(d["x"]), float(d["y"]))]
+        if occ and all(_in_box(x, y) for x, y in occ):
+            d["confidence"] = min(
+                float(d.get("confidence", 0.88)), 0.40)
+            d["table_cell"] = True
+            d["notes"] = (str(d.get("notes") or "")
+                          + " Guarded: dense catalog size-table cell, "
+                            "not a drawing dimension; bound via "
+                            "variant selection.").strip()
+            guarded.append(raw)
+    return guarded
+
+def _guard_catalog_number_dims(dims: List[Dict[str, Any]],
+                               texts: List[Dict[str, Any]]) -> List[str]:
+    """Phase 25: zone-grid, address, year and model numbers are not dims.
+
+    - Sheet zone grid: bare integers 1-9 repeated on the sheet while
+      single zone letters A-H also repeat -> margin references.
+    - Bare integer >=1000 (or a year) sharing its text row with >=2
+      alphabetic words (address/title/model line) -> catalog number.
+    - Phase 36: isolated bare integer in the outer top/bottom band
+      of the sheet text extent, with no other text near its row
+      (page/folio number below the notes block) -> not a dimension.
+      A dimension label sits beside its dimension line and other
+      labels; a lone folio number sits alone in the margin.
+    Guarded dims stay for audit at sub-candidate confidence; span-
+    bound and explicit-unit dims are never guarded.
+    """
+    words = []
+    for t in texts or []:
+        txt = str(t.get("text", "")).strip()
+        if not txt:
+            continue
+        try:
+            words.append((txt, float(t["x"]), float(t["y"])))
+        except (TypeError, ValueError, KeyError):
+            continue
+    if not words:
+        return []
+    from collections import Counter
+    counts = Counter(w[0] for w in words)
+    zone_letters = {w[0] for w in words
+                    if re.fullmatch(r"[A-H]", w[0])
+                    and counts[w[0]] >= 2}
+    zone_grid = len(zone_letters) >= 3
+    guarded: List[str] = []
+    for d in dims:
+        if d.get("span_px") or d.get("measured_span_pt"):
+            continue
+        if d.get("kind") not in (None, "unknown", "linear"):
+            continue
+        raw = str(d.get("raw_text") or "").strip()
+        if not re.fullmatch(r"\d+", raw):
+            continue
+        val = int(raw)
+        reason = None
+        if zone_grid and 1 <= val <= 9 and counts.get(raw, 0) >= 2:
+            reason = "sheet zone-grid margin number"
+        elif val >= 1000:
+            occ = [(x, y) for txt, x, y in words if txt == raw]
+            if d.get("x") is not None and d.get("y") is not None:
+                occ = [(float(d["x"]), float(d["y"]))]
+            for _x, y in occ:
+                row_alpha = [txt for txt, _wx, wy in words
+                             if abs(wy - y) <= 4.0
+                             and re.search(r"[A-Za-z]{2,}", txt)]
+                if len(row_alpha) >= 2:
+                    reason = ("catalog/address/model number on a "
+                              "text line, no dimension line")
+                    break
+        if reason is None and len(words) >= 20:
+            occ = [(x, y) for txt, x, y in words if txt == raw]
+            if d.get("x") is not None and d.get("y") is not None:
+                occ = [(float(d["x"]), float(d["y"]))]
+            ys = [w[2] for w in words]
+            y_lo, y_hi = min(ys), max(ys)
+            y_span = max(y_hi - y_lo, 1.0)
+            if occ and all(
+                    (y >= y_hi - 0.04 * y_span
+                     or y <= y_lo + 0.04 * y_span)
+                    and not any(txt != raw
+                                and abs(wy - y) <= 0.05 * y_span
+                                for txt, _wx, wy in words)
+                    for _x, y in occ):
+                reason = ("isolated page/folio number in sheet "
+                          "margin band, no dimension line")
+        if reason:
+            d["confidence"] = min(
+                float(d.get("confidence", 0.88)), 0.40)
+            d["notes"] = (str(d.get("notes") or "")
+                          + f" Guarded: {reason}; not a drawing "
+                            "dimension.").strip()
+            guarded.append(raw)
+    return guarded
+
+
 def _hv_segments_pt(prep: Dict[str, Any], sheet: Dict[str, Any],
                     zoom: float) -> List[Tuple[str, float, float, float]]:
     """H/V vector segments in PDF points: (axis, line_coord, lo, hi)."""
@@ -1827,6 +2035,128 @@ def _collar_precise_questions(
     return out or None
 
 
+def _catalog_view_pairing(sheet_views, depiction_views, hole_count,
+                          zoom, vb_map):
+    """Pair catalog-sheet depictions to CHECK projections (Phase 35).
+
+    Catalog sheets repeat the same plan depiction in a row (one per
+    product variant) with a narrow elevation strip beside each plan.
+    Segmentation labels the duplicates side/top/detail by position,
+    so CHECK_B compared the side projection against a second plan
+    and CHECK_A had no front crop at all.  Pairing by depiction
+    evidence instead: the plan view is the depiction carrying the
+    concentric group + the bound hole pattern; duplicate plans are
+    not orthogonal projections and are dropped from the bounds map;
+    the front crop is the row-aligned elevation strip beside a plan
+    (same height as the plan, narrower, no hole pattern).  Returns
+    (vb_map, info) or (None, {}) when no plan depiction qualifies;
+    thresholds/gates unchanged, wrong solids still fail CHECK.
+    """
+    if not sheet_views or not depiction_views or zoom <= 0:
+        return None, {}
+    plans = []
+    for i, dv in enumerate(depiction_views):
+        holes = dv.get("holes") or {}
+        conc = dv.get("concentric") or []
+        if len(conc) >= 2 and holes.get("count") and \
+                (not hole_count or holes["count"] == hole_count):
+            plans.append(i)
+    if not plans:
+        return None, {}
+    plan_i = max(plans, key=lambda i: len(
+        depiction_views[i].get("concentric") or []))
+    if plan_i >= len(sheet_views):
+        return None, {}
+    plan = sheet_views[plan_i]
+    pb = [float(c) for c in plan["bbox"]]
+    pw, ph = pb[2] - pb[0], pb[3] - pb[1]
+    if pw <= 0 or ph <= 0:
+        return None, {}
+
+    def _px(bb):
+        pad = 1.5 * zoom
+        return {"x": round(bb[0] * zoom - pad, 1),
+                "y": round(bb[1] * zoom - pad, 1),
+                "w": round((bb[2] - bb[0]) * zoom + 2 * pad, 1),
+                "h": round((bb[3] - bb[1]) * zoom + 2 * pad, 1)}
+
+    def _is_plan_dup(v):
+        bb = [float(c) for c in v["bbox"]]
+        w, h = bb[2] - bb[0], bb[3] - bb[1]
+        return (abs(w - pw) <= 0.06 * pw and abs(h - ph) <= 0.06 * ph
+                and len(v.get("circles") or []) >= 2)
+
+    # Elevation strip: row-aligned with a plan, comparable height,
+    # narrower, no hole pattern of its own.
+    elev = None
+    for v in sheet_views:
+        if v is plan or _is_plan_dup(v):
+            continue
+        if v.get("classification_source") == "explicit_label" \
+                and v.get("view_type") not in ("front", "section"):
+            continue
+        bb = [float(c) for c in v["bbox"]]
+        w, h = bb[2] - bb[0], bb[3] - bb[1]
+        if not (0.55 * ph <= h <= 1.30 * ph and w <= 0.90 * pw
+                and w >= 12.0):
+            continue
+        y_ov = min(bb[3], pb[3]) - max(bb[1], pb[1])
+        if y_ov < 0.7 * min(h, ph):
+            continue
+        gap = max(bb[0] - pb[2], pb[0] - bb[2])
+        if gap > 1.2 * pw:
+            continue
+        if elev is None or gap < elev[0]:
+            elev = (gap, v)
+    out = dict(vb_map or {})
+    dropped = []
+    for vt in ("side", "front"):
+        b = out.get(vt)
+        if not isinstance(b, dict):
+            continue
+        # A side/front crop the size of the plan depiction is a
+        # duplicate plan, not an orthogonal projection.
+        if (abs(float(b.get("w") or 0) / zoom - pw) <= 0.08 * pw
+                and abs(float(b.get("h") or 0) / zoom - ph)
+                <= 0.08 * ph):
+            dropped.append(vt)
+            out.pop(vt, None)
+    # An existing front crop larger than the plan in BOTH extents
+    # cannot be this part's elevation (one extent is the plan
+    # extent, the other the much smaller height): it is a merged
+    # multi-depiction region.  The elevation strip replaces it.
+    _front_b = out.get("front")
+    if elev is not None and isinstance(_front_b, dict) and \
+            float(_front_b.get("w") or 0) / zoom > 1.25 * pw and \
+            float(_front_b.get("h") or 0) / zoom > 1.25 * ph:
+        dropped.append("front_merged_region")
+        out.pop("front", None)
+    out["top"] = _px(pb)
+    info = {"plan_view_index": plan_i, "dropped_duplicate_plans":
+            dropped, "front_source": None}
+    if elev is not None and "front" not in out:
+        out["front"] = _px([float(c) for c in elev[1]["bbox"]])
+        info["front_source"] = "catalog_elevation_strip"
+    elif "front" in out:
+        info["front_source"] = "segmented_front"
+    # A side crop that is the elevation strip itself (labelled
+    # side, depicting length x height) is the front projection.
+    if "front" not in out and isinstance(out.get("side"), dict):
+        out["front"] = out.pop("side")
+        info["front_source"] = "side_crop_is_elevation"
+    # Side crop identical to the front elevation strip is the same
+    # depiction labelled twice, not a second projection.
+    if isinstance(out.get("side"), dict) and \
+            isinstance(out.get("front"), dict) and all(
+                abs(float(out["side"].get(k) or 0)
+                    - float(out["front"].get(k) or 0)) <= 4.0
+                for k in ("x", "y", "w", "h")):
+        out.pop("side", None)
+        dropped.append("side_same_as_front")
+    return out, info
+
+
+
 def _detail_elevation_front_bounds(
     sheet_views: List[Dict[str, Any]],
     vb_map: Dict[str, Any],
@@ -3387,6 +3717,418 @@ def _attach_dxf_drawing_ir(
     return built
 
 
+def _revolved_ring_candidate(dims, views_present, geometry=None,
+                             view_bounds_map=None):
+    """Phase 17/18: stepped ring/hub candidate from bound callouts.
+
+    Phase 18 first tries section-geometry datum binding
+    (section_datum_binding): roles/datums assigned by measured section
+    edges, ambiguous geometry returns one precise question.  Fallback
+    is the Phase 17 ordering candidate (>=3 confident diameters +
+    section; roles by ordering, datum=None so the builder asks instead
+    of guessing).  Returns builder result dict or None.
+    """
+    if "section" not in (views_present or []):
+        return None
+    if geometry is not None and view_bounds_map:
+        try:
+            from app.services.section_datum_binding import \
+                bind_section_datums
+            bound = bind_section_datums(dims, geometry, view_bounds_map)
+        except Exception as exc:
+            logger.warning("Section datum binding failed: %s", exc)
+            bound = None
+        if bound is not None:
+            if bound.get("status") == "bound" and bound.get("payload"):
+                from app.services.revolved_ring_engine import \
+                    build_revolved_ring
+                result = build_revolved_ring(bound["payload"])
+                result["section_binding"] = {
+                    "evidence": bound.get("evidence"),
+                    "derived": bound.get("derived") or [],
+                    "unconsumed": bound.get("unconsumed") or [],
+                }
+                return result
+            if bound.get("status") == "ambiguous":
+                return {
+                    "status": "needs_clarification",
+                    "reason_code": "section_binding_ambiguous",
+                    "question": bound.get("question") or (
+                        "The section geometry does not unambiguously "
+                        "bind the diameter/axial callouts to ring "
+                        "features; which diameter is the groove/"
+                        "counterbore and from which face are the "
+                        "depths measured?"),
+                    "offending": bound.get("unconsumed") or [],
+                    "unconsumed": bound.get("unconsumed") or [],
+                    "section_binding": {
+                        "evidence": bound.get("evidence"),
+                        "derived": bound.get("derived") or [],
+                        "unconsumed": bound.get("unconsumed") or [],
+                    },
+                }
+    dias = []
+    seen = set()
+    for d in dims or []:
+        if d.get("kind") != "diameter":
+            continue
+        if int(d.get("count") or 1) > 1:
+            continue  # hole-pattern diameter, not a revolved step
+        try:
+            v = float(d.get("value") or 0.0)
+            c = float(d.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if v <= 0 or c < 0.80 or round(v, 3) in seen:
+            continue
+        seen.add(round(v, 3))
+        dias.append({"value_mm": v, "confidence": c,
+                     "raw_text": str(d.get("raw_text") or v),
+                     "datum": None})
+    if len(dias) < 3:
+        return None
+    dias.sort(key=lambda x: -x["value_mm"])
+    outer = dias[0]["value_mm"]
+    roles = ["outer", "counterbore", "bore", "opening", "groove"]
+    if len(dias) == 3:
+        roles = ["outer", "bore", "opening"]
+    diameters = []
+    for role, d in zip(roles, dias):
+        diameters.append({"role": role, **d})
+    # Extra diameters beyond known roles stay unconsumed via builder:
+    for d in dias[len(roles):]:
+        diameters.append({"role": "groove", **d})
+    axials = []
+    cands = []
+    for d in dims or []:
+        if d.get("kind") not in ("linear", "unknown", "height",
+                                  "thickness"):
+            continue
+        try:
+            v = float(d.get("value") or 0.0)
+            c = float(d.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        raw = str(d.get("raw_text") or "")
+        if c < 0.80 or v <= 2.0 or v >= outer:
+            continue  # qty/title integers and envelope-scale values out
+        if raw.strip() in ("01", "1", "2"):
+            continue
+        cands.append({"value_mm": v, "confidence": c, "raw_text": raw,
+                      "datum": None,
+                      "fit": bool(d.get("fit") or "H" in raw.upper())})
+    # Dedupe by value, largest first.
+    uniq = {}
+    for a in cands:
+        uniq.setdefault(round(a["value_mm"], 3), a)
+    cands = sorted(uniq.values(), key=lambda x: -x["value_mm"])
+    groove_width = next((a for a in cands
+                         if a["fit"] and a["value_mm"] < 6.0), None)
+    plain = [a for a in cands if a is not groove_width]
+    axial_roles = ["height", "bore_depth", "groove_position"]
+    for role, a in zip(axial_roles, plain):
+        axials.append({"role": role, "value_mm": a["value_mm"],
+                       "confidence": a["confidence"],
+                       "raw_text": a["raw_text"], "datum": None})
+    if groove_width is not None:
+        axials.append({"role": "groove_width",
+                       "value_mm": groove_width["value_mm"],
+                       "confidence": groove_width["confidence"],
+                       "raw_text": groove_width["raw_text"],
+                       "datum": None})
+    from app.services.revolved_ring_engine import build_revolved_ring
+    return build_revolved_ring({
+        "diameters": diameters, "axials": axials,
+        "evidence": {"concentric_circles": None, "section_view": True},
+    })
+
+
+def _ring_feature_dim_graph(ring_candidate, dims, views_present):
+    """Phase 18: feature-linked FDG for a buildable revolved ring.
+
+    Every bound explicit dimension becomes an associated dimension on
+    its feature (verified against OCC faces by
+    verify_feature_dim_graph, axial spans included).  A derived
+    groove_position keeps its explicit groove-to-shoulder callout as
+    the associated dimension, verified against bore/groove spans.
+    Unconsumed callouts from section binding stay unassigned — they
+    block VERIFIED, never silently dropped.
+    """
+    bound = ring_candidate.get("bound_dimensions") or []
+    binding = ring_candidate.get("section_binding") or {}
+    derived = binding.get("derived") or []
+    by_role = {(b.get("kind"), b.get("role")): b for b in bound}
+
+    def _assoc(kind, role, fdg_role=None):
+        b = by_role.get((kind, role))
+        if not b:
+            return None
+        return {"role": fdg_role or role, "value_mm": b["value_mm"],
+                "explicit": True, "raw_text": b.get("raw_text") or "",
+                "datum": b.get("datum"),
+                "confidence": b.get("confidence")}
+
+    def _feat(fid, ftype, assoc, params=None):
+        return {"id": fid, "feature_type": ftype,
+                "position_mm": [0.0, 0.0, 0.0],
+                "orientation": [0.0, 0.0, 1.0],
+                "source_view": "section", "params": params or {},
+                "associated_dimensions": [a for a in assoc if a],
+                "relationships": [], "confidence": 0.9,
+                "explicit_or_inferred": "explicit"}
+
+    features = [_feat("ring_body", "revolved_body", [
+        _assoc("diameter", "outer", "outer_diameter"),
+        _assoc("axial", "height", "length")])]
+    if ("diameter", "bore") in by_role:
+        features.append(_feat("ring_bore", "central_bore", [
+            _assoc("diameter", "bore", "bore_diameter"),
+            _assoc("axial", "bore_depth")]))
+    if ("diameter", "counterbore") in by_role:
+        features.append(_feat("ring_counterbore", "counterbore", [
+            _assoc("diameter", "counterbore", "counterbore_diameter"),
+            _assoc("axial", "counterbore_depth")]))
+    if ("diameter", "groove") in by_role:
+        groove_assoc = [_assoc("diameter", "groove", "groove_diameter"),
+                        _assoc("axial", "groove_width")]
+        # Derived groove_position: associate the explicit
+        # groove-to-shoulder callout it was derived from.
+        shoulder = None
+        for d in derived:
+            if d.get("role") == "groove_position" \
+                    and d.get("explicit_raw_text"):
+                gp = by_role.get(("axial", "groove_position")) or {}
+                bd = by_role.get(("axial", "bore_depth")) or {}
+                gw = by_role.get(("axial", "groove_width")) or {}
+                if bd and gw and gp:
+                    shoulder = {
+                        "role": "groove_to_shoulder",
+                        "value_mm": round(
+                            bd["value_mm"] - gw["value_mm"]
+                            - gp["value_mm"], 3),
+                        "explicit": True,
+                        "raw_text": d["explicit_raw_text"],
+                        "datum": gp.get("datum"),
+                        "confidence": gp.get("confidence")}
+                break
+        if shoulder is not None:
+            groove_assoc.append(shoulder)
+        else:
+            groove_assoc.append(_assoc("axial", "groove_position"))
+        bore_d = (by_role.get(("diameter", "bore")) or {}).get("value_mm")
+        features.append(_feat(
+            "ring_groove", "groove", groove_assoc,
+            {"reference_diameter_mm": bore_d} if bore_d else None))
+    if ("diameter", "opening") in by_role:
+        features.append(_feat("ring_opening", "opening", [
+            _assoc("diameter", "opening", "opening_diameter"),
+            _assoc("axial", "opening_depth")]))
+
+    unconsumed_raw = set(binding.get("unconsumed") or [])
+    unassigned = []
+    for d in dims or []:
+        raw = str(d.get("raw_text") or "")
+        if raw and raw in unconsumed_raw:
+            unassigned.append({
+                "dim_id": d.get("id"), "role": d.get("kind"),
+                "value_mm": d.get("value"), "raw_text": raw,
+                "explicit": True, "confidence": d.get("confidence"),
+                "note": "Not consumed by section datum binding."})
+    return {
+        "features": features,
+        "unassigned_dimensions": unassigned,
+        "ambiguities": [],
+        "match_score_threshold": 0.25,
+        "ambiguity_margin": 0.05,
+        "views_present": list(views_present or []),
+        "summary": {
+            "feature_count": len(features),
+            "explicit_associated_dim_count": sum(
+                len(f["associated_dimensions"]) for f in features),
+            "inferred_feature_count": 0,
+            "unassigned_dim_count": len(unassigned),
+        },
+    }
+
+
+def _turned_shaft_candidate(dims, views_present, geometry=None,
+                            view_bounds_map=None,
+                            bound_callouts=None):
+    """Phase 20: stepped-OD shaft candidate from bound callouts +
+    measured elevation/section geometry (turned_shaft_engine).
+    Buildable only through geometry binding + pure builder checks;
+    ambiguous geometry returns one precise question; None when the
+    class does not apply."""
+    if not any(v in (views_present or [])
+               for v in ("section", "front", "side")):
+        return None
+    if geometry is None or not view_bounds_map:
+        return None
+    try:
+        from app.services.turned_shaft_engine import (
+            bind_shaft_datums, build_turned_shaft)
+        # Bound keyway/groove/chamfer/thread callouts are features
+        # the shaft class must model or name; they live in bound
+        # callouts, not dims, so forward them as pseudo-dims.
+        _dims = list(dims or [])
+        _raws = {str(d.get("raw_text") or "") for d in _dims
+                 if isinstance(d, dict)}
+        for _b in bound_callouts or []:
+            _kind = str(_b.get("kind") or "")
+            _text = str(_b.get("text") or "")
+            if _kind in ("keyway_callout", "groove_callout",
+                         "chamfer_callout", "thread_callout") \
+                    and _text and _text not in _raws:
+                _dims.append({
+                    "kind": _kind.replace("_callout", ""),
+                    "raw_text": _text,
+                    "value": _b.get("value_mm"),
+                    "confidence": 0.95})
+        # Groove width often rides in a leader note the dimension
+        # parser reduces to the groove diameter alone; recover the
+        # full note line from geometry texts (word grouping by
+        # baseline) so width is callout evidence, not pixels.
+        _texts = (geometry or {}).get("texts") or []
+        if _texts:
+            import re as _re_groove
+            _rows = {}
+            for _t in _texts:
+                try:
+                    _rows.setdefault(round(float(_t["y"]) / 8.0),
+                                     []).append(_t)
+                except (TypeError, ValueError, KeyError):
+                    continue
+            for _row in _rows.values():
+                _line = " ".join(
+                    str(_t.get("text") or "")
+                    for _t in sorted(_row, key=lambda t: t["x"]))
+                if "groove" in _line.lower() and _line not in _raws:
+                    _dims.append({"kind": "groove",
+                                  "raw_text": _line,
+                                  "value": None, "confidence": 0.95})
+                    _raws.add(_line)
+        bound = bind_shaft_datums(_dims, geometry, view_bounds_map)
+    except Exception as exc:
+        logger.warning("Shaft datum binding failed: %s", exc)
+        return None
+    if bound is None:
+        return None
+    if bound.get("status") == "bound" and bound.get("payload"):
+        result = build_turned_shaft(bound["payload"])
+        result["shaft_binding"] = {
+            "evidence": bound.get("evidence"),
+            "unconsumed": bound.get("unconsumed") or [],
+        }
+        return result
+    return {
+        "status": "needs_clarification",
+        "reason_code": "shaft_binding_ambiguous",
+        "question": bound.get("question") or (
+            "The elevation geometry does not unambiguously bind the "
+            "diameter/axial callouts to shaft steps; which diameter "
+            "and length belong to each step?"),
+        "offending": bound.get("unconsumed") or [],
+        "unconsumed": bound.get("unconsumed") or [],
+        "shaft_binding": {"evidence": bound.get("evidence"),
+                          "unconsumed": bound.get("unconsumed") or []},
+    }
+
+
+def _shaft_feature_dim_graph(shaft_candidate, views_present):
+    """Phase 20: feature-linked FDG for a buildable stepped shaft."""
+    bound = shaft_candidate.get("bound_dimensions") or []
+    by_role = {b.get("role"): b for b in bound}
+    features = []
+    total = by_role.get("total_length")
+    max_dia = (shaft_candidate.get("envelope") or {}).get(
+        "outer_diameter_mm")
+    body_assoc = []
+    if max_dia:
+        body_assoc.append({"role": "outer_diameter",
+                           "value_mm": max_dia, "explicit": True,
+                           "raw_text": "", "datum": None,
+                           "confidence": 0.9})
+    if total:
+        body_assoc.append({"role": "length",
+                           "value_mm": total["value_mm"],
+                           "explicit": True,
+                           "raw_text": total.get("raw_text") or "",
+                           "datum": None,
+                           "confidence": total.get("confidence")})
+    features.append({
+        "id": "shaft_body", "feature_type": "revolved_body",
+        "position_mm": [0.0, 0.0, 0.0], "orientation": [0.0, 0.0, 1.0],
+        "source_view": "section", "params": {},
+        "associated_dimensions": body_assoc, "relationships": [],
+        "confidence": 0.9, "explicit_or_inferred": "explicit"})
+    i = 1
+    while f"step_{i}_diameter" in by_role \
+            or f"groove_{i}_diameter" in by_role:
+        d = by_role.get(f"step_{i}_diameter") \
+            or by_role[f"groove_{i}_diameter"]
+        length = by_role.get(f"step_{i}_length") or {}
+        assoc = [{"role": "outer_diameter", "value_mm": d["value_mm"],
+                  "explicit": True, "raw_text": d.get("raw_text") or "",
+                  "datum": None, "confidence": d.get("confidence")}]
+        if length:
+            assoc.append({"role": "length",
+                          "value_mm": length["value_mm"],
+                          "explicit": True,
+                          "raw_text": length.get("raw_text") or "",
+                          "datum": None,
+                          "confidence": length.get("confidence")})
+        features.append({
+            "id": f"shaft_step_{i}", "feature_type": "stepped_segment",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 0.0, 1.0], "source_view": "section",
+            "params": {"outer_diameter_mm": d["value_mm"],
+                       "length_mm": length.get("value_mm")},
+            "associated_dimensions": assoc, "relationships": [],
+            "confidence": 0.9, "explicit_or_inferred": "explicit"})
+        i += 1
+    # Phase 23: bound keyways are FDG features with their width/
+    # length/depth dimensions feature-linked.
+    for ki, kc in enumerate(
+            shaft_candidate.get("keyway_cuts") or [], start=1):
+        assoc = []
+        for role in ("width", "length", "depth"):
+            b = by_role.get(f"keyway_{ki}_{role}") or {}
+            assoc.append({"role": role,
+                          "value_mm": kc[f"{role}_mm"],
+                          "explicit": True,
+                          "raw_text": b.get("raw_text")
+                          or kc.get("raw_text") or "",
+                          "datum": None, "confidence": 0.95})
+        features.append({
+            "id": f"shaft_keyway_{ki}", "feature_type": "keyway",
+            "position_mm": [0.0, 0.0, 0.0],
+            "orientation": [0.0, 0.0, 1.0],
+            "source_view": "section",
+            "params": {"width_mm": kc["width_mm"],
+                       "length_mm": kc["length_mm"],
+                       "depth_mm": kc["depth_mm"],
+                       "end_type": kc["end_type"],
+                       "host_diameter_mm": kc["host_diameter_mm"]},
+            "associated_dimensions": assoc, "relationships": [],
+            "confidence": 0.9, "explicit_or_inferred": "explicit"})
+    return {
+        "features": features, "unassigned_dimensions": [],
+        "ambiguities": [], "match_score_threshold": 0.25,
+        "ambiguity_margin": 0.05,
+        "views_present": list(views_present or []),
+        "summary": {"feature_count": len(features),
+                    "explicit_associated_dim_count": sum(
+                        len(f["associated_dimensions"])
+                        for f in features),
+                    "inferred_feature_count": 0,
+                    "unassigned_dim_count": 0},
+    }
+
+
+class _SkipContextBinding(Exception):
+    pass
+
+
 def analyze_drawing_blind(
     drawing_path: Path,
     file_extension: str,
@@ -3398,6 +4140,7 @@ def analyze_drawing_blind(
     fast_ocr: bool = False,
     symbol_values: Optional[Dict[str, float]] = None,
     selected_variant: Optional[str] = None,
+    confirmed_candidates: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """CANONICAL SINGLE ANALYSIS PIPELINE shared byte-for-byte by production & benchmarks.
 
@@ -3600,10 +4343,18 @@ def analyze_drawing_blind(
                 "multipart": cad_pdf_res.get("multipart"),
                 "bound_callouts": cad_pdf_res.get("bound_callouts"),
                 "selected_variant": selected_variant,
+                "bom_rows": cad_pdf_res.get("bom_rows"),
+                "assembly_evidence": cad_pdf_res.get("assembly_evidence"),
             }
             # Phase 14 round 2: context binding (arrow-span bare
             # numeric, stacked qualifier, dual-unit scale/envelope).
+            # Phase 21: early-routed assembly sheets skip it -- the
+            # re-parse is exactly the dense-sheet cost routing avoids.
             try:
+                if cad_pdf_res.get("is_assembly") and (
+                        cad_pdf_res.get("sheet_summary") or {}).get(
+                        "early_assembly_routing"):
+                    raise _SkipContextBinding
                 _ctx = _bind_cad_context(
                     drawing_path,
                     int((cad_pdf_res.get("sheet_summary") or {}).get(
@@ -3641,6 +4392,8 @@ def analyze_drawing_blind(
                     dims.extend(_ctx["dims"])
                 for _k, _v in (_ctx.get("meta") or {}).items():
                     extra_pdf_meta[_k] = _v
+            except _SkipContextBinding:
+                pass
             except Exception as exc:
                 logger.warning("Phase 14 context binding failed: %s", exc)
                 fallback_flags.append(f"CONTEXT_BINDING_FAILED: {exc}")
@@ -3695,7 +4448,10 @@ def analyze_drawing_blind(
             for _d in dims:
                 _d.setdefault("page_index", _sel_page)
                 _d.setdefault("source_page", _sel_page + 1)
-            if int(prep.get("page_count") or 1) > 1:
+            if int(prep.get("page_count") or 1) > 1 and not (
+                    cad_pdf_res.get("is_assembly") and (
+                        cad_pdf_res.get("sheet_summary") or {}).get(
+                        "early_assembly_routing")):
                 try:
                     _mp_ingest = _ingest_continuation_pages(
                         drawing_path, _sel_page, dims)
@@ -3771,11 +4527,10 @@ def analyze_drawing_blind(
                 try:
                     from app.services.multipart_sheet import detect_multipart_sheet as _dmp
                     from app.services.parametric_table import (
-                        detect_parametric_sheet as _dps,
-                        extract_text_elements as _ete,
+                        detect_parametric_for_pdf as _dpf,
                     )
-                    _els = _ete(str(drawing_path), page_index=page_index)
-                    _param = _dps(_els)
+                    _param, _els = _dpf(str(drawing_path),
+                                        page_index=page_index)
                     _mp2 = _dmp(_els)
                     extra_pdf_meta = {}
                     if _param:
@@ -3836,6 +4591,12 @@ def analyze_drawing_blind(
             geometry["texts"] = all_texts
             src = "explicit_vector" if texts else "explicit_ocr"
             dims = extract_dimensions_from_texts(all_texts, default_unit=units, source=src)
+            _table_guarded = _guard_table_cell_dims(dims, texts)
+            _table_guarded += _guard_catalog_number_dims(dims, texts)
+            if _table_guarded:
+                extra_pdf_meta = {**(extra_pdf_meta or {}),
+                                  "table_cell_dims_guarded":
+                                      _table_guarded}
             # Phase 12 round 2: bound dimension spans must reach multiview
             # envelope tagging, so bind them BEFORE analyze_multiview (the
             # raster parser previously appended its bound dims afterwards,
@@ -4161,7 +4922,12 @@ def analyze_drawing_blind(
                     pdf_vector_rects=prep.get("pdf_vector_rects") if prep.get("is_vector_pdf") else None,
                     pdf_vector_circles=prep.get("pdf_vector_circles") if prep.get("is_vector_pdf") else None,
                 )
-                if hole_res["view_bounds_map"]:
+                if hole_res["view_bounds_map"] and (
+                        hole_res.get("calibrated") or not vb_map):
+                    # Phase 35: an uncalibrated extractor rectangle
+                    # (table column picked as plan) must not replace
+                    # segmented view bounds feeding CHECK A/B/C;
+                    # its calibration issue is still reported below.
                     vb_map = dict(hole_res["view_bounds_map"])
                     detected_views = [
                         {
@@ -4343,6 +5109,962 @@ def analyze_drawing_blind(
     # multi-part / scale-calibration / variant-entry echoes of the
     # same table fold away (distinct blockers stay).
     missing_info = consolidate_variant_table_clarifications(missing_info)
+    # Phase 26: raster routing replaces missing_info and can drop
+    # the parametric variant-selection question even though the
+    # size table was detected (square-flange catalog sheets then
+    # ask plate questions instead of variant + hole-pattern
+    # binding). Restore it whenever a parametric table exists, no
+    # variant is selected, and no variant question survives.
+    _epm26 = locals().get("extra_pdf_meta")
+    _param26 = _epm26.get("parametric") \
+        if isinstance(_epm26, dict) else None
+    if _param26 and not selected_variant \
+            and _param26.get("kind") != "raster_variant_table" \
+            and not any("Select a variant" in m
+                        or "variant row" in m for m in missing_info):
+        _vids26 = [str(v.get("id")) for v in
+                   _param26.get("variants", [])][:12]
+        if _vids26:
+            missing_info.append(
+                "Parametric drawing: dimensions are symbols "
+                f"({', '.join(_param26.get('symbols', []))}) keyed "
+                "to a size table. Select a variant row to bind "
+                "dimensions: " + ", ".join(_vids26)
+                + ". (Envelope, hole-pattern spacing/diameter and "
+                "thickness bind from the selected row.)")
+
+    # Phase 17: revolved ring/hub candidate from diameter callouts +
+    # section view.  Buildable only through the pure builder's checks;
+    # otherwise its one precise question replaces generic guessing.
+    ring_candidate = None
+    shaft_candidate = None
+    _vector_geometry_counts = None
+    _diameter_routing: List[Dict[str, Any]] = []
+    _section_labeling: List[Dict[str, Any]] = []
+    try:
+        # Phase 19: bound fit/diameter callouts (extractable-text
+        # sheets) route into ring evidence under the same gates;
+        # section labeling dedupes detail explosion and labels
+        # half-section / SECTION-marker elevations.  Original dims,
+        # views and blockers are untouched unless the section
+        # binding actually consumes the callouts.
+        from app.services.diameter_evidence import (
+            route_diameter_evidence, section_view_evidence)
+        _extra_meta = locals().get("extra_pdf_meta") or {}
+        # Phase 20: cad_pdf sheets handed datum binding an empty
+        # geometry dict (no lines/circles/texts), so routed evidence
+        # could never build.  Extract vector section geometry
+        # (profile/hidden/centre/hatch strokes + circles + words in
+        # preview px) for the ring/shaft candidates only; the raster
+        # path (outline-text sheets) keeps its measured geometry.
+        _cand_geometry = geometry
+        _segmented_bounds = None
+        if source_type == "pdf" and _extra_meta.get("sheet_summary") \
+                and not prep.get("auto_rotated"):
+            try:
+                from app.services.vector_pdf_reconstructor import (
+                    _segment_pdf_sheet_cached as _seg_cached)
+                from app.services.vector_section_geometry import (
+                    extract_vector_geometry)
+                _sel = int((_extra_meta.get("sheet_summary") or {})
+                           .get("page_selected", page_index))
+                _sheet = _seg_cached(drawing_path, page_index=_sel)
+                _vgeo = extract_vector_geometry(
+                    drawing_path, _sel, sheet=_sheet)
+                if _vgeo.get("lines"):
+                    _cand_geometry = _vgeo
+                    _segmented_bounds = _vgeo.get("view_bounds_px")
+                    _vector_geometry_counts = _vgeo.get("counts")
+            except Exception as exc:
+                logger.warning("Vector section geometry failed on %s: %s",
+                               conversion_id, exc)
+        _ring_views, _ring_vb, _section_labeling = \
+            section_view_evidence(
+                views_present, vb_map, missing_info,
+                _cand_geometry.get("texts", []),
+                segmented_bounds=_segmented_bounds)
+        _evidence_dims, _diameter_routing = route_diameter_evidence(
+            dims, _extra_meta.get("bound_callouts"),
+            _extra_meta.get("unclassified_callouts"),
+            has_section_view="section" in _ring_views)
+        # Original dims first: routed evidence is a fallback for
+        # starved sheets and must never override a buildable or
+        # geometry-ambiguous binding from the original evidence
+        # (a fit-marked groove width routed as a diameter would
+        # otherwise block a correct section binding).
+        ring_candidate = _revolved_ring_candidate(
+            dims, _ring_views, geometry=_cand_geometry,
+            view_bounds_map=_ring_vb)
+        if _diameter_routing and (
+                ring_candidate is None
+                or ring_candidate.get("status") != "buildable"):
+            _routed = _revolved_ring_candidate(
+                _evidence_dims, _ring_views, geometry=_cand_geometry,
+                view_bounds_map=_ring_vb)
+            if _routed is not None and (
+                    ring_candidate is None
+                    or _routed.get("status") == "buildable"):
+                ring_candidate = _routed
+        if ring_candidate is not None and _diameter_routing:
+            ring_candidate["diameter_evidence_routing"] = \
+                _diameter_routing
+        if ring_candidate is not None and _section_labeling:
+            ring_candidate["section_labeling"] = _section_labeling
+        # Phase 20: stepped-OD shaft candidate, same fallback-only
+        # discipline: original dims first, routed evidence only when
+        # absent or buildable; never overrides a buildable ring.
+        if not (ring_candidate
+                and ring_candidate.get("status") == "buildable"):
+            shaft_candidate = _turned_shaft_candidate(
+                dims, _ring_views, geometry=_cand_geometry,
+                view_bounds_map=_ring_vb,
+                bound_callouts=_extra_meta.get("bound_callouts"))
+            if _diameter_routing and (
+                    shaft_candidate is None
+                    or shaft_candidate.get("status") != "buildable"):
+                _routed_shaft = _turned_shaft_candidate(
+                    _evidence_dims, _ring_views,
+                    geometry=_cand_geometry, view_bounds_map=_ring_vb,
+                    bound_callouts=_extra_meta.get("bound_callouts"))
+                if _routed_shaft is not None and (
+                        shaft_candidate is None
+                        or _routed_shaft.get("status") == "buildable"):
+                    shaft_candidate = _routed_shaft
+    except Exception as exc:
+        logger.warning("Revolved ring candidate failed on %s: %s",
+                       conversion_id, exc)
+        ring_candidate = None
+    if ring_candidate is not None:
+        if ring_candidate.get("status") == "buildable" and missing_info:
+            _hint = dict(ring_candidate.get("spec_hint") or {})
+            suggested_params.update(_hint)
+            suggested_params["feature_graph"] = {
+                **ring_candidate["feature_graph"],
+                "bound_dimension_raws": sorted({
+                    str(b.get("raw_text") or "")
+                    for b in ring_candidate.get(
+                        "bound_dimensions") or []})}
+            suggested_params["classification_note"] = (
+                "Stepped revolved ring/hub from section view + bound "
+                "diameter callouts; every bound dimension modeled "
+                "within 0.1 mm (builder checks pass).")
+            suggested_params["_ring_bound_dimensions"] = \
+                ring_candidate.get("bound_dimensions")
+            # Phase 18: section-geometry binding that consumed every
+            # explicit callout resolves the generic blockers it
+            # actually answers — seeded envelope guesses and false
+            # multi-part/scale-calibration echoes.  Anything else
+            # stays a blocker; unconsumed callouts keep all blockers.
+            _binding = ring_candidate.get("section_binding") or {}
+            if _binding and not _binding.get("unconsumed"):
+                _consumed_raws = {
+                    str(b.get("raw_text") or "")
+                    for b in ring_candidate.get("bound_dimensions")
+                    or []}
+                def _resolved_by_ring(msg: str) -> bool:
+                    m = str(msg).lower()
+                    if "bound dimension(s)" in m:
+                        # Phase 19: a bound-callout clarification is
+                        # resolved only when every callout it names
+                        # was consumed by the section binding.
+                        import re as _re2
+                        _named = _re2.findall(r"'([^']+)'", str(msg))
+                        return bool(_named) and all(
+                            n in _consumed_raws for n in _named)
+                    return (
+                        ("seeded" in m and "display only" in m)
+                        or "candidate part regions" in m
+                        or "part region" in m and "isolation" in m
+                        or "no view has >=2 usable bound dimensions" in m
+                        or "counterbore depth is not" in m
+                        or "groove" in m and "datum" in m)
+                missing_info = [m for m in missing_info
+                                if not _resolved_by_ring(m)]
+                # Feature-linked FDG + tight orthogonal view bounds:
+                # section elevation (side) + circular end view (top)
+                # are the two projections of an axisymmetric part;
+                # a stale "front" region (title furniture) must not
+                # fail CHECK_A for a part it does not depict.
+                fdg = _ring_feature_dim_graph(
+                    ring_candidate, dims, views_present)
+                _ev = _binding.get("evidence") or {}
+                _env_px = _ev.get("part_envelope_px")
+                _circ_px = _ev.get("circular_view_bounds_px")
+                if _env_px and _circ_px:
+                    # Pad tight bounds: a crop whose boundary stroke
+                    # touches the crop edge breaks contour hierarchy
+                    # (void rings merge with the border).
+                    def _padded(b):
+                        px = max(16.0, 0.04 * float(b["w"]))
+                        py = max(16.0, 0.04 * float(b["h"]))
+                        return {"x": float(b["x"]) - px,
+                                "y": float(b["y"]) - py,
+                                "w": float(b["w"]) + 2 * px,
+                                "h": float(b["h"]) + 2 * py}
+                    vb_map = {k: v for k, v in vb_map.items()
+                              if k not in ("front", "side", "top")}
+                    vb_map["side"] = _padded(_env_px)
+                    vb_map["top"] = _padded(_circ_px)
+                    views_present = [v for v in views_present
+                                     if v not in ("front", "side", "top")]
+                    views_present += ["side", "top"]
+                    fdg["views_present"] = list(views_present)
+        elif missing_info:
+            # Refusal only surfaces when the sheet is already blocked:
+            # a ring-shaped candidate must not downgrade a spec the
+            # existing builders already modeled cleanly (flange /
+            # column-base families with section + diameters).
+            _q = str(ring_candidate.get("question") or "")
+            if _q and _q not in missing_info:
+                missing_info.append(_q)
+            suggested_params["classification_note"] = (
+                "UNVERIFIED PLACEHOLDER classification — stepped "
+                "revolved ring/hub candidate, but bound evidence is "
+                "incomplete (see clarification question). "
+                + str(suggested_params.get("classification_note")
+                      or "")).strip()
+            conf_score = min(conf_score, 0.35)
+
+    # Phase 20: stepped shaft buildable -> spec/FDG from bound
+    # callouts; refusal surfaces only when already blocked (never
+    # downgrade a cleanly modeled spec), same guard as ring.
+    if shaft_candidate is not None and not (
+            ring_candidate
+            and ring_candidate.get("status") == "buildable"):
+        if shaft_candidate.get("status") == "buildable" and missing_info:
+            suggested_params.update(
+                dict(shaft_candidate.get("spec_hint") or {}))
+            suggested_params["feature_graph"] = {
+                **shaft_candidate["feature_graph"],
+                "bound_dimension_raws": sorted({
+                    str(b.get("raw_text") or "")
+                    for b in shaft_candidate.get(
+                        "bound_dimensions") or []})}
+            suggested_params["classification_note"] = (
+                "Stepped turned shaft from elevation/section geometry "
+                "+ bound diameter/axial callouts; every bound "
+                "dimension modeled within 0.1 mm (builder checks "
+                "pass).")
+            suggested_params["_shaft_bound_dimensions"] = \
+                shaft_candidate.get("bound_dimensions")
+            _sbinding = shaft_candidate.get("shaft_binding") or {}
+            if _sbinding and not _sbinding.get("unconsumed"):
+                _consumed_raws = {
+                    str(b.get("raw_text") or "")
+                    for b in shaft_candidate.get("bound_dimensions")
+                    or []}
+                def _resolved_by_shaft(msg: str) -> bool:
+                    m = str(msg).lower()
+                    if "bound dimension(s)" in m \
+                            or "unclassified annotation" in m:
+                        # Phase 23: an unclassified token naming a
+                        # dimension the shaft binding consumed
+                        # (e.g. section-view keyway floor height
+                        # duplicating the radial ordinate) is
+                        # resolved only when every named text was
+                        # consumed as a bound dimension.
+                        import re as _re3
+                        _named = _re3.findall(r"'([^']+)'", str(msg))
+                        return bool(_named) and all(
+                            n in _consumed_raws for n in _named)
+                    return (("seeded" in m and "display only" in m)
+                            or "candidate part regions" in m
+                            or "thickness / height not explicitly"
+                            in m)
+                missing_info = [m for m in missing_info
+                                if not _resolved_by_shaft(m)]
+                fdg = _shaft_feature_dim_graph(
+                    shaft_candidate, views_present)
+                _sev = _sbinding.get("evidence") or {}
+                _senv = _sev.get("part_envelope_px")
+                if _senv:
+                    def _spadded(b):
+                        px = max(16.0, 0.04 * float(b["w"]))
+                        py = max(16.0, 0.04 * float(b["h"]))
+                        return {"x": float(b["x"]) - px,
+                                "y": float(b["y"]) - py,
+                                "w": float(b["w"]) + 2 * px,
+                                "h": float(b["h"]) + 2 * py}
+                    # Shaft elevation is the side projection; a
+                    # circular end view, when present, stays top.
+                    # Phase 23 view-collapse dedupe: a segmented
+                    # view whose bounds substantially coincide
+                    # with the elevation envelope is the SAME
+                    # projection segmented twice (labelled top),
+                    # not an orthogonal view -- comparing the
+                    # model's top projection against the elevation
+                    # crop is a category error.  Distinct views
+                    # (low overlap) are kept and still checked.
+                    def _iou(a, b):
+                        try:
+                            ax0, ay0 = float(a["x"]), float(a["y"])
+                            ax1 = ax0 + float(a["w"])
+                            ay1 = ay0 + float(a["h"])
+                            bx0, by0 = float(b["x"]), float(b["y"])
+                            bx1 = bx0 + float(b["w"])
+                            by1 = by0 + float(b["h"])
+                        except (TypeError, ValueError, KeyError):
+                            return 0.0
+                        iw = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+                        ih = max(0.0, min(ay1, by1) - max(ay0, by0))
+                        inter = iw * ih
+                        union = ((ax1 - ax0) * (ay1 - ay0)
+                                 + (bx1 - bx0) * (by1 - by0) - inter)
+                        return inter / union if union > 0 else 0.0
+
+                    _collapsed = [
+                        k for k, v in vb_map.items()
+                        if k not in ("front", "side")
+                        and isinstance(v, dict)
+                        and _iou(v, _senv) >= 0.6]
+                    # A second elevation in a distinct region is
+                    # the front projection; keep it for CHECK_A
+                    # instead of discarding it with the labels.
+                    _front_b = vb_map.get("front")
+                    if not (isinstance(_front_b, dict)
+                            and _iou(_front_b, _senv) < 0.6):
+                        _front_b = None
+                    vb_map = {k: v for k, v in vb_map.items()
+                              if k not in ("front", "side")
+                              and k not in _collapsed}
+                    vb_map["side"] = _spadded(_senv)
+                    if _front_b is not None:
+                        vb_map["front"] = _front_b
+                    views_present = [v for v in views_present
+                                     if v not in ("front", "side")
+                                     and v not in _collapsed]
+                    views_present.append("side")
+                    if _front_b is not None:
+                        views_present.append("front")
+                    fdg["views_present"] = list(views_present)
+        elif missing_info:
+            _q = str(shaft_candidate.get("question") or "")
+            # Only surface shaft questions with positive shaft
+            # evidence (measured steps), not generic starvation.
+            _sev = (shaft_candidate.get("shaft_binding") or {}).get(
+                "evidence") or {}
+            _spans = _sev.get("radial_spans_mm") or []
+            _dia_vals = [float(d.get("value") or 0)
+                         for d in dims
+                         if d.get("kind") == "diameter"
+                         and int(d.get("count") or 1) <= 1]
+            _matches = sum(
+                1 for v in _dia_vals
+                if any(abs(v - sp) <= 1.6 for sp in _spans))
+            if _q and _matches >= 2 and _q not in missing_info:
+                missing_info.append(_q)
+
+    # Phase 20: plate envelope/hole evidence.  Seeded width/height
+    # are never buildable; generic seeded/thickness messages fold
+    # into one precise plate question naming the unbound items.
+    plate_evidence = None
+    if suggested_params.get("part_type") == "plate_with_holes":
+        try:
+            from app.services.plate_evidence import (
+                assess_plate_evidence, consolidate_plate_questions)
+            plate_evidence = assess_plate_evidence(
+                dims, suggested_params, missing_info)
+            missing_info = consolidate_plate_questions(
+                missing_info, plate_evidence)
+        except Exception as exc:
+            logger.warning("Plate evidence failed on %s: %s",
+                           conversion_id, exc)
+            plate_evidence = None
+
+    # Phase 31: catalog-class builder from the bound variant row.
+    # Only when the engineer selected a variant (symbol_values) and
+    # the sheet is already blocked -- a cleanly modeled spec is
+    # never downgraded, auto runs are untouched. Envelope/hole/bore
+    # roles bind from the row + depiction span/quantity evidence;
+    # remaining symbols stay one precise blocking question.
+    catalog_binding = None
+    if selected_variant and symbol_values and missing_info:
+        try:
+            from app.services.catalog_builder import (
+                build_catalog_candidate)
+            _cat_texts = [str(t.get("text", "") if isinstance(t, dict)
+                              else t)
+                          for t in geometry.get("texts", [])]
+            if not _cat_texts and source_type == "pdf":
+                from app.services.parametric_table import (
+                    extract_text_elements as _ete31)
+                _sel31 = int(((locals().get("extra_pdf_meta") or {})
+                              .get("sheet_summary") or {}).get(
+                                  "page_selected", page_index))
+                _cat_texts = [e["text"] for e in
+                              _ete31(str(drawing_path), _sel31)]
+            # Phase 33: depiction evidence (companion circles,
+            # leader tips/segments/labels) for boss/seat diameter
+            # assignment.  Vector PDF: cached segmented sheet views
+            # (exact bezier circles, pt).  Raster: detected circles
+            # in preview px with view hints as view extents.
+            _dep33 = None
+            try:
+                if source_type == "pdf":
+                    from app.services.vector_pdf_reconstructor import (
+                        _segment_pdf_sheet_cached as _seg33)
+                    _sheet33 = _seg33(drawing_path,
+                                      page_index=page_index)
+                    _leaders33 = []
+                    # Phase 38: leader labels in quantity/diameter/
+                    # fit/prime/confusable forms resolve to the
+                    # bound row symbol; the leader-target geometry
+                    # (tip on circumference + segment chain to the
+                    # label) still decides assignment, so a bare
+                    # symbol word elsewhere on the sheet (table
+                    # header) cannot bind a circle by name alone.
+                    from app.services.symbol_span_binding import (
+                        parse_symbol_label as _psl38)
+                    for _w33 in _sheet33.get("words") or []:
+                        _t33 = str(_w33[4]).strip()
+                        _parsed38 = _psl38(_t33, symbol_values)
+                        if _parsed38:
+                            _sym33 = _parsed38["symbol"]
+                            _leaders33.append({
+                                "symbol": _sym33,
+                                "quantity": _parsed38.get("quantity"),
+                                "value_mm": float(
+                                    symbol_values[_sym33]),
+                                "bbox": [float(_w33[0]), float(_w33[1]),
+                                         float(_w33[2]),
+                                         float(_w33[3])],
+                                "raw_text": _t33})
+                    for _d33 in dims or []:
+                        if _d33.get("kind") == "diameter" and \
+                                _d33.get("bbox"):
+                            _leaders33.append({
+                                "value_mm": float(_d33["value"]),
+                                "bbox": [float(c) for c in
+                                         _d33["bbox"][:4]],
+                                "raw_text": str(
+                                    _d33.get("raw_text") or "")})
+                    _dep33 = {
+                        "views": [{
+                            "view_type": _v33.get("view_type"),
+                            "bbox": _v33.get("bbox"),
+                            "w": _v33.get("w"), "h": _v33.get("h"),
+                            "circles": _v33.get("circles") or [],
+                        } for _v33 in _sheet33.get("views") or []],
+                        "leaders": _leaders33,
+                        "arrow_tips": [
+                            (float(_a33["tip"][0]),
+                             float(_a33["tip"][1]))
+                            for _a33 in _sheet33.get("arrowheads") or []
+                            if isinstance(_a33, dict)
+                            and _a33.get("tip")],
+                        "thin_segs": [tuple(float(c) for c in _s33[:4])
+                                      for _s33 in
+                                      _sheet33.get("thin_segs") or []],
+                    }
+                elif geometry.get("circles"):
+                    _dep33 = {
+                        "views": [{
+                            "view_type": _h33.get("view_type"),
+                            "bbox": [(_h33.get("bounds") or {}).get("x"),
+                                     (_h33.get("bounds") or {}).get("y"),
+                                     ((_h33.get("bounds") or {}).get("x", 0)
+                                      + (_h33.get("bounds") or {}).get("w", 0)),
+                                     ((_h33.get("bounds") or {}).get("y", 0)
+                                      + (_h33.get("bounds") or {}).get("h", 0))],
+                            "w": (_h33.get("bounds") or {}).get("w"),
+                            "h": (_h33.get("bounds") or {}).get("h"),
+                            "circles": [c for c in
+                                        geometry.get("circles") or []
+                                        if (_h33.get("bounds") or {}).get("x", 0)
+                                        <= c.get("cx", -1)
+                                        <= (_h33.get("bounds") or {}).get("x", 0)
+                                        + (_h33.get("bounds") or {}).get("w", 0)
+                                        and (_h33.get("bounds") or {}).get("y", 0)
+                                        <= c.get("cy", -1)
+                                        <= (_h33.get("bounds") or {}).get("y", 0)
+                                        + (_h33.get("bounds") or {}).get("h", 0)],
+                        } for _h33 in
+                            geometry.get("detected_views_hint") or []],
+                        "leaders": [], "arrow_tips": [],
+                        "thin_segs": [],
+                    }
+            except Exception as _exc33:
+                logger.warning("Depiction evidence failed on %s: %s",
+                               conversion_id, _exc33)
+                _dep33 = None
+            _cat = build_catalog_candidate(
+                symbol_values, dims=dims, texts=_cat_texts,
+                variant=selected_variant, depiction=_dep33,
+                confirmed_candidates=confirmed_candidates)
+            if _cat is not None:
+                catalog_binding = {k: _cat[k] for k in (
+                    "class", "roles", "consumed_symbols",
+                    "remaining_symbols", "hole_count", "taxonomy",
+                    "depiction", "confirmable_candidates",
+                    "confirmed_candidates_applied")}
+                # Phase 34: engineer-confirmed candidate dimensions
+                # enter dims as explicit confirmed callouts so the
+                # FDG binds them feature-linked (boss/seat/hole
+                # feature diameter) and verification consumes them;
+                # an applied candidate whose value matches no
+                # modeled feature stays unconsumed and blocks.
+                for _ap34 in _cat.get(
+                        "confirmed_candidates_applied") or []:
+                    if _ap34.get("applied") and _ap34.get("value_mm"):
+                        dims.append({
+                            "id": f"eng_dep_{len(dims) + 1}",
+                            "label": f"{_ap34['role']} (engineer "
+                                     "confirmed depiction candidate)",
+                            "kind": "diameter",
+                            "value": float(_ap34["value_mm"]),
+                            "unit": "mm",
+                            "raw_text": (
+                                f"Ø{_ap34['value_mm']:g} "
+                                f"{_ap34['role']} "
+                                f"[{_ap34['candidate_id']} "
+                                "engineer_confirmed]"),
+                            "source": "engineer_confirmed",
+                            "confidence": 1.0,
+                            "verified": True,
+                            "notes": (
+                                "Depiction candidate confirmed by "
+                                f"engineer; measured "
+                                f"Ø{_ap34.get('measured_mm')} mm, "
+                                f"residual "
+                                f"{_ap34.get('residual_mm')} mm, "
+                                f"margin {_ap34.get('margin_mm')} mm"),
+                        })
+                suggested_params = dict(suggested_params)
+                suggested_params.update(_cat["spec"])
+                suggested_params.pop("_assumed_defaults_used", None)
+                # Phase 35: pair catalog depictions to CHECK
+                # projections (plan=top, duplicate plans dropped,
+                # elevation strip=front) and remember the segmented
+                # view count for the evidence guard.
+                _cat_view_count = 0
+                try:
+                    _dep_views35 = ((_cat.get("depiction") or {})
+                                    .get("views") or [])
+                    if source_type == "pdf" and _dep33:
+                        _sheet_views35 = _sheet33.get("views") or []
+                        _zoom35 = (float(prep.get(
+                            "preview_width_px") or 0) / float(
+                            _sheet33.get("page_width_pt") or 1))
+                    elif _dep33:
+                        _sheet_views35 = _dep33.get("views") or []
+                        _zoom35 = 1.0
+                    else:
+                        _sheet_views35, _zoom35 = [], 0.0
+                    _cat_view_count = len(_sheet_views35)
+                    _paired35, _pair_info35 = _catalog_view_pairing(
+                        _sheet_views35, _dep_views35,
+                        _cat.get("hole_count"), _zoom35, vb_map)
+                    if _paired35:
+                        vb_map = _paired35
+                        views_present = [vt for vt in
+                                         ("front", "side", "top",
+                                          "section")
+                                         if vt in vb_map]
+                        detected_views = [{
+                            "view_type": vt,
+                            "detection_source":
+                                "catalog_depiction_pairing",
+                            "bounds": b, "confidence": 0.90}
+                            for vt, b in vb_map.items()]
+                        if isinstance(extra_pdf_meta, dict):
+                            extra_pdf_meta[
+                                "catalog_view_pairing"] = _pair_info35
+                except Exception as _exc35:
+                    logger.warning(
+                        "Catalog view pairing failed on %s: %s",
+                        conversion_id, _exc35)
+                _fold31 = (
+                    "bound dimension(s) not modeled (no solid built)",
+                    "Plate evidence incomplete",
+                    "Classification evidence is too weak",
+                    "Detected 0 hole",
+                    "Generic plate:",
+                    "No feature builder matched",
+                    "Companion elevation minor extent",
+                    "Primary 'width' dimension",
+                    "Primary 'height' dimension",
+                    "Part thickness / height not explicitly tagged",
+                    "Primary length or outer diameter",
+                    "hole center positions are not calibrated",
+                    "Hole center positions are not calibrated",
+                    # Phase 35: catalog envelope/hole centers bind
+                    # from the selected row + depiction pairing
+                    # above, not from plate-rectangle measurement;
+                    # CHECK A/B/C still verify the projections.
+                    "Scale calibration residual",
+                    "differ by",
+                    "Front-view measured height",
+                )
+                missing_info = [
+                    m for m in missing_info
+                    if not any(m.startswith(f) or f in m
+                               for f in _fold31)]
+                if _cat["question"] and \
+                        _cat["question"] not in missing_info:
+                    missing_info.append(_cat["question"])
+                # Bound-symbol depiction labels are not unclassified:
+                # consumed symbols are modeled, remaining symbols are
+                # named in the catalog question above.
+                _epm31 = locals().get("extra_pdf_meta")
+                if isinstance(_epm31, dict) and \
+                        _epm31.get("unclassified_callouts"):
+                    # Phase 38: label clusters whose every token
+                    # resolves to a bound symbol (``J L``, ``2xN``,
+                    # ``Ød1``, confusable forms) are accounted by
+                    # the catalog question, not unclassified.
+                    from app.services.symbol_span_binding import (
+                        accounted_label_symbols as _als38)
+                    _kept31 = [
+                        u for u in _epm31["unclassified_callouts"]
+                        if str(u.get("text") or "").strip()
+                        not in symbol_values
+                        and not _als38(
+                            str(u.get("text") or "").strip(),
+                            symbol_values)]
+                    if len(_kept31) != len(
+                            _epm31["unclassified_callouts"]):
+                        _epm31["unclassified_callouts"] = _kept31
+                        missing_info = [
+                            m for m in missing_info
+                            if "unclassified annotation(s) require"
+                            not in m]
+                        if _kept31:
+                            _sample31 = ", ".join(
+                                f"'{u.get('text')}'"
+                                for u in _kept31[:5])
+                            missing_info.append(
+                                f"{len(_kept31)} unclassified "
+                                "annotation(s) require engineer "
+                                f"review: {_sample31}.")
+                # Feature-linked FDG for the catalog solid.
+                _seed31 = [{
+                    "id": "outer_envelope",
+                    "explicit_or_inferred": "explicit",
+                    "feature_type": "outer_envelope",
+                    "position_mm": [0.0, 0.0, 0.0],
+                    "orientation": [0.0, 0.0, 1.0],
+                    "source_view": "front",
+                    "params": {
+                        "length_mm": float(_cat["spec"]["length"]),
+                        "width_mm": float(_cat["spec"]["width"]),
+                        "height_mm": float(_cat["spec"]["height"]),
+                    }}]
+                for _i31, _h31 in enumerate(_cat["spec"].get("holes")
+                                            or []):
+                    _seed31.append({
+                        "id": f"hole_{_i31 + 1}",
+                        "explicit_or_inferred": "explicit",
+                        "feature_type": "through_hole",
+                        "position_mm": [float(_h31["x"]),
+                                        float(_h31["y"]), 0.0],
+                        "orientation": [0.0, 0.0, 1.0],
+                        "source_view": "top",
+                        "position_source": "engineer-confirmed",
+                        "params": {
+                            "diameter_mm": float(_h31["diameter"]),
+                            "depth_mm": None}})
+                # Phase 32: FDG features for modeled boss ops and
+                # accounted assembly/datum symbols, so explicit
+                # dimensions link to a named feature (assembly
+                # features are linked, not silently dropped, and
+                # are not housing solid geometry).
+                for _op32 in _cat["spec"].get("operations") or []:
+                    _ent32 = (_op32.get("entities") or [{}])[0]
+                    _seed31.append({
+                        "explicit_or_inferred": "explicit",
+                        "id": str(_op32.get("id") or "catalog_boss"),
+                        "feature_type": ("seat_recess" if
+                                         _op32.get("op_type")
+                                         == "extrude_cut" else "boss"),
+                        "position_mm": [0.0, 0.0, 0.0],
+                        "orientation": [0.0, 0.0, 1.0],
+                        "source_view": "front",
+                        "position_source": "engineer-confirmed",
+                        "params": {
+                            "diameter_mm": float(
+                                _ent32.get("r") or 0.0) * 2.0,
+                            "height_mm": float(
+                                (_op32.get("params") or {}).get(
+                                    "depth") or 0.0)}})
+                for _sym32, _tax32 in sorted(
+                        (_cat.get("taxonomy") or {}).items()):
+                    if _tax32.get("disposition") == "blocking":
+                        continue
+                    _seed31.append({
+                        "explicit_or_inferred": "explicit",
+                        "id": f"catalog_{_sym32}",
+                        "feature_type": _tax32["category"],
+                        "position_mm": [0.0, 0.0, 0.0],
+                        "orientation": [0.0, 0.0, 1.0],
+                        "source_view": "front",
+                        "position_source": "engineer-confirmed",
+                        "params": {"value_mm": float(
+                            (_cat["roles"].get(
+                                _tax32["category"]) or {}).get(
+                                "value_mm") or 0.0)}})
+                fdg = build_feature_dim_graph(
+                    _seed31, dims, default_unit=units,
+                    views_present=views_present, ambiguities=[])
+                # Phase 34: an applied engineer-confirmed candidate
+                # modeled its feature at exactly the confirmed
+                # value, so the confirmed dimension binds to that
+                # feature by construction (provenance, not scored
+                # inference; MATCH_SCORE_THRESHOLD unchanged for
+                # every inferred link).
+                _feat34 = {"boss_diameter": "catalog_boss",
+                           "seat_diameter": "catalog_seat",
+                           "hole_pattern": "catalog_hole_1"}
+                for _ap34 in _cat.get(
+                        "confirmed_candidates_applied") or []:
+                    if not _ap34.get("applied"):
+                        continue
+                    _fid34 = _feat34.get(_ap34.get("role"))
+                    _dim34 = next(
+                        (d for d in dims
+                         if d.get("source") == "engineer_confirmed"
+                         and _ap34["candidate_id"]
+                         in str(d.get("raw_text") or "")), None)
+                    _node34 = next(
+                        (f for f in fdg.get("features") or []
+                         if f.get("id") == _fid34), None)
+                    if not _dim34 or not _node34:
+                        continue
+                    if not any(a.get("dim_id") == _dim34["id"]
+                               for a in _node34.get(
+                                   "associated_dimensions") or []):
+                        _node34.setdefault(
+                            "associated_dimensions", []).append({
+                                "dim_id": _dim34["id"],
+                                "role": _ap34["role"],
+                                "value_mm": float(
+                                    _ap34["value_mm"]),
+                                "raw_text": _dim34["raw_text"],
+                                "source": "engineer_confirmed",
+                                "explicit": True,
+                                "confidence": 1.0,
+                                "note": "Engineer-confirmed "
+                                        "depiction candidate; "
+                                        "feature modeled at this "
+                                        "value."})
+                    _node34["explicit_or_inferred"] = "explicit"
+                    fdg["unassigned_dimensions"] = [
+                        u for u in fdg.get(
+                            "unassigned_dimensions") or []
+                        if u.get("dim_id") != _dim34["id"]]
+                conf_score = max(conf_score, 0.55)
+            else:
+                # Variant bound but no envelope role binds (e.g.
+                # round flange whose OD/bolt-circle are non-symbol
+                # table columns): one precise question naming the
+                # bound symbols and the missing envelope, instead
+                # of generic plate questions. Placeholder stands.
+                _bound31 = ", ".join(
+                    f"{k}={float(v):g}" for k, v in
+                    sorted(symbol_values.items()))
+                _q31 = (
+                    f"Catalog variant {selected_variant} bound "
+                    f"({_bound31} mm) but no envelope role binds "
+                    "from the row — overall length/width/height "
+                    "(or outside diameter + bolt-circle/hole "
+                    "pattern) are not row symbols or do not satisfy "
+                    "the class value relations. Confirm the "
+                    "envelope and hole pattern before VERIFIED; "
+                    "the preview remains an UNVERIFIED PLACEHOLDER.")
+                missing_info = [
+                    m for m in missing_info
+                    if not m.startswith("Plate evidence incomplete")
+                    and not m.startswith("No feature builder matched")
+                    and not m.startswith(
+                        "Companion elevation minor extent")]
+                if _q31 not in missing_info:
+                    missing_info.append(_q31)
+        except Exception as exc:
+            logger.warning("Catalog builder failed on %s: %s",
+                           conversion_id, exc)
+            catalog_binding = None
+
+    # Phase 16: classification-evidence guard.  Weak evidence (diameter
+    # callouts unmodeled, envelope inconsistent with the largest
+    # explicit dimension, dense sheet collapsed to one view, many
+    # circles none modeled) must surface as one precise question and
+    # an explicit placeholder label — never a confident seeded spec.
+    # Phase 26: confirmed-variant square-flange binding. When the
+    # engineer selected a parametric variant row and the sheet
+    # carries a quantity hole callout (4x<symbol>), bind envelope /
+    # hole-pattern spacing / hole diameter / flange thickness from
+    # the row: envelope is the row maximum, spacing the next
+    # largest (pattern inside envelope), hole diameter the symbol
+    # named by the quantity callout, thickness symbol A1 when
+    # present. Remaining row symbols (bearing seat / hub height)
+    # stay as one precise blocking question; nothing is guessed
+    # beyond those evidenced roles, and auto (unselected) runs are
+    # untouched.
+    _epm26b = locals().get("extra_pdf_meta")
+    _param26b = _epm26b.get("parametric") \
+        if isinstance(_epm26b, dict) else None
+    if _param26b and selected_variant and not catalog_binding:
+        _row26 = next((v for v in _param26b.get("variants", [])
+                       if str(v.get("id")) == str(selected_variant)),
+                      None)
+        _vals26 = {str(k): float(v) for k, v in
+                   ((_row26 or {}).get("values") or {}).items()
+                   if isinstance(v, (int, float)) and float(v) > 0}
+        _texts26 = " ".join(
+            str(t.get("text", "") if isinstance(t, dict) else t)
+            for t in geometry.get("texts", []))
+        _qm26 = re.search(r"\b(4)\s*[x×]\s*([A-Za-z][A-Za-z0-9]*)",
+                          _texts26)
+        if _row26 and len(_vals26) >= 5 and _qm26 \
+                and _qm26.group(2) in _vals26:
+            _sorted26 = sorted(_vals26.items(),
+                               key=lambda kv: -kv[1])
+            _env_sym, _env_v = _sorted26[0]
+            _sp_sym, _sp_v = _sorted26[1]
+            _hole_sym = _qm26.group(2)
+            _hole_v = _vals26[_hole_sym]
+            _th_sym = "A1" if "A1" in _vals26 else None
+            _th_v = _vals26.get(_th_sym) if _th_sym else None
+            if _sp_v < _env_v and _hole_v < _sp_v / 3.0 \
+                    and _th_v and 0 < _th_v < _env_v / 3.0:
+                suggested_params = dict(suggested_params)
+                suggested_params.update({
+                    "part_type": "plate_with_holes",
+                    "part_name": (
+                        f"Square flange variant {selected_variant} "
+                        f"({_env_v:g}x{_env_v:g}x{_th_v:g} mm, "
+                        f"4x dia{_hole_v:g} on {_sp_v:g} spacing)"),
+                    "length": _env_v, "width": _env_v,
+                    "height": _th_v,
+                    "hole_pattern_type": "none",
+                    "hole_pattern_count": 0,
+                    "holes": [
+                        {"x": sx * _sp_v / 2.0,
+                         "y": sy * _sp_v / 2.0,
+                         "diameter": _hole_v, "depth": None}
+                        for sx in (-1, 1) for sy in (-1, 1)],
+                    "classification_note": (
+                        "Variant-row flange binding: envelope "
+                        f"{_env_sym}={_env_v:g}, spacing "
+                        f"{_sp_sym}={_sp_v:g}, holes "
+                        f"4x{_hole_sym}=dia{_hole_v:g}, thickness "
+                        f"{_th_sym}={_th_v:g} mm from selected row "
+                        f"{selected_variant}; remaining symbols "
+                        "unmodeled (see question)."),
+                })
+                _bound_syms = {_env_sym, _sp_sym, _hole_sym, _th_sym}
+                _rest26 = [f"{k}={_vals26[k]:g}" for k in _vals26
+                           if k not in _bound_syms]
+                missing_info = [
+                    m for m in missing_info
+                    if not m.startswith("Plate evidence incomplete")
+                    and "Scale calibration residual" not in m
+                    and "differ by" not in m
+                    and "Detected 0 hole" not in m
+                    and "Classification evidence is too weak" not in m]
+                missing_info.append(
+                    f"Variant {selected_variant} flange bound "
+                    f"({_env_sym} envelope, {_sp_sym} hole spacing, "
+                    f"4x{_hole_sym} holes, {_th_sym} thickness); "
+                    "remaining row symbol(s) "
+                    + (", ".join(_rest26) if _rest26 else "none")
+                    + " (bearing seat / hub height / set-screw "
+                    "geometry) are not modeled — the bearing seat "
+                    "diameter itself is not a row symbol, so "
+                    "confirm seat Ø, hub outside diameter/height "
+                    "and set-screw position before VERIFIED; "
+                    "remaining symbols bind only on unique "
+                    "depiction diameter/axial matches, never by "
+                    "symbol name alone.")
+    from app.services.evidence_guard import assess_classification_evidence
+    _extra = locals().get("extra_pdf_meta") or {}
+    evidence_guard = assess_classification_evidence(
+        {
+            "counts": geometry.get("counts", {}),
+            "circle_count": len(geometry.get("circles", [])),
+            # Phase 35: a catalog sheet's segmented depiction views
+            # are real views; the stale single-view count made the
+            # guard claim views had collapsed on a 6-view sheet.
+            "view_count": max(len(views_present),
+                              int(locals().get(
+                                  "_cat_view_count") or 0)),
+            "multiview": {"view_count": max(
+                len(views_present),
+                int(locals().get("_cat_view_count") or 0))},
+            "multipart": _extra.get("multipart"),
+            "is_assembly": _extra.get("is_assembly"),
+            "sheet_summary": _extra.get("sheet_summary"),
+            "raw_texts": [t.get("text", "") if isinstance(t, dict)
+                          else str(t)
+                          for t in geometry.get("texts", [])],
+        },
+        dims,
+        suggested_params,
+    )
+    if evidence_guard["weak"]:
+        if evidence_guard["question"] not in missing_info:
+            missing_info.append(evidence_guard["question"])
+        _note = str(suggested_params.get("classification_note") or "")
+        if not evidence_guard["metrics"]["modeled_circular_features"]:
+            # A stale "preserved explicit hole pattern" claim must not
+            # survive when the pattern was later cleared unmodeled.
+            import re as _re
+            _note = _re.sub(
+                r"preserved explicit [^.]*hole pattern\.",
+                "no hole pattern could be modeled from the evidence.",
+                _note)
+        suggested_params["classification_note"] = (
+            "UNVERIFIED PLACEHOLDER classification — evidence too "
+            "weak for the seeded spec (see clarification question). "
+            + _note).strip()
+        conf_score = min(conf_score, 0.35)
+        # Phase 25: hub/bushing routing without a section view. A
+        # plate placeholder on a sheet whose text names a bushing/
+        # hub with bore + keyway/taper is the wrong question: ask
+        # for the hub parameters instead of plate width/thickness.
+        _raw_join = " ".join(
+            str(t.get("text", "") if isinstance(t, dict) else t)
+            for t in geometry.get("texts", [])).lower()
+        if suggested_params.get("part_type") == "plate_with_holes" \
+                and re.search(r"\b(bushing|hub|collar|coupling)\b",
+                              _raw_join) \
+                and re.search(r"\b(bore|keyway|taper)\b", _raw_join):
+            missing_info = [
+                m for m in missing_info
+                if not m.startswith("Plate evidence incomplete")]
+            # Phase 27: name every undetermined bushing parameter
+            # precisely (split slot, screw holes, keyway angle,
+            # taper direction/large end) instead of a generic hub
+            # question; values already on the sheet are not asked
+            # for again.
+            _missing27 = ["bore diameter", "outside (large-end) "
+                          "diameter", "hub length"]
+            if "keyway" in _raw_join:
+                _missing27 += ["keyway width/depth and angular "
+                               "position"]
+            if "taper" in _raw_join:
+                _missing27 += ["taper rate and direction (which "
+                               "end is the large end)"]
+            if re.search(r"\b(split|slit)\b", _raw_join) \
+                    or "taper" in _raw_join:
+                _missing27 += ["split slot width and angular "
+                               "position"]
+            if re.search(r"\b(cap screw|screw|bolt)\b", _raw_join):
+                _missing27 += ["screw-hole diameter (clearance vs "
+                               "threaded), count and positions"]
+            _hub_q = (
+                "Hub/bushing sheet routed to a plate placeholder: "
+                "the drawing names a hub/bushing with bore"
+                + (", keyway" if "keyway" in _raw_join else "")
+                + (", taper" if "taper" in _raw_join else "")
+                + " but no section view was segmented to bind "
+                + ", ".join(_missing27)
+                + " to modeled features. Confirm those parameters "
+                  "(or upload a section view) before VERIFIED; "
+                  "plate width/thickness is not the missing "
+                  "geometry, and no split/screw/keyway position "
+                  "has been guessed.")
+            if _hub_q not in missing_info:
+                missing_info.append(_hub_q)
 
     analysis_payload: Dict[str, Any] = {
         "source_type": source_type,
@@ -4371,6 +6093,17 @@ def analyze_drawing_blind(
             "missing_info": missing_info,
         },
         "feature_dim_graph": fdg,
+        "evidence_guard": evidence_guard,
+        "revolved_ring_candidate": ring_candidate,
+        "turned_shaft_candidate": shaft_candidate,
+        "plate_evidence": plate_evidence,
+        "catalog_binding": catalog_binding,
+        # Persist the analysis view-bounds map so the HTTP
+        # reconstruct path verifies against the same crops the
+        # blind path uses, instead of rebuilding (and losing
+        # corrections) from raw detected_views.
+        "view_bounds_map": vb_map,
+        "vector_geometry_counts": _vector_geometry_counts,
     }
     if drawing_ir:
         analysis_payload["drawing_ir"] = drawing_ir

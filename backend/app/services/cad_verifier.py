@@ -882,6 +882,8 @@ def _compute_aligned_view_comparison(
     proj_axes: Tuple[int, int] = (0, 2),
     canvas_size: int = 220,
     _dark_ink_retry: bool = False,
+    assembly_subset_scale_px_per_mm: Optional[float] = None,
+    restore_seat_void: bool = False,
 ) -> Dict[str, Any]:
     """Compare projected 3D solid silhouette & contours against original view crop.
 
@@ -1044,6 +1046,7 @@ def _compute_aligned_view_comparison(
             out["aspect_deviation_pct"] = round(abs(model_ar - draw_ar) / draw_ar * 100.0, 1)
 
         dm_raw = np.zeros((bh, bw), dtype=np.uint8)
+        _outer_fill = None
         for i in body_idxs:
             cv2.drawContours(dm_raw, [cnts[i] - np.array([[[bx, by]]])], -1, 255, thickness=-1)
 
@@ -1862,6 +1865,222 @@ def _compute_aligned_view_comparison(
                     result = alt_result
                     out["mask_source"] = "face_union"
                     out.update(alt_info)
+        # Phase 36a: seat-void restore (CHECK_C oval/concentric
+        # plan). Caller gates this on accounted assembly features
+        # plus a modeled seat recess: the large concentric interior
+        # disk punched as a void is the mounted insert's bore seen
+        # through the seat, not a through-void in the housing solid
+        # (whose seat floor is material in plan silhouette). Only a
+        # centered, near-square, compact punched component is
+        # restored; off-center hole voids stay punched. Adopted
+        # only when IoU improves materially under the identical
+        # 0.78/15% thresholds -- a wrong envelope/profile still
+        # fails (oval lens vs rectangle stays FAIL/WARN).
+        if (restore_seat_void and result["status"] != "PASS"
+                and _outer_fill is not None
+                and _outer_fill.shape == dm_raw.shape):
+            _punched = np.where(
+                (_outer_fill > 0) & (dm_raw == 0), 255, 0).astype(np.uint8)
+            _ncomp, _lab, _stats, _cent = cv2.connectedComponentsWithStats(
+                _punched, connectivity=8)
+            _restored = dm_raw.copy()
+            _n_restored = 0
+            for _ci in range(1, _ncomp):
+                _cx, _cy, _cw2, _ch2, _area = _stats[_ci]
+                if not (0.03 * outer_area <= _area <= 0.45 * outer_area):
+                    continue
+                if not (0.75 <= _cw2 / max(float(_ch2), 1.0) <= 1.33):
+                    continue
+                if _area / max(float(_cw2 * _ch2), 1.0) < 0.68:
+                    continue
+                if (abs(_cent[_ci][0] - bw / 2.0) > 0.14 * bw
+                        or abs(_cent[_ci][1] - bh / 2.0) > 0.14 * bh):
+                    continue
+                _restored[_lab == _ci] = 255
+                _n_restored += 1
+            if _n_restored:
+                _alt_res = _evaluate(_restored, bw, bh, draw_ar,
+                                     extents=(ar_w, ar_h))
+                if (_alt_res["silhouette_iou"]
+                        >= result["silhouette_iou"] + 0.03):
+                    out["seat_void_components_restored"] = _n_restored
+                    out["pre_restore_silhouette_iou"] = (
+                        result["silhouette_iou"])
+                    result = _alt_res
+                    out["mask_source"] = "seat_void_restored"
+        # Phase 36b: assembly-elevation feature evidence (CHECK_A/B).
+        # Caller gates this on accounted assembly-only features in
+        # the FDG plus a PASSing orthogonal plan, and supplies the
+        # plan's px/mm scale: the elevation depicts housing plus
+        # mounted insert/shaft, so silhouette IoU against the
+        # housing-only solid cannot pass. Instead the model
+        # projection, rasterized at the plan scale (never freely
+        # rescaled), must be a subset of the drawing silhouette
+        # (>=0.90 of model area inside), its boundary edges must
+        # coincide with drawing ink edges (>=0.78, the IoU
+        # threshold number), the shared-axis extent must match
+        # within the same 15% aspect gate, and drawing-only area
+        # is categorized (beyond-envelope assembly protrusion vs
+        # interior). A wrong width/thickness/boss moves boundary
+        # edges off the ink and fails edge coverage.
+        if (assembly_subset_scale_px_per_mm
+                and result["status"] != "PASS"):
+            _scale = float(assembly_subset_scale_px_per_mm)
+            _u = verts[:, proj_axes[0]]
+            _v = verts[:, proj_axes[1]]
+            _mw = max(1, int(round((float(_u.max()) - float(_u.min()))
+                                   * _scale)))
+            _mh = max(1, int(round((float(_v.max()) - float(_v.min()))
+                                   * _scale)))
+            _pad = 3
+            _mmask = np.zeros((_mh + 2 * _pad, _mw + 2 * _pad),
+                              dtype=np.uint8)
+            _pu = np.round((_u - float(_u.min())) * _scale).astype(int) + _pad
+            _pv = np.round((float(_v.max()) - _v) * _scale).astype(int) + _pad
+            _pts = np.stack([_pu, _pv], axis=1)
+            for _tri in idxs:
+                cv2.fillConvexPoly(_mmask, _pts[_tri], 255)
+            _ink = th[by:by + bh, bx:bx + bw]
+            _edges = cv2.dilate(
+                cv2.Canny(_ink, 60, 160), np.ones((5, 5), np.uint8),
+                iterations=1)
+            # Subset is against the outer silhouette fill: interior
+            # face compartments punched for IoU are material faces
+            # in an elevation, not voids in the housing profile.
+            _sil = (_outer_fill if _outer_fill is not None
+                    and _outer_fill.shape == dm_raw.shape else dm_raw)
+            _draw_area = max(int((_sil > 0).sum()), 1)
+            _best = None
+            _dbg = [0.0, 0.0]
+            for _mir in (False, True):
+                _base = cv2.flip(_mmask, 1) if _mir else _mmask
+                for _rot in (None, cv2.ROTATE_90_CLOCKWISE,
+                             cv2.ROTATE_180,
+                             cv2.ROTATE_90_COUNTERCLOCKWISE):
+                    _m = _base if _rot is None else cv2.rotate(_base, _rot)
+                    _ys, _xs = np.where(_m > 0)
+                    if len(_xs) == 0:
+                        continue
+                    _m = _m[_ys.min():_ys.max() + 1, _xs.min():_xs.max() + 1]
+                    _h2, _w2 = _m.shape
+                    _match_x = abs(_w2 - bw) <= 0.15 * bw
+                    _match_y = abs(_h2 - bh) <= 0.15 * bh
+                    if _match_x == _match_y:
+                        continue  # exactly one shared axis
+                    if _match_x and not (0.30 * bh <= _h2 <= 1.05 * bh):
+                        continue
+                    if _match_y and not (0.30 * bw <= _w2 <= 1.05 * bw):
+                        continue
+                    _cnts_m, _ = cv2.findContours(
+                        _m, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+                    _bound = np.zeros_like(_m)
+                    cv2.drawContours(_bound, _cnts_m, -1, 255, 1)
+                    # Feature-level segments: polygon sides of the
+                    # profile (plate edges, boss step, boss face).
+                    # Overall boundary coverage is dominated by the
+                    # long plate edges, so each substantial segment
+                    # must independently sit on drawing ink -- a
+                    # wrong boss diameter/thickness moves its step
+                    # segment off the ink even when total coverage
+                    # stays high.
+                    _segs = []
+                    for _cm in _cnts_m:
+                        _per = cv2.arcLength(_cm, True)
+                        _approx = cv2.approxPolyDP(
+                            _cm, 0.01 * _per, True).reshape(-1, 2)
+                        for _k in range(len(_approx)):
+                            _a = _approx[_k - 1].astype(float)
+                            _b = _approx[_k].astype(float)
+                            _len = float(np.hypot(*(_b - _a)))
+                            if _len >= 12.0:
+                                _segs.append((_a, _b, _len))
+                    _marea = max(int((_m > 0).sum()), 1)
+                    _barea = max(int((_bound > 0).sum()), 1)
+                    if _match_y:
+                        _oxs = range(-int(0.05 * _w2),
+                                     bw - _w2 + int(0.05 * _w2) + 1)
+                        _oys = range(-4, 5)
+                    else:
+                        _oxs = range(-4, 5)
+                        _oys = range(-int(0.05 * _h2),
+                                     bh - _h2 + int(0.05 * _h2) + 1)
+                    for _oy in _oys:
+                        for _ox in _oxs:
+                            _placed = np.zeros((bh, bw), dtype=np.uint8)
+                            _pbound = np.zeros((bh, bw), dtype=np.uint8)
+                            _sx0, _sy0 = max(0, -_ox), max(0, -_oy)
+                            _dx0, _dy0 = max(0, _ox), max(0, _oy)
+                            _ww = min(_w2 - _sx0, bw - _dx0)
+                            _hh = min(_h2 - _sy0, bh - _dy0)
+                            if _ww <= 0 or _hh <= 0:
+                                continue
+                            _placed[_dy0:_dy0 + _hh, _dx0:_dx0 + _ww] = \
+                                _m[_sy0:_sy0 + _hh, _sx0:_sx0 + _ww]
+                            _pbound[_dy0:_dy0 + _hh, _dx0:_dx0 + _ww] = \
+                                _bound[_sy0:_sy0 + _hh, _sx0:_sx0 + _ww]
+                            _subset = float(
+                                ((_placed > 0) & (_sil > 0)).sum()
+                            ) / _marea
+                            _dbg[0] = max(_dbg[0], _subset)
+                            if _subset < 0.85:
+                                continue
+                            _edge = float(
+                                ((_pbound > 0) & (_edges > 0)).sum()
+                            ) / _barea
+                            _seg_min = 1.0
+                            for _a, _b, _len in _segs:
+                                _n = max(2, int(_len))
+                                _xs2 = np.clip(
+                                    np.round(np.linspace(
+                                        _a[0], _b[0], _n)).astype(int)
+                                    + _ox, 0, bw - 1)
+                                _ys2 = np.clip(
+                                    np.round(np.linspace(
+                                        _a[1], _b[1], _n)).astype(int)
+                                    + _oy, 0, bh - 1)
+                                _seg_min = min(
+                                    _seg_min,
+                                    float((_edges[_ys2, _xs2] > 0).mean()))
+                            _dbg[1] = max(_dbg[1], _edge)
+                            _score = _subset + _edge + 2.0 * _seg_min
+                            if _best is None or _score > _best[0]:
+                                _extra = (_sil > 0) & (_placed == 0)
+                                _bbox = np.zeros((bh, bw), dtype=bool)
+                                _bbox[_dy0:_dy0 + _hh,
+                                      _dx0:_dx0 + _ww] = True
+                                _best = (_score, _subset, _edge, _seg_min,
+                                         float(_extra.sum()) / _draw_area,
+                                         float((_extra & _bbox).sum())
+                                         / _draw_area,
+                                         _w2, _h2, _match_y, _ox, _oy)
+            out["assembly_subset_debug"] = {
+                "max_subset": round(_dbg[0], 3),
+                "max_edge_at_subset": round(_dbg[1], 3),
+                "model_px": [_mw, _mh], "drawing_px": [bw, bh]}
+            if _best is not None:
+                (_score, _subset, _edge, _seg_min, _extra_frac,
+                 _extra_interior, _w2, _h2, _match_y, _box, _boy) = _best
+                out["assembly_subset"] = {
+                    "subset_coverage": round(_subset, 3),
+                    "boundary_edge_coverage": round(_edge, 3),
+                    "min_segment_edge_coverage": round(_seg_min, 3),
+                    "assembly_only_area_fraction": round(_extra_frac, 3),
+                    "assembly_interior_fraction": round(
+                        _extra_interior, 3),
+                    "model_projection_px": [_w2, _h2],
+                    "drawing_extents_px": [bw, bh],
+                    "scale_px_per_mm": round(_scale, 4),
+                    "shared_axis": "y" if _match_y else "x",
+                    "placement_px": [_box, _boy],
+                }
+                if (_subset >= 0.90 and _edge >= 0.78
+                        and _seg_min >= 0.60
+                        and 0.05 <= _extra_frac <= 0.65
+                        and _extra_interior <= 0.35):
+                    result = dict(result)
+                    result["status"] = "PASS"
+                    result["assembly_subset_pass"] = True
+                    out["mask_source"] = "assembly_subset"
         out["available"] = True
         out.update(result)
         if result["status"] != "PASS" and not _dark_ink_retry:
@@ -2237,9 +2456,127 @@ def verify_cad_against_drawing(
                 vb["front"] = vb.pop("side")
                 view_pairing_correction = "side->front (column-aligned with top)"
 
+    # Phase 23 view-collapse dedupe: two labelled views whose
+    # bounds substantially coincide (IoU >= 0.6) are the same
+    # sheet region segmented twice, not two orthogonal
+    # projections -- distinct views occupy distinct regions.
+    # Keep the higher-priority label (front > side > top) and
+    # drop the duplicate so its projection check is absent
+    # rather than a category-error comparison against the same
+    # crop.  Thresholds for kept views are unchanged.
+    def _bounds_iou(a: Dict[str, Any], b: Dict[str, Any]) -> float:
+        try:
+            ax0, ay0 = float(a["x"]), float(a["y"])
+            ax1, ay1 = ax0 + float(a["w"]), ay0 + float(a["h"])
+            bx0, by0 = float(b["x"]), float(b["y"])
+            bx1, by1 = bx0 + float(b["w"]), by0 + float(b["h"])
+        except (TypeError, ValueError, KeyError):
+            return 0.0
+        iw = max(0.0, min(ax1, bx1) - max(ax0, bx0))
+        ih = max(0.0, min(ay1, by1) - max(ay0, by0))
+        inter = iw * ih
+        union = ((ax1 - ax0) * (ay1 - ay0)
+                 + (bx1 - bx0) * (by1 - by0) - inter)
+        return inter / union if union > 0 else 0.0
+
+    for _keep, _drop in (("front", "top"), ("front", "side"),
+                         ("side", "top")):
+        if _keep in vb and _drop in vb \
+                and _bounds_iou(vb[_keep], vb[_drop]) >= 0.6:
+            del vb[_drop]
+            view_pairing_correction = (
+                (view_pairing_correction + "; ")
+                if view_pairing_correction else "") + \
+                f"{_drop} collapsed into {_keep} (same region)"
+
     front_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("front"), cad_result, proj_axes=(0, 2))
     side_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("side"), cad_result, proj_axes=(1, 2))
     top_cmp = _compute_aligned_view_comparison(original_image_path, vb.get("top"), cad_result, proj_axes=(0, 1))
+
+    # Phase 23 view re-pairing: segmenter labels are guesses.  A
+    # crop that FAILs its labelled projection but PASSes an
+    # absent orthogonal projection under the identical thresholds
+    # (IoU >= 0.78, aspect <= 15%) depicts that projection --
+    # e.g. a horizontal shaft's second elevation labelled "top"
+    # is the model's side projection, its top being a circle.
+    # The labelled check becomes absent; no threshold changes.
+    _cmps = {"front": front_cmp, "side": side_cmp, "top": top_cmp}
+    _axes = {"front": (0, 2), "side": (1, 2), "top": (0, 1)}
+    for _src in ("top", "side", "front"):
+        _cmp = _cmps[_src]
+        if not _cmp.get("available") or _cmp.get("status") == "PASS":
+            continue
+        for _dst in ("side", "top", "front"):
+            if _dst == _src or _dst in vb:
+                continue
+            _alt = _compute_aligned_view_comparison(
+                original_image_path, vb.get(_src), cad_result,
+                proj_axes=_axes[_dst])
+            if _alt.get("available") \
+                    and _alt.get("status") == "PASS":
+                vb[_dst] = vb.pop(_src)
+                _cmps[_dst] = _alt
+                _cmps[_src] = {
+                    **_cmp,
+                    "available": False, "status": "WARN",
+                    "silhouette_iou": None,
+                    "aspect_deviation_pct": None,
+                    "note": f"Crop re-paired {_src}->{_dst} "
+                            f"(PASSes {_dst} projection)."}
+                view_pairing_correction = (
+                    (view_pairing_correction + "; ")
+                    if view_pairing_correction else "") + \
+                    f"{_src}->{_dst} (crop PASSes {_dst})"
+                break
+    front_cmp = _cmps["front"]
+    side_cmp = _cmps["side"]
+    top_cmp = _cmps["top"]
+    # Phase 36: assembly-depiction evidence. Accounted assembly-only
+    # FDG features (mounted insert/shaft, not housing geometry) plus
+    # a modeled seat recess prove the plan's concentric interior
+    # disk is the insert bore through the seat floor, and the
+    # elevation depicts housing+assembly. Seat-void restore runs
+    # first; assembly-subset elevation evidence then requires the
+    # plan PASS and borrows its px/mm scale. No threshold changes.
+    _fdg_types = [str(f.get("feature_type") or "")
+                  for f in (feature_dim_graph or {}).get("features") or []]
+    _has_assembly = any(t.startswith("assembly_") for t in _fdg_types)
+    _has_seat = any(t == "seat_recess" for t in _fdg_types)
+    if (_has_assembly and _has_seat and "top" in vb
+            and top_cmp.get("available")
+            and top_cmp.get("status") != "PASS"):
+        _retry_top = _compute_aligned_view_comparison(
+            original_image_path, vb.get("top"), cad_result,
+            proj_axes=(0, 1), restore_seat_void=True)
+        if (_retry_top.get("available")
+                and (_retry_top.get("silhouette_iou") or 0)
+                > (top_cmp.get("silhouette_iou") or 0)):
+            top_cmp = _retry_top
+    if (_has_assembly and top_cmp.get("available")
+            and top_cmp.get("status") == "PASS"):
+        _de = top_cmp.get("drawing_extents_px") or []
+        _me = top_cmp.get("model_extents_mm") or []
+        _scales = [float(a) / float(b) for a, b in zip(_de, _me)
+                   if float(b or 0) > 0.1 and float(a or 0) > 0]
+        if _scales:
+            _plan_scale = sorted(_scales)[len(_scales) // 2]
+            for _name, _axes in (("front", (0, 2)), ("side", (1, 2))):
+                _cmp = front_cmp if _name == "front" else side_cmp
+                if (_name in vb and _cmp.get("available")
+                        and _cmp.get("status") != "PASS"):
+                    _retry = _compute_aligned_view_comparison(
+                        original_image_path, vb.get(_name), cad_result,
+                        proj_axes=_axes,
+                        assembly_subset_scale_px_per_mm=_plan_scale)
+                    if (_retry.get("available")
+                            and (_retry.get("status") == "PASS"
+                                 or _retry.get("assembly_subset")
+                                 or _retry.get(
+                                     "assembly_subset_debug"))):
+                        if _name == "front":
+                            front_cmp = _retry
+                        else:
+                            side_cmp = _retry
     contour = compute_contour_comparison(original_image_path, vb.get("front"), cad_result)
 
     missing_list = list(missing_dimensions or [])
@@ -2311,7 +2648,12 @@ def verify_cad_against_drawing(
     check_a_status = front_cmp["status"] if front_cmp["available"] else (
         "PASS" if (contour.get("aspect_deviation_pct") is not None and contour["aspect_deviation_pct"] <= 15) else "WARN"
     )
-    check_a_evidence = "front projection" if front_cmp["available"] else "front contour aspect"
+    check_a_evidence = (
+        "assembly elevation subset (housing profile edges inside "
+        "assembly depiction; plan PASS, plan scale)"
+        if front_cmp.get("mask_source") == "assembly_subset"
+        else "front projection" if front_cmp["available"]
+        else "front contour aspect")
     if (
         not front_cmp["available"]
         and check_a_status != "PASS"
@@ -2550,15 +2892,17 @@ def match_diameter_leader(
         profile_diameter_mm: Optional[float] = None,
         pcd_values_mm: Any = (),
         quantity: int = 1,
-        tol_mm: float = 0.15) -> Optional[Dict[str, Any]]:
+        tol_mm: float = 0.15,
+        corner_arc_diameters_mm: Any = ()) -> Optional[Dict[str, Any]]:
     """Match a diameter leader to drawn/modeled geometry, or None.
 
     A leader may dimension a drawn circle, the profile outer diameter
     (filtered out of hole-circle lists by circular-profile builders),
-    or a pitch/bolt circle through hole centres with no drawn circle.
-    Dual-unit sheets: a sub-3 mm value whose inch conversion matches
-    is the same dimension printed in inches.  No match within
-    ``tol_mm`` returns None -- the leader keeps blocking.
+    a pitch/bolt circle through hole centres with no drawn circle, or
+    (quantity >= 2) profile corner arcs whose diameter is twice the
+    corner radius.  Dual-unit sheets: a sub-3 mm value whose inch
+    conversion matches is the same dimension printed in inches.  No
+    match within ``tol_mm`` returns None -- the leader keeps blocking.
     """
     val = float(value_mm)
     candidates = [(val, "mm")]
@@ -2580,6 +2924,13 @@ def match_diameter_leader(
         if any(abs(cand - float(p)) <= tol_mm
                for p in pcd_values_mm or ()):
             return {"kind": "pitch_circle", "value_mm": round(cand, 4),
+                    "unit_evidence": unit_evidence}
+        if quantity >= 2 and any(
+                abs(cand - float(d)) <= tol_mm
+                for d in corner_arc_diameters_mm or ()):
+            return {"kind": "corner_arc",
+                    "value_mm": round(cand, 4),
+                    "corner_radius_mm": round(cand / 2.0, 4),
                     "unit_evidence": unit_evidence}
     return None
 

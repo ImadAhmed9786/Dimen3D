@@ -19,6 +19,7 @@ module only transforms data.
 from __future__ import annotations
 
 import math
+import re
 from typing import Any, Dict, List, Tuple
 
 MAX_PLAUSIBLE_MM = 10000.0
@@ -104,8 +105,9 @@ _COUNT_FRAGMENTS = ("count", "qty", "quantity")
 
 def _is_dimension_like(key: str) -> bool:
     k = key.lower()
-    if k.endswith(("_start", "_end", "_start_mm", "_end_mm")) \
-            or k in ("start_mm", "end_mm"):
+    if k.endswith(("_start", "_end", "_start_mm", "_end_mm",
+                   "_lo_mm", "_hi_mm")) \
+            or k in ("start_mm", "end_mm", "axial_mm"):
         # Axial/interval endpoints are coordinates along an axis
         # (e.g. hex_prism axial_start_mm=0 at the part face), not
         # lengths: zero and negative are legitimate.  Non-finite /
@@ -162,6 +164,11 @@ def _suspect_reason(key: str, value: Any, num: float | None,
                     top_level: bool = True) -> str | None:
     """Why this value is implausible, or None if it is acceptable."""
     k = key.lower()
+    if k == "id" or k.endswith("_id"):
+        # Identifier strings (e.g. hex dim_id "6453e241") are not
+        # dimensions; float() would parse them as scientific notation
+        # and fabricate a suspect that blocks VERIFIED nondeterministically.
+        return None
     dim_like = _is_dimension_like(k)
     if num is None:
         # Non-numeric garbage only matters where a dimension is expected
@@ -344,6 +351,15 @@ def sanitize_dims(dims: list) -> Tuple[List[Any], List[Dict[str, Any]]]:
             raw = entry
             key = f"dims[{i}]"
 
+        # Phase 29: catalog/part numbers (R123456789, 7+ digit
+        # integers in raw text) are not dimensions and not suspects:
+        # drop without a blocking clarification (the callout
+        # classifier records them as catalog_meta).
+        _raw_text = str(entry.get("raw_text") or "") \
+            if isinstance(entry, dict) else ""
+        if re.search(r"\b[A-Za-z]{1,3}\d{6,}\b|\b\d{7,}\b",
+                     _raw_text):
+            continue
         num = _coerce_number(raw)
         if num is None:
             reason = f"non-numeric dimension value {raw!r}"

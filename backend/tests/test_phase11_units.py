@@ -18,6 +18,8 @@ SEEN = REPO / "benchmark" / "real"
 
 
 def _pdf_pages(path):
+    if not Path(path).exists():
+        pytest.skip(f"drawing not present: {path}")
     fitz = pytest.importorskip("fitz")
     doc = fitz.open(str(path))
     return [p.get_text() for p in doc]
@@ -178,6 +180,8 @@ def test_build_clarification_shape():
 # ---- real sheets ---------------------------------------------------------
 
 def _heldout(idx):
+    if not (HELDOUT / "manifest.json").exists():
+        pytest.skip("heldout drawings not present")
     manifest = json.loads((HELDOUT / "manifest.json").read_text())
     return _pdf_pages(HELDOUT / manifest[idx]["file"])
 
@@ -214,6 +218,10 @@ def test_held04_igus_mixed_catalog_per_page():
 
 def test_seen_mm_sheets_do_not_flip_to_inch():
     manifest = json.loads((SEEN / "manifest.json").read_text())
+    if not all((SEEN / d["file"]).exists() for d in manifest["drawings"]
+               if d["format"] == "vector_pdf" and d["units"] == "mm"
+               and d["id"] != "REAL_18"):
+        pytest.skip("seen drawings not present")
     checked = flipped = 0
     for d in manifest["drawings"]:
         if d["format"] != "vector_pdf" or d["units"] != "mm":

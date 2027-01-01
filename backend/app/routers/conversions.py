@@ -283,7 +283,8 @@ def _get_gemini_key(db: Session) -> Optional[str]:
 
 
 def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: bool = False,
-                  symbol_values: Optional[dict] = None, selected_variant: Optional[str] = None) -> None:
+                  symbol_values: Optional[dict] = None, selected_variant: Optional[str] = None,
+                  confirmed_candidates: Optional[list] = None) -> None:
     """Single canonical analysis pipeline — delegates directly to blind_reconstructor.analyze_drawing_blind()."""
     from app.services.blind_reconstructor import analyze_drawing_blind
 
@@ -306,6 +307,7 @@ def _run_analysis(c: Conversion, db: Session, page_index: int = 0, fast_ocr: boo
         fast_ocr=fast_ocr,
         symbol_values=symbol_values,
         selected_variant=selected_variant,
+        confirmed_candidates=confirmed_candidates,
     )
     prep = ana["prep"]
     source_type = ana["source_type"]
@@ -552,7 +554,20 @@ def _run_reconstruct_inner(
         for v in mv_data.get("detected_views", [])
         if v.get("view_type") and v.get("bounds")
     }
-    if "front" not in view_bounds_map and "section" in view_bounds_map:
+    # Prefer the analysis-time view-bounds map (carries view
+    # pairing corrections) over the raw detected_views rebuild.
+    _stored_vb = analysis_data.get("view_bounds_map")
+    if isinstance(_stored_vb, dict) and _stored_vb:
+        view_bounds_map = {
+            str(k): v for k, v in _stored_vb.items()
+            if isinstance(v, dict) and v.get("w") and v.get("h")}
+    # A section crop is not a front projection: only borrow it
+    # as front when no orthogonal side/top crop exists either
+    # (otherwise CHECK_A is satisfied by side+top both PASS).
+    if ("front" not in view_bounds_map
+            and "section" in view_bounds_map
+            and "side" not in view_bounds_map
+            and "top" not in view_bounds_map):
         view_bounds_map["front"] = view_bounds_map["section"]
 
     if ai_bundle and ai_bundle.get("verification"):
@@ -677,6 +692,30 @@ def _run_reconstruct_inner(
     if verif["checks"]["CHECK_E_DIMENSIONS"]["checks"]:
         report["dimensional_checks"] = verif["checks"]["CHECK_E_DIMENSIONS"]["checks"]
 
+    # Phase 16: weak classification evidence => the built solid is an
+    # explicitly labeled UNVERIFIED PLACEHOLDER, verdict forced to
+    # NEEDS CLARIFICATION, and no B-Rep is persisted for export.
+    # Recomputed from the actual spec being built, so an engineer who
+    # models the circular features / confirms the envelope clears it.
+    from app.services.evidence_guard import assess_classification_evidence
+    _guard = assess_classification_evidence(
+        analysis_data, dims_data, spec.model_dump())
+    report["evidence_guard"] = _guard
+    if _guard["weak"]:
+        report["preview_is_placeholder"] = True
+        report["placeholder_reason"] = _guard["question"]
+        report["verification_status"] = "NEEDS CLARIFICATION"
+        report["accuracy_status"] = "INSUFFICIENT_INFO"
+        _mi = list(report.get("missing_information") or [])
+        if _guard["question"] not in _mi:
+            _mi.append(_guard["question"])
+        report["missing_information"] = _mi
+        cad_result["is_placeholder"] = True
+        cad_result["placeholder_reason"] = _guard["question"]
+    else:
+        report["preview_is_placeholder"] = False
+        cad_result["is_placeholder"] = False
+
     c.parameters_json = json.dumps(spec.model_dump())
     c.cad_result_json = json.dumps(cad_result)
     c.report_json = json.dumps(report)
@@ -685,7 +724,7 @@ def _run_reconstruct_inner(
     # Persist exact verified OpenCASCADE B-Rep so export never silently rebuilds a different solid!
     from app.services.export_engine import delete_verified_brep, save_verified_brep
     v_status = str(report.get("verification_status") or ("PARTIALLY VERIFIED" if is_valid else "FAILED")).upper()
-    if is_valid and v_status != "FAILED":
+    if is_valid and v_status != "FAILED" and not report.get("preview_is_placeholder"):
         save_verified_brep(c.id, part)
     else:
         delete_verified_brep(c.id)
@@ -1349,19 +1388,30 @@ def estimate_missing_dimensions(
             logger.exception("Gemini Vision AI failed")
             raise HTTPException(status_code=502, detail=f"Gemini Vision AI failed: {exc}")
 
+    # Phase 16: aspect-ratio auto-fill must not fabricate dimensions
+    # on weak classification evidence (the 120x120x37.5 brick).  Audit
+    # still runs; manual entry / confirmation remain available.
+    from app.services.evidence_guard import assess_classification_evidence
+    _guard = assess_classification_evidence(
+        analysis_data, dims_data, params_dict)
+    _aspect_blocked = bool(payload.apply_aspect_ratio and _guard["weak"]
+                           and not ai_vision_used)
     est = evaluate_missing_and_estimate(
         parameters=params_dict,
         analysis=analysis_data,
         dims=dims_data,
         anchor_mm=payload.anchor_mm,
         anchor_axis=payload.anchor_axis,
-        apply_aspect_ratio=payload.apply_aspect_ratio,
+        apply_aspect_ratio=payload.apply_aspect_ratio and not _aspect_blocked,
     )
     est["ai_vision_used"] = ai_vision_used
     est["ai_reasoning"] = ai_reasoning
+    est["evidence_guard"] = _guard
+    est["evidence_guard_blocked"] = _aspect_blocked
+    est["evidence_guard_question"] = _guard["question"] if _aspect_blocked else None
 
     # Persist updated parameters when user applied estimation or AI vision
-    if payload.apply_aspect_ratio or ai_vision_used:
+    if (payload.apply_aspect_ratio and not _aspect_blocked) or ai_vision_used:
         c.parameters_json = json.dumps(est["updated_parameters"])
         db.commit()
 
@@ -1764,6 +1814,10 @@ def confirm_clarifications(
     Accepts:
       {
         "confirmations": [{"key": "height", "value_mm": 12.0, "feature_id": "outer_envelope", "role": "thickness", "evidence": "front_view"}],
+      Phase 34 depiction candidate (from catalog_binding.confirmable_candidates
+      in the NEEDS question; value_mm may correct the candidate value):
+        {"key": "depiction_candidate", "candidate_id": "dep_boss_diameter_62.7",
+         "role": "boss_diameter", "value_mm": 62.7}
         "rebuild_solid": true
       }
     """
@@ -1771,7 +1825,10 @@ def confirm_clarifications(
     items = payload.get("confirmations") or []
     # Variant/part re-analysis first, then unit confirmation applies on top.
     if isinstance(items, list):
-        items = sorted(items, key=lambda it: 0 if str(it.get("key")) in ("variant", "part") else 1)
+        # Phase 34: depiction candidates exist only after variant
+        # re-analysis, so they confirm last in a combined payload.
+        items = sorted(items, key=lambda it: 0 if str(it.get("key")) in ("variant", "part")
+                       else 2 if str(it.get("key")) == "depiction_candidate" else 1)
     if not isinstance(items, list) or not items:
         raise HTTPException(status_code=400, detail="Provide at least one confirmation item.")
 
@@ -1833,8 +1890,19 @@ def confirm_clarifications(
             parametric = analysis_data.get("parametric")
             if not parametric:
                 raise HTTPException(status_code=400, detail="No parametric size table detected on this drawing.")
+            # Phase 31: a units confirmation in the same payload is
+            # the engineer's unit evidence for variant binding even
+            # though variant re-analysis runs first -- otherwise an
+            # inch row binds unconverted under the stale mm default.
+            _units_hint = next(
+                (str(x.get("value")).strip().lower() for x in items
+                 if isinstance(x, dict)
+                 and str(x.get("key")) == "units"
+                 and str(x.get("value")).strip().lower()
+                 in ("mm", "in")), None) \
+                or analysis_data.get("units") or getattr(c, "units", None)
             try:
-                bound = bind_variant(parametric, variant_id)
+                bound = bind_variant(parametric, variant_id, units_hint=_units_hint)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
             confirmed_log.append({
@@ -1881,6 +1949,106 @@ def confirm_clarifications(
                 "value": part.get("id"), "label": part.get("label"),
                 "source": "engineer_confirmed", "evidence": evidence,
             })
+            continue
+
+        # Phase 34: engineer confirms/corrects a named depiction
+        # candidate from the NEEDS question.  The candidate must be
+        # one the current analysis presented (depiction-derived,
+        # still confirmable); confirming re-runs analysis with the
+        # confirmed dimension bound feature-linked in the catalog
+        # builder, then the rebuild below re-verifies.  Auto score
+        # is untouched: nothing models before this confirmation.
+        if key == "depiction_candidate":
+            cand_id = str(it.get("candidate_id") or "").strip()
+            catalog = analysis_data.get("catalog_binding") or {}
+            cand = next(
+                (x for x in catalog.get("confirmable_candidates") or []
+                 if x.get("candidate_id") == cand_id
+                 and x.get("status") == "confirmable"), None)
+            if cand is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"No confirmable depiction candidate "
+                            f"'{cand_id}' in the current analysis — "
+                            "select the variant row first so the "
+                            "blocking question can name depiction "
+                            "candidates, or the candidate was "
+                            "already confirmed."))
+            if it.get("role") and str(it["role"]) != cand.get("role"):
+                raise HTTPException(
+                    status_code=400,
+                    detail=(f"Candidate '{cand_id}' role is "
+                            f"'{cand.get('role')}', not "
+                            f"'{it.get('role')}'."))
+            try:
+                cand_value = float(it.get("value_mm")
+                                   or cand.get("value_mm") or 0.0)
+            except (TypeError, ValueError):
+                cand_value = 0.0
+            if cand_value <= 0.0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Confirmed candidate value must be > 0 mm.")
+            variant_entry = next(
+                (e for e in reversed(confirmed_log)
+                 if e.get("key") == "variant" and e.get("values")),
+                None)
+            if not variant_entry:
+                raise HTTPException(
+                    status_code=400,
+                    detail=("Select the variant row before confirming "
+                            "a depiction candidate."))
+            confirmed_log.append({
+                "key": "depiction_candidate",
+                "candidate_id": cand_id,
+                "role": cand.get("role"),
+                "symbol": cand.get("symbol"),
+                "value_mm": round(cand_value, 4),
+                "measured_mm": cand.get("measured_mm"),
+                "residual_mm": cand.get("residual_mm"),
+                "margin_mm": cand.get("margin_mm"),
+                "hole_diameter_mm": (
+                    it.get("hole_diameter_mm")
+                    or cand.get("hole_diameter_mm")),
+                "source": "engineer_confirmed",
+                "evidence": evidence,
+            })
+            all_confirmed = [
+                {"candidate_id": e.get("candidate_id"),
+                 "role": e.get("role"),
+                 "symbol": e.get("symbol"),
+                 "value_mm": e.get("value_mm"),
+                 "measured_mm": e.get("measured_mm"),
+                 "hole_diameter_mm": e.get("hole_diameter_mm")}
+                for e in confirmed_log
+                if e.get("key") == "depiction_candidate"]
+            analysis_data["engineer_confirmed"] = confirmed_log
+            c.analysis_json = json.dumps(analysis_data)
+            db.commit()
+            _run_analysis(
+                c, db, symbol_values=variant_entry["values"],
+                selected_variant=variant_entry.get("value"),
+                confirmed_candidates=all_confirmed)
+            dims = json.loads(c.dimensions_json) if c.dimensions_json else []
+            analysis_data = json.loads(c.analysis_json) if c.analysis_json else {}
+            params = json.loads(c.parameters_json) if c.parameters_json else {}
+            fdg = analysis_data.get("feature_dim_graph") or fdg
+            mv = analysis_data.get("multiview") or {}
+            confirmed_log = list(
+                analysis_data.get("engineer_confirmed")
+                or confirmed_log)
+            # A units confirmation earlier in this payload (or a
+            # prior one) must not re-block after re-analysis.
+            if any(e.get("key") == "units" for e in confirmed_log):
+                for _src in (mv, analysis_data):
+                    _src["missing_info"] = [
+                        m for m in (_src.get("missing_info") or [])
+                        if "units assumed" not in m.lower()
+                        and "units not stated" not in m.lower()]
+                ss = dict(analysis_data.get("sheet_summary") or {})
+                ss["unit_assumed"] = False
+                ss["unit_explicit"] = True
+                analysis_data["sheet_summary"] = ss
             continue
 
         val_mm = float(it.get("value_mm") or 0.0)

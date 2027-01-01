@@ -151,7 +151,48 @@ def _circle_inside_view(c: Dict[str, Any], top_r: Dict[str, float]) -> bool:
     return overflow <= max(4.0, 0.35 * r)
 
 
-def _find_clean_ortho_rects(image_path: Path) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, float]], Tuple[int, int]]:
+def _aspect_residual(rect: Dict[str, float], length_mm: float,
+                     width_mm: float) -> Tuple[float, bool]:
+    """Relative aspect mismatch vs envelope, best orientation.
+
+    Returns (residual, rotated): rotated means the rectangle's long
+    axis carries the envelope width (plan drawn turned 90 degrees).
+    """
+    if rect["w"] <= 0 or rect["h"] <= 0 or length_mm <= 0 or width_mm <= 0:
+        return 1.0, False
+    draw = rect["w"] / rect["h"]
+    normal = abs(draw - length_mm / width_mm) / max(draw, length_mm / width_mm)
+    turned = abs(draw - width_mm / length_mm) / max(draw, width_mm / length_mm)
+    return (normal, False) if normal <= turned else (turned, True)
+
+
+def _select_plan_rect(rects: List[Dict[str, float]], length_mm: float,
+                      width_mm: float) -> Tuple[Dict[str, float], bool]:
+    """Pick the plan-view rectangle by envelope-aspect evidence.
+
+    Phase 35: the largest rectangle on a catalog sheet is often a
+    table/title column, not the plan view; picking it produced a
+    92% scale residual and a CHECK_C crop over the table.  A true
+    plan rectangle's aspect matches the explicit envelope aspect
+    (either orientation).  Among aspect-consistent candidates
+    (<=20% residual, generous for dimension-furniture inflation)
+    the largest wins; with none, the largest rectangle stands and
+    the +-0.5% calibration gate reports the failure as before.
+    """
+    scored = [(r, *_aspect_residual(r, length_mm, width_mm))
+              for r in rects]
+    consistent = [(r, res, rot) for r, res, rot in scored
+                  if res <= 0.20]
+    if consistent:
+        r, _res, rot = max(
+            consistent,
+            key=lambda t: (t[0]["w"] * t[0]["h"]) / (1.0 + 4.0 * t[1]))
+        return r, rot
+    return max(rects, key=lambda r: r["w"] * r["h"]), False
+
+
+def _find_clean_ortho_rects(image_path: Path, length_mm: float = 0.0,
+                            width_mm: float = 0.0) -> Tuple[Optional[Dict[str, float]], Optional[Dict[str, float]], Tuple[int, int]]:
     """Detect pure Top-view and Front-view geometry rectangles (ignoring nearby dimension text)."""
     img = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
     if img is None:
@@ -225,12 +266,22 @@ def _find_clean_ortho_rects(image_path: Path) -> Tuple[Optional[Dict[str, float]
     if not rects:
         return None, None, (w, h)
 
-    # Pick the largest rect as the primary plan view candidate (Top), then find width-aligned Front view below/above
-    rects.sort(key=lambda r: r["area"], reverse=True)
-    top_r = rects[0]
+    # Plan candidate by envelope-aspect evidence (Phase 35), then
+    # find the width-aligned Front view below/above it.
+    if length_mm > 0 and width_mm > 0:
+        top_r, _rot = _select_plan_rect(rects, length_mm, width_mm)
+        top_r = dict(top_r, _rotated=_rot)
+    else:
+        rects.sort(key=lambda r: r["area"], reverse=True)
+        top_r = rects[0]
     front_r: Optional[Dict[str, float]] = None
     best_score = 1e9
-    for cand in rects[1:]:
+    for cand in rects:
+        if cand is top_r or (cand["x"] == top_r["x"]
+                             and cand["y"] == top_r["y"]
+                             and cand["w"] == top_r["w"]
+                             and cand["h"] == top_r["h"]):
+            continue
         w_diff = abs(cand["w"] - top_r["w"]) / max(top_r["w"], 1.0)
         cx_diff = abs(cand["cx"] - top_r["cx"]) / max(top_r["w"], 1.0)
         if w_diff <= 0.05 and cx_diff <= 0.08:
@@ -238,8 +289,11 @@ def _find_clean_ortho_rects(image_path: Path) -> Tuple[Optional[Dict[str, float]
             if score < best_score:
                 best_score = score
                 front_r = cand
-    # Order vertically: wider-height (plan/top) vs thinner (front thickness view)
-    if front_r is not None and front_r["h"] > top_r["h"] * 1.15:
+    # Order vertically: wider-height (plan/top) vs thinner (front
+    # thickness view) -- only when no envelope aspect evidence
+    # already identified the plan rectangle.
+    if (front_r is not None and front_r["h"] > top_r["h"] * 1.15
+            and not (length_mm > 0 and width_mm > 0)):
         top_r, front_r = front_r, top_r
     return top_r, front_r, (w, h)
 
@@ -354,19 +408,23 @@ def extract_plate_holes_and_views(
     front_r: Optional[Dict[str, float]] = None
     pad_px = 6
 
+    rotated = False
     if is_vec_pdf:
         rects_sorted = sorted(pdf_vector_rects or [], key=lambda r: r["w"] * r["h"], reverse=True)
-        top_r = rects_sorted[0]
-        for cand in rects_sorted[1:]:
+        top_r, rotated = _select_plan_rect(
+            rects_sorted, length_mm, width_mm)
+        for cand in rects_sorted:
+            if cand is top_r:
+                continue
             if abs(cand["w"] - top_r["w"]) / max(top_r["w"], 1.0) <= 0.05:
                 front_r = cand
                 break
-        if front_r is not None and front_r["h"] > top_r["h"] * 1.15:
-            top_r, front_r = front_r, top_r
         img_tmp = cv2.imread(str(image_path), cv2.IMREAD_GRAYSCALE)
         img_h, img_w = img_tmp.shape[:2] if img_tmp is not None else (2000, 2000)
     else:
-        top_r, front_r, (img_w, img_h) = _find_clean_ortho_rects(image_path)
+        top_r, front_r, (img_w, img_h) = _find_clean_ortho_rects(
+            image_path, length_mm, width_mm)
+        rotated = bool(top_r and top_r.get("_rotated"))
 
     if top_r is None or top_r["w"] < 15.0 or top_r["h"] < 15.0:
         return {
@@ -395,15 +453,17 @@ def extract_plate_holes_and_views(
         vb["front"] = _rect_to_vb(front_r)
 
     # Independent X/Y scale calibration (handle 90° rotation cleanly)
-    sx_0 = length_mm / top_r["w"]
-    sy_0 = width_mm / top_r["h"]
+    sx_0 = (width_mm if rotated else length_mm) / top_r["w"]
+    sy_0 = (length_mm if rotated else width_mm) / top_r["h"]
     res_0 = abs(sx_0 - sy_0) / max(sx_0, sy_0, 1e-9)
     sx, sy, residual = sx_0, sy_0, res_0
     if not is_vec_pdf and residual > SCALE_RESIDUAL_MAX_REL:
         # Check if Top view stroke thickness (+/-1 px) accounts for tiny skew on low-res scans
-        if abs((length_mm / max(top_r["w"] - 1.0, 1.0)) - (width_mm / max(top_r["h"] - 1.0, 1.0))) / max(sx_0, sy_0) < res_0:
-            sx = length_mm / max(top_r["w"] - 1.0, 1.0)
-            sy = width_mm / max(top_r["h"] - 1.0, 1.0)
+        _lx = width_mm if rotated else length_mm
+        _ly = length_mm if rotated else width_mm
+        if abs((_lx / max(top_r["w"] - 1.0, 1.0)) - (_ly / max(top_r["h"] - 1.0, 1.0))) / max(sx_0, sy_0) < res_0:
+            sx = _lx / max(top_r["w"] - 1.0, 1.0)
+            sy = _ly / max(top_r["h"] - 1.0, 1.0)
             residual = abs(sx - sy) / max(sx, sy, 1e-9)
 
     calibrated = residual <= SCALE_RESIDUAL_MAX_REL
@@ -453,6 +513,8 @@ def extract_plate_holes_and_views(
     for c in feature_circs:
         hx = (float(c["cx"]) - cx_mid) * sx
         hy = (cy_mid - float(c["cy"])) * sy
+        if rotated:
+            hx, hy = hy, hx
         d_meas = float(c["diameter"]) * scale_avg
         # Round vector PDF coords tightly; raster to 0.05 mm precision
         d_use = round(expected_hole_diameter_mm, 3) if (expected_hole_diameter_mm and abs(d_meas - expected_hole_diameter_mm) <= max(0.15 if is_vec_pdf else 0.75, expected_hole_diameter_mm * 0.08)) else round(d_meas, 3)
@@ -471,7 +533,25 @@ def extract_plate_holes_and_views(
     # Concentric/duplicate circles already counted once above; a remaining
     # mismatch is genuine and is always reported, never suppressed.
     if expected_hole_count is not None and expected_hole_count > 0:
-        if len(measured) != expected_hole_count:
+        # Phase 31 hole-count reconciliation: a quantity callout
+        # counts holes of its diameter; bore/boss/seat circles at
+        # other diameters are distinct features, not extra holes.
+        # Count only centers carrying a concentric circle matching
+        # the callout diameter (when known).
+        _counted = measured
+        if expected_hole_diameter_mm:
+            _tol = max(0.35, expected_hole_diameter_mm * 0.08)
+            _matching = [
+                m for m in measured
+                if any(abs(d - expected_hole_diameter_mm) <= _tol
+                       for d in m.get("concentric_diameters_mm") or [])]
+            # Diameter-filtered count only reconciles an excess
+            # (bore/boss centers beyond the callout quantity).
+            # When total centers already equal the quantity, a
+            # raster diameter estimate must not invent a mismatch.
+            if _matching and len(measured) != expected_hole_count:
+                _counted = _matching
+        if len(_counted) != expected_hole_count:
             detail = ""
             if raw_circle_count != len(measured):
                 detail = (
@@ -479,7 +559,7 @@ def extract_plate_holes_and_views(
                     " concentric/duplicate circles counted once.)"
                 )
             issues.append(
-                f"Detected {len(measured)} hole(s) inside Top view, but callout specifies {expected_hole_count}×.{detail}"
+                f"Detected {len(_counted)} hole(s) inside Top view, but callout specifies {expected_hole_count}×.{detail}"
             )
 
     # Check if detected equal-diameter holes are symmetric when qty >= 2 (transparency label only)

@@ -373,6 +373,120 @@ def bridge_profile_gaps(
         if not added:
             break
 
+    # --- perpendicular corner closure (Phase 46) ----------------------
+    # A profile corner whose two edge stubs stop short (stroke break
+    # at the corner, extension-line trimming) leaves two leaves whose
+    # outward extensions intersect at exactly one point: the corner
+    # is determined by the two edge lines, not invented.  Close only
+    # when both leaves are substantial, near-perpendicular, each
+    # extension is a genuine but short gap, the corner is unique for
+    # both leaves, no endpoint already sits at the corner, and the
+    # extension stubs cross no existing segment.  Parallel, backward,
+    # long-extension, or ambiguous cases stay open.
+    corner_max = min(6.0, max(2.0, 0.03 * extent))
+
+    def _seg_cross(a, b, c, d):
+        def orient(p, q, r):
+            return ((q[0] - p[0]) * (r[1] - p[1])
+                    - (q[1] - p[1]) * (r[0] - p[0]))
+        o1, o2 = orient(a, b, c), orient(a, b, d)
+        o3, o4 = orient(c, d, a), orient(c, d, b)
+        return ((o1 > 1e-9) != (o2 > 1e-9)
+                and (o3 > 1e-9) != (o4 > 1e-9)
+                and abs(o1) > 1e-9 and abs(o2) > 1e-9
+                and abs(o3) > 1e-9 and abs(o4) > 1e-9)
+
+    for _ in range(4):
+        deg = {}
+        for i, (x1, y1, x2, y2) in enumerate(work):
+            deg.setdefault((round(x1, 3), round(y1, 3)), []).append(i)
+            deg.setdefault((round(x2, 3), round(y2, 3)), []).append(i)
+        leaves = [pt for pt, idxs in deg.items() if len(idxs) == 1]
+        info = {}
+        for pt in leaves:
+            si = deg[pt][0]
+            sg = work[si]
+            other = ((sg[2], sg[3])
+                     if (round(sg[0], 3), round(sg[1], 3)) == pt
+                     else (sg[0], sg[1]))
+            ln = math.hypot(pt[0] - other[0], pt[1] - other[1])
+            if ln > 0:
+                info[pt] = (si, ((pt[0] - other[0]) / ln,
+                                  (pt[1] - other[1]) / ln), ln)
+        cands = {}
+        for i, p in enumerate(leaves):
+            if p not in info:
+                continue
+            si, u, l1 = info[p]
+            for q in leaves[i + 1:]:
+                if q not in info:
+                    continue
+                sj, v, l2 = info[q]
+                # Axis-aligned leaves only: a rotated/random
+                # perpendicular pair is not profile-corner evidence.
+                def _axis_aligned(w):
+                    return min(abs(w[0]), abs(w[1])) <= 0.02
+                if si == sj or not _axis_aligned(u) \
+                        or not _axis_aligned(v) \
+                        or abs(u[0] * v[0] + u[1] * v[1]) > 0.02:
+                    continue
+                det = u[0] * (-v[1]) - u[1] * (-v[0])
+                if abs(det) < 1e-9:
+                    continue
+                dx, dy = q[0] - p[0], q[1] - p[1]
+                t = (dx * (-v[1]) - dy * (-v[0])) / det
+                s_ = (u[0] * dy - u[1] * dx) / det
+                if not (0.35 < t <= corner_max
+                        and 0.35 < s_ <= corner_max):
+                    continue
+                if l1 < max(3.0, 1.5 * t) or l2 < max(3.0, 1.5 * s_):
+                    continue
+                corner = (p[0] + t * u[0], p[1] + t * u[1])
+                if any(math.hypot(corner[0] - e[0],
+                                  corner[1] - e[1]) <= 0.5
+                       for e in deg):
+                    continue
+                stubs = [(p, corner), (q, corner)]
+                crossed = False
+                for a, b in stubs:
+                    for sg in work:
+                        c, d = (sg[0], sg[1]), (sg[2], sg[3])
+                        if a in (c, d):
+                            continue
+                        if _seg_cross(a, b, c, d):
+                            crossed = True
+                            break
+                    if crossed:
+                        break
+                if crossed:
+                    continue
+                cands.setdefault(p, []).append((t + s_, q, corner))
+                cands.setdefault(q, []).append((t + s_, p, corner))
+        added = False
+        used = set()
+        for p in leaves:
+            if p in used or p not in cands:
+                continue
+            opts = sorted(cands[p])
+            if len(opts) > 1 and opts[1][0] <= opts[0][0] + 0.5:
+                continue  # ambiguous corner for this leaf
+            _tot, q, corner = opts[0]
+            if q in used:
+                continue
+            qopts = sorted(cands.get(q) or [])
+            if not qopts or qopts[0][1] != p:
+                continue
+            if len(qopts) > 1 and qopts[1][0] <= qopts[0][0] + 0.5:
+                continue
+            work.append([p[0], p[1], corner[0], corner[1]])
+            work.append([q[0], q[1], corner[0], corner[1]])
+            used.add(p)
+            used.add(q)
+            counts["corner_closed"] = counts.get("corner_closed", 0) + 1
+            added = True
+        if not added:
+            break
+
     out = [(round(s[0], 3), round(s[1], 3), round(s[2], 3), round(s[3], 3))
            for s in work]
     return out, counts

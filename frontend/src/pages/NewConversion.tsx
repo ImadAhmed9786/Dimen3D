@@ -23,6 +23,7 @@ import type {
 import { DimensionTable } from '../components/DimensionTable';
 import { DimensionOverlayViewer } from '../components/DimensionOverlayViewer';
 import { MissingDimensionPanel } from '../components/MissingDimensionPanel';
+import { DepictionCandidatePanel } from '../components/DepictionCandidatePanel';
 import { ParameterPanel } from '../components/ParameterPanel';
 import { PdfBreakdownPanel } from '../components/PdfBreakdownPanel';
 import { StatusBadge } from '../components/StatusBadge';
@@ -197,6 +198,14 @@ export const NewConversion: React.FC = () => {
     }
   };
 
+  const evidenceGuard = conversion?.analysis?.evidence_guard;
+  const isPlaceholderPreview = Boolean(
+    conversion?.report?.preview_is_placeholder || conversion?.cad_result?.is_placeholder,
+  );
+  const showPlaceholderBanner = Boolean(evidenceGuard?.weak || isPlaceholderPreview);
+  const placeholderQuestion =
+    evidenceGuard?.question || conversion?.report?.placeholder_reason || null;
+
   return (
     <div className="p-6 lg:p-8 max-w-7xl mx-auto space-y-6">
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
@@ -364,6 +373,26 @@ export const NewConversion: React.FC = () => {
         </div>
       ) : (
         <div className="space-y-6">
+          {showPlaceholderBanner && (
+            <div className="p-4 rounded-lg bg-red-500/10 border-2 border-red-500/60 text-sm text-red-100 space-y-1.5" role="alert">
+              <div className="flex items-start gap-2 font-bold tracking-wide text-red-200">
+                <AlertTriangle className="w-5 h-5 shrink-0 mt-0.5 text-red-400" />
+                <span>UNVERIFIED PLACEHOLDER — not the part</span>
+              </div>
+              {placeholderQuestion && <p className="pl-7">{placeholderQuestion}</p>}
+              {evidenceGuard?.weak && evidenceGuard.reasons.length > 0 && (
+                <ul className="list-disc pl-12 text-xs text-red-200/90 space-y-0.5">
+                  {evidenceGuard.reasons.map((reason, i) => (
+                    <li key={i}>{reason}</li>
+                  ))}
+                </ul>
+              )}
+              <p className="pl-7 text-xs text-amber-200">
+                Any solid shown for this drawing is an unverified placeholder only. Answer the question above / confirm dimensions manually before building or exporting.
+              </p>
+            </div>
+          )}
+
           {/* Preview + Analysis summary */}
           <div className="grid lg:grid-cols-3 gap-6">
             <div className="lg:col-span-2 bg-surface border border-border rounded-lg overflow-hidden">
@@ -571,6 +600,7 @@ export const NewConversion: React.FC = () => {
                 <MissingDimensionPanel
                   conversionId={conversion.id}
                   spec={spec}
+                  evidenceGuard={conversion.analysis?.evidence_guard}
                   initialReport={conversion.analysis?.missing_dimension_report}
                   onApplySpec={setSpec}
                   onBuildWithSpec={async (nextSpec) => {
@@ -591,6 +621,17 @@ export const NewConversion: React.FC = () => {
                     api.getConversion(conversion.id).then((c) => {
                       setConversion(c);
                       setDimensions(c.dimensions || []);
+                    }).catch(() => {});
+                  }}
+                />
+                <DepictionCandidatePanel
+                  conversionId={conversion.id}
+                  candidates={conversion.analysis?.catalog_binding?.confirmable_candidates}
+                  onUpdated={() => {
+                    api.getConversion(conversion.id).then((c) => {
+                      setConversion(c);
+                      setDimensions(c.dimensions || []);
+                      if (c.parameters) setSpec(c.parameters);
                     }).catch(() => {});
                   }}
                 />

@@ -203,10 +203,11 @@ def _convert_dims_for_fdg(
             "original_value": ld["value_raw"],
             "original_unit": unit_used,
             "raw_text": str(ld["raw_text"]),
-            "source": "vector_dim_line",
+            "source": ld.get("source") or "vector_dim_line",
             "axis": ld["axis"],
             "view_type": ld.get("view_type"),
-            "confidence": 0.98,
+            "ordinate_position_mm": ld.get("ordinate_position_mm"),
+            "confidence": float(ld.get("confidence") or 0.98),
             "bbox": ld.get("bbox"),
             "callout_delta_mm": ld.get("callout_delta_mm"),
             "verified": False,
@@ -2741,6 +2742,51 @@ def _sanitize_step_evidence(node: Any, key: str = "") -> Any:
     return node
 
 
+def _cluster_points_mm(pts, eps: float = 1.6):
+    """Connected-component clusters of 2D points (thread depiction)."""
+    parent = list(range(len(pts)))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    grid: Dict[Tuple[int, int], List[int]] = {}
+    for i, (x, y) in enumerate(pts):
+        grid.setdefault((int(x // eps), int(y // eps)), []).append(i)
+    for i, (x, y) in enumerate(pts):
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for j in grid.get((int(x // eps) + dx,
+                                   int(y // eps) + dy), []):
+                    if j > i and math.hypot(pts[j][0] - x,
+                                            pts[j][1] - y) <= eps:
+                        a, b = find(i), find(j)
+                        if a != b:
+                            parent[a] = b
+    groups: Dict[int, List[Tuple[float, float]]] = {}
+    for i, p in enumerate(pts):
+        groups.setdefault(find(i), []).append(p)
+    return sorted(groups.values(), key=len, reverse=True)
+
+
+def hub_keyway_top_radius(bore_d: float, width: float, depth: float,
+                          convention: str) -> float:
+    """Keyway floor radius from axis under a depth convention.
+
+    ``chord``: depth measured from the bore surface at the slot
+    edge (floor = sqrt(r^2-(w/2)^2)+depth; T = bore+depth only
+    approximately).  ``centreline``: depth from the bore surface
+    on the slot centreline (floor = r+depth, T = bore+depth
+    exactly, T measured from the opposite bore surface).
+    """
+    r = bore_d / 2.0
+    if convention == "chord":
+        return math.sqrt(max(r * r - (width / 2.0) ** 2, 0.0)) + depth
+    return r + depth
+
+
 def _try_build_turned_adapter(
     views_by_type: Dict[str, Dict[str, Any]],
     parsed: Dict[str, Any],
@@ -3001,9 +3047,43 @@ def _try_build_turned_adapter(
                     vals.append(abs(s[1] + f * (s[3] - s[1])))
             return [v for v in vals if v > _min_wall_r]
 
+        # Phase 26: explicit diameters govern measured profile radii.
+        # End-view concentric circles and linear labels matching them
+        # (hub OD dimensioned as a height in elevation) are snap
+        # targets alongside diameter leaders, so micro-bands at one
+        # OD merge instead of fragmenting into depiction slices.
+        _snap_targets = list(label_dias) + list(conc_dias) + [
+            float(d["value_mm"]) for d in linear
+            if isinstance(d.get("value_mm"), (int, float))
+            and any(abs(float(d["value_mm"]) - c) <= max(0.35, c * 0.012)
+                    for c in conc_dias)]
+
+        def snap_dia_local(dia: float) -> float:
+            tol = max(0.35, dia * 0.012)
+            cands = [v for v in _snap_targets if abs(v - dia) <= tol]
+            if cands:
+                return round(min(cands, key=lambda v: abs(v - dia)), 3)
+            return round(dia, 3)
+
         # Through bore from the smallest concentric circle when the
-        # elevation carries no inner line for a slice.
-        bore_d = snap_dia(min(conc_dias))
+        # elevation carries no inner line for a slice. Phase 26: a
+        # bound radial diameter measured in the face view that is
+        # far below the smallest concentric circle is the bore the
+        # circle group missed (keyway/setscrew depiction breaks the
+        # bore circle); explicit dimension governs.
+        bore_d = snap_dia_local(min(conc_dias))
+        _bound_bore = None
+        for _b in bound:
+            if _b.get("kind") in ("diameter_dimension",
+                                  "dual_unit_dimension") \
+                    and isinstance(_b.get("value_mm"), (int, float)) \
+                    and _b.get("measure_kind") == "radial_diameter" \
+                    and str(_b.get("view_type") or "") == face_type \
+                    and 1.0 < float(_b["value_mm"]) < 0.8 * min(conc_dias):
+                _bound_bore = float(_b["value_mm"])
+                break
+        if _bound_bore is not None:
+            bore_d = round(_bound_bore, 3)
         bands: List[Dict[str, Any]] = []
         covered = 0.0
         for a0, a1 in zip(bounds_a, bounds_a[1:]):
@@ -3023,8 +3103,8 @@ def _try_build_turned_adapter(
             if r_out - r_in < 0.3:
                 r_in = bore_d / 2.0
             band: Dict[str, Any] = {"x0": round(a0, 3), "x1": round(a1, 3),
-                                    "r_out": round(snap_dia(2.0 * r_out) / 2.0, 3),
-                                    "r_in": round(snap_dia(2.0 * r_in) / 2.0, 3)}
+                                    "r_out": round(snap_dia_local(2.0 * r_out) / 2.0, 3),
+                                    "r_in": round(snap_dia_local(2.0 * r_in) / 2.0, 3)}
             # Taper ends (chamfer) from diagonal interpolation only:
             # horizontal lines of adjacent bands end exactly at the
             # boundary and must not contaminate the end radius.  A
@@ -3051,6 +3131,18 @@ def _try_build_turned_adapter(
                         band[f"r_in{key}"] = round(r_e, 3)
             if band["r_in"] >= band["r_out"] - 0.2:
                 band["r_in"] = round(min(bore_d / 2.0, band["r_out"] - 0.5), 3)
+            # Phase 26: with a bound bore far below the inner
+            # depiction line, a hairline wall (jaw/thread depiction
+            # at the OD) is not a bore wall: the bore is the bound
+            # diameter. A real counterbore step keeps its diameter
+            # only when its wall is substantial.
+            if _bound_bore is not None \
+                    and band["r_out"] - band["r_in"] < max(
+                        1.2, 0.04 * band["r_out"]) \
+                    and 2.0 * band["r_in"] > bore_d + 1.0:
+                band["r_in"] = round(bore_d / 2.0, 3)
+                band.pop("r_in0", None)
+                band.pop("r_in1", None)
             bands.append(band)
         if not bands or covered < 0.85 * axial_len:
             continue
@@ -3759,6 +3851,287 @@ def _try_build_turned_adapter(
                     f"({float(ang):g}°) has no taper geometry in the "
                     "elevation — confirm chamfer size and location "
                     "before VERIFIED.")
+        # Phase 27: hub keyway + radial setscrew modeling from
+        # depiction evidence (axis X: elevation radial = model Z,
+        # face horizontal = model Y).  Callout gives width/depth /
+        # thread size+count; position comes only from drawn
+        # geometry: keyway floor lines in the elevation (axial
+        # extent + side) corroborated by the face-view notch
+        # (width line at the floor radius), setscrew thread-
+        # depiction clusters (dense short strokes) in elevation
+        # (axial centre + side) and face view (angle).  Depth
+        # convention (chord vs centreline/T) is whichever the
+        # drawn floor radius matches; no match -> not modeled,
+        # the bound-callout blocker stays precise.  Nothing is
+        # placed by convention/guess.
+        hub_keyway_cuts: List[Dict[str, Any]] = []
+        radial_hole_cuts: List[Dict[str, Any]] = []
+        hub_features: List[Dict[str, Any]] = []
+        if axis == "X" and axial_horizontal and bore_d > 2.0:
+            _bore_r = bore_d / 2.0
+            # Profile segs are contour-simplified; thread/notch
+            # depiction strokes survive in the thin-stroke set.
+            _face_segs = _view_segs_mm(face_v, mm_per_pt) + \
+                _thin_segs_in_view(face_v, parsed, mm_per_pt)
+            _elev_thin = [
+                (s[0], s[1] - radial_extent / 2.0,
+                 s[2], s[3] - radial_extent / 2.0)
+                for s in _thin_segs_in_view(elev_v, parsed,
+                                            mm_per_pt)]
+            for _rec in bound:
+                if _rec.get("kind") != "keyway_callout":
+                    continue
+                _kw_w = _rec.get("width_mm") or _rec.get("value_mm")
+                _kw_d = _rec.get("depth_mm")
+                if not (isinstance(_kw_w, (int, float))
+                        and isinstance(_kw_d, (int, float))
+                        and 0.5 < float(_kw_w) < bore_d
+                        and 0.2 < float(_kw_d) < _bore_r):
+                    continue
+                _kw_w, _kw_d = float(_kw_w), float(_kw_d)
+                _tops = {conv: hub_keyway_top_radius(
+                    bore_d, _kw_w, _kw_d, conv)
+                    for conv in ("chord", "centreline")}
+                # Elevation floor lines at a candidate floor radius.
+                _floors = []
+                for _s in esegs:
+                    if abs(_s[1] - _s[3]) > 0.2:
+                        continue
+                    _len = abs(_s[2] - _s[0])
+                    if _len < max(8.0, 2.0 * _kw_w):
+                        continue
+                    for _conv, _top in _tops.items():
+                        if abs(abs(_s[1]) - _top) <= 0.45:
+                            _floors.append((
+                                _conv, _top, 1 if _s[1] > 0 else -1,
+                                min(_s[0], _s[2]), max(_s[0], _s[2])))
+                            break
+                # One convention must explain every floor line.
+                _convs = {f[0] for f in _floors}
+                if len(_convs) != 1:
+                    continue
+                _conv = _convs.pop()
+                _top = _tops[_conv]
+                # Face notch corroboration per side: a segment of
+                # length ~width whose midpoint sits at the floor
+                # radius on that side.
+                _notch_sides = set()
+                for _s in _face_segs:
+                    _len = math.hypot(_s[2] - _s[0], _s[3] - _s[1])
+                    if abs(_len - _kw_w) > 0.6:
+                        continue
+                    _mx = (_s[0] + _s[2]) / 2.0 - fcx
+                    _my = (_s[1] + _s[3]) / 2.0 - fcy
+                    if abs(abs(_my) - _top) <= 0.6 \
+                            and abs(_mx) <= _kw_w:
+                        _notch_sides.add(1 if _my > 0 else -1)
+                # Merge floor intervals per side; interval must lie
+                # in a hub band (bore wall present, OD above floor).
+                _intervals: Dict[int, List[List[float]]] = {}
+                for _c, _t, _side, _a0, _a1 in _floors:
+                    _intervals.setdefault(_side, []).append([_a0, _a1])
+                _cuts = []
+                _ok = bool(_intervals)
+                for _side, _ivs in _intervals.items():
+                    if _side not in _notch_sides:
+                        _ok = False
+                        break
+                    _ivs.sort()
+                    _merged = [_ivs[0]]
+                    for _iv in _ivs[1:]:
+                        if _iv[0] <= _merged[-1][1] + 0.5:
+                            _merged[-1][1] = max(_merged[-1][1], _iv[1])
+                        else:
+                            _merged.append(_iv)
+                    for _a0, _a1 in _merged:
+                        _mid = 0.5 * (_a0 + _a1)
+                        _band = next((b for b in bands
+                                      if b["x0"] - 0.3 <= _mid
+                                      <= b["x1"] + 0.3), None)
+                        if _band is None \
+                                or _band["r_in"] > _bore_r + 0.35 \
+                                or _band["r_out"] < _top + 1.0:
+                            _ok = False
+                            break
+                        # Snap ends to part ends / band boundaries.
+                        for _end in (0.0, axial_len):
+                            if abs(_a0 - _end) <= 1.2:
+                                _a0 = _end
+                            if abs(_a1 - _end) <= 1.2:
+                                _a1 = _end
+                        _cuts.append({
+                            "width_mm": round(_kw_w, 3),
+                            "depth_mm": round(_kw_d, 3),
+                            "depth_convention": _conv,
+                            "top_radius_mm": round(_top, 3),
+                            "bore_diameter_mm": round(bore_d, 3),
+                            "t_mm": round(_top + _bore_r, 3),
+                            "axial_lo_mm": round(max(0.0, _a0), 3),
+                            "axial_hi_mm": round(
+                                min(axial_len, _a1), 3),
+                            "angle_deg": 90.0 if _side > 0 else -90.0})
+                    if not _ok:
+                        break
+                if _ok and _cuts:
+                    hub_keyway_cuts.extend(_cuts)
+                    for _cut in _cuts:
+                        _ang = math.radians(_cut["angle_deg"])
+                        _rmid = (_bore_r + _top) / 2.0
+                        hub_features.append({
+                            "id": f"keyway_{len(hub_features) + 1}",
+                            "feature_type": "hub_keyway",
+                            "position_mm": [
+                                round(0.5 * (_cut["axial_lo_mm"]
+                                             + _cut["axial_hi_mm"])
+                                      - axial_len / 2.0, 3),
+                                round(_rmid * math.cos(_ang), 3),
+                                round(_rmid * math.sin(_ang), 3)],
+                            "orientation": [1.0, 0.0, 0.0],
+                            "source_view": elev_type,
+                            "explicit_or_inferred": "explicit",
+                            "params": dict(_cut),
+                            "note": (
+                                f"Hub keyway {_kw_w:g} wide x "
+                                f"{_kw_d:g} deep ({_conv} depth "
+                                f"convention, floor radius "
+                                f"{_top:g} mm, T={_top + _bore_r:g} "
+                                f"mm) over axial "
+                                f"{_cut['axial_lo_mm']:g}–"
+                                f"{_cut['axial_hi_mm']:g} mm at "
+                                f"{_cut['angle_deg']:g}°, from "
+                                "elevation floor line + face notch.")})
+            for _rec in bound:
+                if _rec.get("kind") != "setscrew_callout":
+                    continue
+                _ss_d = _rec.get("value_mm")
+                _ss_q = _rec.get("quantity")
+                if not (isinstance(_ss_d, (int, float))
+                        and 1.0 < float(_ss_d) < bore_d):
+                    continue
+                _ss_d = float(_ss_d)
+                _max_r = max(b["r_out"] for b in bands)
+                # Elevation thread-depiction clusters.
+                _pts = []
+                for _s in _elev_thin:
+                    if math.hypot(_s[2] - _s[0],
+                                  _s[3] - _s[1]) >= 2.5:
+                        continue
+                    _mx = (_s[0] + _s[2]) / 2.0
+                    _my = (_s[1] + _s[3]) / 2.0
+                    if 0.0 <= _mx <= axial_len \
+                            and _bore_r - 2.0 < abs(_my) < _max_r + 1.0:
+                        _pts.append((_mx, _my))
+                _elev_clusters = []
+                for _g in _cluster_points_mm(_pts):
+                    if len(_g) < 40:
+                        continue
+                    _xs = [p[0] for p in _g]
+                    _ys = [p[1] for p in _g]
+                    _w = max(_xs) - min(_xs)
+                    if not (0.5 * _ss_d <= _w <= 1.8 * _ss_d):
+                        continue
+                    if max(_ys) - min(_ys) < 0.5 * (_max_r - _bore_r):
+                        continue
+                    if min(_ys) < 0 < max(_ys):
+                        continue
+                    _elev_clusters.append({
+                        "axial_mm": round(
+                            0.5 * (min(_xs) + max(_xs)), 3),
+                        "side": 1 if min(_ys) > 0 else -1,
+                        "count": len(_g)})
+                # Face thread-depiction clusters (wall annulus).
+                _fpts = []
+                for _s in _face_segs:
+                    if math.hypot(_s[2] - _s[0],
+                                  _s[3] - _s[1]) >= 2.5:
+                        continue
+                    _mx = (_s[0] + _s[2]) / 2.0 - fcx
+                    _my = (_s[1] + _s[3]) / 2.0 - fcy
+                    if _bore_r + 1.0 < math.hypot(_mx, _my) \
+                            < _max_r + 1.0:
+                        _fpts.append((_mx, _my))
+                _face_angles = []
+                for _g in _cluster_points_mm(_fpts):
+                    if len(_g) < 40:
+                        continue
+                    _xs = [p[0] for p in _g]
+                    _ys = [p[1] for p in _g]
+                    _cx = 0.5 * (min(_xs) + max(_xs))
+                    _cy = 0.5 * (min(_ys) + max(_ys))
+                    if math.hypot(_cx, _cy) < _bore_r:
+                        continue
+                    _ang = math.degrees(math.atan2(_cy, _cx))
+                    # Snap to 15° grid only within half a step.
+                    _snap = round(_ang / 15.0) * 15.0
+                    if abs(_snap - _ang) <= 7.5:
+                        _ang = _snap
+                    _face_angles.append(round(_ang, 3))
+                _qty = int(_ss_q) if isinstance(_ss_q, int) \
+                    and _ss_q > 0 else None
+                if _qty is None or len(_elev_clusters) != _qty \
+                        or len(_face_angles) != _qty:
+                    continue
+                # Pair by vertical side; each angle used once.
+                _used = set()
+                _ss_cuts = []
+                for _cl in sorted(_elev_clusters,
+                                  key=lambda c: c["axial_mm"]):
+                    _cand = [a for a in _face_angles
+                             if a not in _used
+                             and (math.sin(math.radians(a)) > 0.5)
+                             == (_cl["side"] > 0)
+                             and abs(math.sin(math.radians(a))) > 0.5]
+                    if len(_cand) != 1:
+                        _ss_cuts = []
+                        break
+                    _used.add(_cand[0])
+                    _band = next((b for b in bands
+                                  if b["x0"] - 0.3 <= _cl["axial_mm"]
+                                  <= b["x1"] + 0.3), None)
+                    if _band is None \
+                            or _band["r_in"] > _bore_r + 0.35:
+                        _ss_cuts = []
+                        break
+                    _ss_cuts.append({
+                        "diameter_mm": round(_ss_d, 3),
+                        "axial_mm": _cl["axial_mm"],
+                        "angle_deg": _cand[0],
+                        "bore_diameter_mm": round(bore_d, 3),
+                        "outer_radius_mm": round(
+                            _band["r_out"], 3),
+                        "kind": "setscrew"})
+                if len(_ss_cuts) == _qty:
+                    radial_hole_cuts.extend(_ss_cuts)
+                    for _cut in _ss_cuts:
+                        _ang = math.radians(_cut["angle_deg"])
+                        hub_features.append({
+                            "id": f"setscrew_{sum(1 for f in hub_features if f['feature_type'] == 'setscrew_hole') + 1}",
+                            "feature_type": "setscrew_hole",
+                            "position_mm": [
+                                round(_cut["axial_mm"]
+                                      - axial_len / 2.0, 3),
+                                0.0, 0.0],
+                            "orientation": [
+                                0.0, round(math.cos(_ang), 4),
+                                round(math.sin(_ang), 4)],
+                            "source_view": elev_type,
+                            "explicit_or_inferred": "explicit",
+                            "params": {
+                                "diameter_mm": _cut["diameter_mm"],
+                                "axial_mm": _cut["axial_mm"],
+                                "angle_deg": _cut["angle_deg"],
+                                "depth_mm": round(
+                                    _cut["outer_radius_mm"]
+                                    - _bore_r, 3)},
+                            "note": (
+                                f"Setscrew radial hole "
+                                f"Ø{_ss_d:g} mm (thread major; "
+                                "thread form not modeled) at axial "
+                                f"{_cut['axial_mm']:g} mm, "
+                                f"{_cut['angle_deg']:g}°, through "
+                                "hub wall to bore, from thread-"
+                                "depiction clusters in elevation + "
+                                "face views.")})
         # Build spec: revolve bands + optional flange profile boss +
         # bolt-hole cuts through the flange band.
         orient = [1.0, 0.0, 0.0] if axis == "X" else [0.0, 0.0, 1.0]
@@ -3824,6 +4197,44 @@ def _try_build_turned_adapter(
                 "position_mm": [0.0, 0.0, 0.0], "orientation": orient,
                 "source_view": elev_type, "explicit_or_inferred": "explicit",
                 "params": _step_params})
+        # Phase 26: contiguous bands at one OD are one physical
+        # cylinder; depiction slices (jaw/thread inner lines) must
+        # not fragment it into step features whose individual
+        # lengths no solid face can match. Merge same-OD contiguous
+        # step features (revolve segments keep the inner profile).
+        _merged_steps: List[Dict[str, Any]] = []
+        for _f in features_meta:
+            _pr = _f.get("params") or {}
+            if (_merged_steps
+                    and _f.get("feature_type") == "stepped_segment"
+                    and _merged_steps[-1].get("feature_type")
+                    == "stepped_segment"
+                    and isinstance(_pr.get("outer_diameter_mm"),
+                                   (int, float))
+                    and abs(float(_pr["outer_diameter_mm"])
+                            - float((_merged_steps[-1].get("params")
+                                     or {}).get(
+                                         "outer_diameter_mm") or -1))
+                    <= 0.12
+                    and abs(float(_pr.get("axial_start_mm") or 0)
+                            - float((_merged_steps[-1].get("params")
+                                     or {}).get("axial_end_mm") or 0))
+                    <= 0.25):
+                _mp = _merged_steps[-1]["params"]
+                _mp["axial_end_mm"] = _pr.get("axial_end_mm")
+                _mp["length_mm"] = round(
+                    float(_mp["axial_end_mm"])
+                    - float(_mp["axial_start_mm"]), 3)
+                _mp["axial_length_mm"] = _mp["length_mm"]
+                _ins = [float(v) for v in (
+                    _mp.get("inner_diameter_mm"),
+                    _pr.get("inner_diameter_mm"))
+                    if isinstance(v, (int, float))]
+                if _ins:
+                    _mp["inner_diameter_mm"] = round(min(_ins), 3)
+                continue
+            _merged_steps.append(_f)
+        features_meta = _merged_steps
         # Tapered (bushing) bore: inner radius varies strongly over
         # most of the axial length.  It is modeled as the conical
         # section profile, but it is not a cylindrical bore at the
@@ -3883,6 +4294,7 @@ def _try_build_turned_adapter(
         features_meta.extend(thread_features)
         features_meta.extend(chamfer_features)
         features_meta.extend(hex_features)
+        features_meta.extend(hub_features)
 
         def plane_at(a_pos: float) -> Dict[str, Any]:
             c = round(a_pos - axial_len / 2.0, 3)
@@ -4149,6 +4561,10 @@ def _try_build_turned_adapter(
                         "feature of this view")} if spurious_dias else {}),
                 **({"thread_unmodeled_questions": thread_questions}
                    if thread_questions else {}),
+                **({"hub_keyway_cuts": hub_keyway_cuts}
+                   if hub_keyway_cuts else {}),
+                **({"radial_hole_cuts": radial_hole_cuts}
+                   if radial_hole_cuts else {}),
                 **({"hex_prisms": [{
                     "kind": m["kind"],
                     "across_flats_mm": m["flats"],
@@ -6288,6 +6704,57 @@ def _counterbore_depth_evidence(
         depth = depths[0][0]
         if 0.5 < depth < thickness - 0.3:
             return round(depth, 3), f"counterbore depth callout '{depths[0][1]}'"
+    # Phase 29 glyph-split counterbore leader: the counterbore/depth
+    # symbols are drawn strokes, leaving two bare decimals on one
+    # baseline under the hole leader ("0.81  0.63" = counterbore
+    # diameter + depth). Evidence is strict: first value matches
+    # the measured concentric counterbore diameter in sheet units,
+    # second is a plausible depth inside the thickness, the pair
+    # sits beside a diameter leader for the through hole, and the
+    # pair is unique. Anything weaker keeps blocking.
+    _per_unit = 25.4 if str(parsed.get("unit_used") or "mm") == "in" else 1.0
+    _bare = []
+    for rec in parsed.get("remaining_callouts") or []:
+        if not isinstance(rec, dict):
+            continue
+        _txt = str(rec.get("text") or "").strip()
+        if _re_cb.fullmatch(r"\d+(?:\.\d+)?|\.\d+", _txt) \
+                and rec.get("bbox"):
+            _bare.append((float(_txt), _txt, rec["bbox"]))
+    _leaders = [lc for lc in parsed.get("leader_callouts") or []
+                if lc.get("kind") == "diameter"
+                and abs(float(lc.get("value_mm") or 0) - dias[0]) <= 0.25
+                and lc.get("bbox")]
+    _pairs = []
+    for _v1, _t1, _b1 in _bare:
+        if abs(_v1 * _per_unit - cb_dia) > 0.2:
+            continue
+        for _v2, _t2, _b2 in _bare:
+            if _b2 is _b1:
+                continue
+            _cy1, _cy2 = 0.5 * (_b1[1] + _b1[3]), 0.5 * (_b2[1] + _b2[3])
+            _h = max(_b1[3] - _b1[1], 1.0)
+            if abs(_cy1 - _cy2) > max(4.0, 0.6 * _h):
+                continue
+            if not (0 <= _b2[0] - _b1[2] <= 90.0):
+                continue
+            _depth = _v2 * _per_unit
+            if not (0.5 < _depth < thickness - 0.3):
+                continue
+            _near_leader = any(
+                abs(0.5 * (lc["bbox"][1] + lc["bbox"][3]) - _cy1)
+                <= 3.0 * _h + 12.0
+                and lc["bbox"][0] - 90.0 <= _b1[0] <= lc["bbox"][2] + 90.0
+                for lc in _leaders)
+            if _near_leader:
+                _pairs.append((round(_depth, 3), _t1, _t2))
+    _uniq_pairs = {d for d, _a, _b in _pairs}
+    if len(_uniq_pairs) == 1:
+        _depth, _t1, _t2 = _pairs[0]
+        return _depth, (
+            f"glyph-split counterbore leader '{_t1} {_t2}' "
+            f"(diameter matches concentric \u00d8{cb_dia:g} mm; "
+            f"depth {_depth:g} mm beside through-hole leader)")
     return None
 
 
@@ -17224,11 +17691,145 @@ def _reconcile_bound_callouts(
                 if _hits:
                     matched, delta = min(_hits)[1], round(min(_hits)[0], 4)
                     e["note"] = f"Stock thickness {_sv:g} mm modeled."
+        elif kind == "taper_callout":
+            # Consumed only by a modeled tapered feature whose
+            # diameter rate matches within 0.5% (printed rounding).
+            _rate = e.get("taper_rate")
+            for _f in features_meta or []:
+                _p = _f.get("params") or {}
+                _fr = _p.get("taper_rate")
+                if isinstance(_rate, (int, float)) \
+                        and isinstance(_fr, (int, float)) \
+                        and abs(float(_fr) - float(_rate)) \
+                        <= max(0.0005, 0.005 * float(_rate)):
+                    matched = f"feature:{_f.get('id')}.taper_rate"
+                    delta = round(abs(float(_fr) - float(_rate)), 6)
+                    e["note"] = (
+                        f"Taper rate {float(_rate):.5f} mm/mm "
+                        f"modeled on {_f.get('id')} "
+                        f"(Ø{float(_p.get('diameter_start_mm') or 0):g}"
+                        f"→Ø{float(_p.get('diameter_end_mm') or 0):g} "
+                        "mm).")
+                    break
         elif kind == "angle_callout" and e.get("value_deg") is not None:
             for av, label in angs:
                 if abs(av - float(e["value_deg"])) <= 0.5:
                     matched, delta = label, round(abs(av - float(e["value_deg"])), 3)
                     break
+        elif kind in ("pattern_callout", "pcd_dimension",
+                      "chamfer_callout", "fit_fragment"):
+            # Phase 21: kind-specific consumption. A pattern/PCD/
+            # chamfer value matching some modeled extent by
+            # coincidence is NOT consumption; only the modeled
+            # feature itself (bolt pattern count+PCD, holes on a
+            # common circle, modeled chamfer size) consumes it.
+            # A fit fragment (no nominal) never consumes here.
+            _bps = []
+            if spec is not None:
+                _bps = list((spec.feature_graph or {}).get(
+                    "bolt_patterns") or [])
+            _holes_xy = [(float(h.x), float(h.y), float(h.diameter))
+                         for h in (spec.holes or [])] if spec else []
+
+            def _circle_pcd():
+                if len(_holes_xy) < 3:
+                    return None
+                cx = sum(h[0] for h in _holes_xy) / len(_holes_xy)
+                cy = sum(h[1] for h in _holes_xy) / len(_holes_xy)
+                radii = [math.hypot(h[0] - cx, h[1] - cy)
+                         for h in _holes_xy]
+                if max(radii) - min(radii) <= _BOUND_TOL_MM \
+                        and radii[0] > 0.1:
+                    return 2.0 * sum(radii) / len(radii)
+                return None
+
+            _circ = _circle_pcd()
+            if kind == "chamfer_callout":
+                _target = e.get("value_mm")
+                if isinstance(_target, (int, float)):
+                    for mv, label in vals:
+                        if "chamfer" in label and abs(
+                                mv - float(_target)) <= _BOUND_TOL_MM:
+                            matched, delta = label, round(
+                                abs(mv - float(_target)), 4)
+                            e["note"] = (
+                                f"Chamfer leg {float(_target):g} mm "
+                                f"modeled ({label}); edge location "
+                                f"from builder evidence.")
+                            break
+            elif kind == "pcd_dimension":
+                _target = e.get("value_mm")
+                if isinstance(_target, (int, float)):
+                    for bp in _bps:
+                        if isinstance(bp.get("pcd_mm"), (int, float)) \
+                                and abs(float(bp["pcd_mm"])
+                                        - float(_target)) \
+                                <= _BOUND_TOL_MM:
+                            matched = "bolt_pattern.pcd"
+                            delta = round(abs(float(bp["pcd_mm"])
+                                              - float(_target)), 4)
+                            e["note"] = (
+                                f"Pitch circle Ø{float(_target):g} mm "
+                                f"modeled as bolt pattern "
+                                f"({bp.get('count')} holes).")
+                            break
+                    if matched is None and _circ is not None and abs(
+                            _circ - float(_target)) <= _BOUND_TOL_MM:
+                        matched = "holes_on_pitch_circle"
+                        delta = round(abs(_circ - float(_target)), 4)
+                        e["note"] = (
+                            f"{len(_holes_xy)} modeled holes lie on "
+                            f"Ø{_circ:g} mm pitch circle.")
+            elif kind == "pattern_callout":
+                _qty = e.get("quantity")
+                _pcd = e.get("pcd_mm")
+                _pval = e.get("pattern_value_mm")
+                _hole_d = e.get("hole_diameter_mm")
+                for bp in _bps:
+                    if _qty and int(bp.get("count") or 0) != int(_qty):
+                        continue
+                    if isinstance(_pcd, (int, float)) and not (
+                            isinstance(bp.get("pcd_mm"), (int, float))
+                            and abs(float(bp["pcd_mm"]) - float(_pcd))
+                            <= _BOUND_TOL_MM):
+                        continue
+                    if isinstance(_hole_d, (int, float)) and not (
+                            isinstance(bp.get("hole_diameter_mm"),
+                                       (int, float))
+                            and abs(float(bp["hole_diameter_mm"])
+                                    - float(_hole_d))
+                            <= _BOUND_TOL_MM):
+                        continue
+                    if isinstance(_pval, (int, float)) and not any(
+                            isinstance(bp.get(k), (int, float))
+                            and abs(float(bp[k]) - float(_pval))
+                            <= _BOUND_TOL_MM
+                            for k in ("pcd_mm", "hole_diameter_mm")):
+                        continue
+                    matched = "bolt_pattern"
+                    delta = 0.0
+                    e["note"] = (
+                        f"Pattern modeled as bolt pattern "
+                        f"({bp.get('count')}x Ø"
+                        f"{float(bp.get('hole_diameter_mm') or 0):g} "
+                        f"on Ø{float(bp.get('pcd_mm') or 0):g} PCD).")
+                    break
+                if matched is None and _circ is not None and (
+                        not _qty or len(_holes_xy) == int(_qty)) and (
+                        not isinstance(_pcd, (int, float))
+                        or abs(_circ - float(_pcd)) <= _BOUND_TOL_MM) \
+                        and (not isinstance(_pval, (int, float))
+                             or abs(_circ - float(_pval))
+                             <= _BOUND_TOL_MM
+                             or any(abs(h[2] - float(_pval))
+                                    <= _BOUND_TOL_MM
+                                    for h in _holes_xy)):
+                    matched = "holes_on_pitch_circle"
+                    delta = 0.0
+                    e["note"] = (
+                        f"{len(_holes_xy)} modeled holes lie equally "
+                        f"on Ø{_circ:g} mm pitch circle.")
+            # fit_fragment: matched stays None (precise blocker).
         elif isinstance(e.get("value_mm"), (int, float)):
             target = float(e["value_mm"])
             lo = e.get("limit_min")
@@ -17280,6 +17881,16 @@ def _reconcile_bound_callouts(
                 # depth only by a modeled counterbore/blind depth.
                 if kind == "hex_callout" and "hex" not in label:
                     continue
+                # Phase 26: keyway/setscrew/groove callouts are
+                # consumed only by a modeled feature of the same
+                # kind, never by a coincidental segment length /
+                # envelope value (a setscrew matched to an axial
+                # length is silently-wrong consumption).
+                _kind_word = {"keyway_callout": "keyway",
+                              "setscrew_callout": "setscrew",
+                              "groove_callout": "groove"}.get(kind)
+                if _kind_word and _kind_word not in label.lower():
+                    continue
                 if kind == "depth_callout" and (not any(
                         w in label for w in ("counterbore", "blind"))
                         or label.startswith("operation:")):
@@ -17296,9 +17907,106 @@ def _reconcile_bound_callouts(
                     best = (d, label)
             if best is not None:
                 matched, delta = best[1], round(best[0], 4)
+                # Phase 27: a keyway callout (width x depth) is
+                # consumed only by a modeled hub keyway matching
+                # BOTH width and depth; a setscrew callout only
+                # when that many modeled setscrew holes match the
+                # thread major diameter.  Width/diameter alone is
+                # not consumption.
+                if kind == "keyway_callout":
+                    _kw_feats = [
+                        f for f in features_meta or []
+                        if str(f.get("feature_type") or "")
+                        == "hub_keyway"
+                        and isinstance((f.get("params") or {}).get(
+                            "width_mm"), (int, float))
+                        and abs(float(f["params"]["width_mm"])
+                                - target) <= _BOUND_TOL_MM
+                        and (not isinstance(e.get("depth_mm"),
+                                            (int, float))
+                             or (isinstance((f.get("params") or {})
+                                            .get("depth_mm"),
+                                            (int, float))
+                                 and abs(float(f["params"]
+                                               ["depth_mm"])
+                                         - float(e["depth_mm"]))
+                                 <= _BOUND_TOL_MM))]
+                    if not _kw_feats:
+                        matched = None
+                    else:
+                        _p = _kw_feats[0]["params"]
+                        e["note"] = (
+                            f"Hub keyway {float(_p['width_mm']):g} x "
+                            f"{float(_p.get('depth_mm') or 0):g} mm "
+                            f"modeled ({len(_kw_feats)} extent(s), "
+                            f"{_p.get('depth_convention', '')} depth "
+                            f"convention, T="
+                            f"{float(_p.get('t_mm') or 0):g} mm).")
+                if kind == "setscrew_callout":
+                    _ss_feats = [
+                        f for f in features_meta or []
+                        if str(f.get("feature_type") or "")
+                        == "setscrew_hole"
+                        and isinstance((f.get("params") or {}).get(
+                            "diameter_mm"), (int, float))
+                        and abs(float(f["params"]["diameter_mm"])
+                                - target) <= _BOUND_TOL_MM]
+                    _qty_ss = e.get("quantity")
+                    if not _ss_feats or (
+                            isinstance(_qty_ss, int) and _qty_ss > 0
+                            and len(_ss_feats) != _qty_ss):
+                        matched = None
+                        if isinstance(_qty_ss, int) and _qty_ss > 0:
+                            e["quantity_mismatch"] = {
+                                "required": _qty_ss,
+                                "modeled": len(_ss_feats)}
+                    else:
+                        e["note"] = (
+                            f"{len(_ss_feats)} setscrew radial "
+                            f"hole(s) Ø{target:g} mm modeled "
+                            "(thread major; thread form not "
+                            "modeled) at depiction-evidenced "
+                            "axial/angular positions.")
+                # Phase 27: quantity Ø leader consumed by modeled
+                # corner arcs (diameter = 2x corner radius, count
+                # >= quantity), never by holes of another size.
+                if kind in ("diameter_dimension", "hole_callout") \
+                        and isinstance(e.get("quantity"), int) \
+                        and e["quantity"] >= 2:
+                    _arc_feats = [
+                        f for f in features_meta or []
+                        if str(f.get("feature_type") or "")
+                        == "corner_arc"
+                        and isinstance((f.get("params") or {}).get(
+                            "diameter_mm"), (int, float))
+                        and abs(float(f["params"]["diameter_mm"])
+                                - target) <= _BOUND_TOL_MM
+                        and int((f.get("params") or {}).get(
+                            "count") or 0) >= e["quantity"]]
+                    if _arc_feats:
+                        matched = (f"feature:{_arc_feats[0]['id']}"
+                                   ".corner_arc_diameter")
+                        delta = 0.0
+                        e["note"] = (
+                            f"{e['quantity']}x Ø{target:g} mm "
+                            f"corner arcs R{target / 2:g} mm "
+                            "modeled (profile corners, not holes).")
+                    elif kind == "diameter_dimension":
+                        # Quantity Ø leader with neither that many
+                        # holes nor corner arcs: diameter value
+                        # alone is not consumption.
+                        _n_holes = sum(
+                            1 for d in hole_dias
+                            if abs(d - target) <= _BOUND_TOL_MM)
+                        if _n_holes < e["quantity"]:
+                            matched = None
+                            e["quantity_mismatch"] = {
+                                "required": e["quantity"],
+                                "modeled": _n_holes}
                 qty = e.get("quantity")
                 if kind in ("hole_callout", "quantity_dimension") \
                         and isinstance(qty, int) and qty > 1 \
+                        and "corner_arc" not in matched \
                         and any(w in matched for w in ("hole", "diameter")):
                     n_modeled = max(
                         sum(1 for d in hole_dias if abs(d - target) <= _BOUND_TOL_MM),
@@ -17560,14 +18268,55 @@ def _bind_unarrowed_dimensions(
         return None
     unit = str(parsed.get("unit_used") or "mm")
     per_unit = 25.4 if unit == "in" else 1.0
+    # Phase 22: sheet furniture never binds as a dimension.  Tokens
+    # the classifier proved non-geometric (frame zone grid, title
+    # block), frame-grid labels detected spatially on the sheet
+    # words, and ordinate-chain positions (already bound as datum
+    # positions, not circle/extent guesses) are excluded by
+    # text+bbox identity.
+    def _same_token(txt, bbox, other_text, other_bbox):
+        if str(txt).strip() != str(other_text or "").strip():
+            return False
+        if not bbox or not other_bbox:
+            return True
+        try:
+            return (abs(float(bbox[0]) - float(other_bbox[0])) <= 3.0
+                    and abs(float(bbox[1]) - float(other_bbox[1])) <= 3.0)
+        except (TypeError, ValueError, IndexError):
+            return False
+
+    _excluded_tokens = [
+        (e.get("text"), e.get("bbox"))
+        for e in classified.get("non_geometric_callouts") or []]
+    try:
+        from app.services.geometry_assignment import frame_grid_indexes
+        _words = sheet.get("words") or []
+        for _i in frame_grid_indexes(_words):
+            _w = _words[_i]
+            _excluded_tokens.append(
+                (str(_w[4]).strip(),
+                 [float(_w[0]), float(_w[1]), float(_w[2]),
+                  float(_w[3])]))
+    except Exception:
+        pass
+    _excluded_tokens += [
+        (ld.get("raw_text"), ld.get("bbox"))
+        for ld in parsed.get("linear_dims") or []
+        if ld.get("source") == "ordinate_dimension"]
     tokens: List[Dict[str, Any]] = []
     for c in parsed.get("remaining_callouts") or []:
         txt = str(c.get("text") if isinstance(c, dict) else c).strip()
         m = _BARE_NUM.match(txt)
         if m and float(m.group(1)) > 0:
+            _bbox = c.get("bbox") if isinstance(c, dict) else None
+            if any(_same_token(txt, _bbox, t, b)
+                   for t, b in _excluded_tokens):
+                continue
             tokens.append({"text": txt, "value_mm": float(m.group(1)) * per_unit,
-                           "bbox": c.get("bbox") if isinstance(c, dict) else None})
+                           "bbox": _bbox})
     for b in bound:
+        if b.get("kind") == "ordinate_dimension":
+            continue  # datum position, not an unarrowed extent guess
         if isinstance(b.get("value_mm"), (int, float)) and float(b["value_mm"]) > 0:
             tokens.append({"text": str(b.get("text") or ""), "value_mm": float(b["value_mm"]),
                            "bbox": b.get("bbox"), "already_bound": True})
@@ -17599,20 +18348,43 @@ def _bind_unarrowed_dimensions(
     if not measures:
         return None
 
+    # Phase 29 dense-sheet speed: identical pt measures are
+    # interchangeable for matching (first provenance wins, as
+    # before); match_at bisects sorted pts instead of scanning
+    # every measure per token. Candidate scales are deduped, and
+    # on dense sheets (tokens x measures huge: catalog tables)
+    # candidate scales must anchor on a circle diameter / view
+    # extent -- level spacings still count as matches, but a scale
+    # corroborated only by table-grid spacings is not calibration
+    # evidence. Safe direction: may refuse, never silently wrong.
+    _seen_pt: Dict[Tuple[float, bool], Dict[str, Any]] = {}
+    for ms in measures:
+        _seen_pt.setdefault(
+            (round(float(ms["pt"]), 3),
+             ms["kind"] == "level_spacing"), ms)
+    measures = list(_seen_pt.values())
+    import bisect as _bisect
+    _sorted = sorted(
+        (ms for ms in measures
+         if not (existing_scale and ms["kind"] == "level_spacing")),
+        key=lambda ms: ms["pt"])
+    _sorted_pts = [ms["pt"] for ms in _sorted]
+
     def match_at(scale: float) -> List[Tuple[Dict[str, Any], Dict[str, Any], float]]:
         out = []
         for t in tokens:
+            if scale <= 0:
+                continue
+            target = t["value_mm"] / scale
+            i = _bisect.bisect_left(_sorted_pts, target)
             best = None
-            for ms in measures:
-                # At an already-calibrated scale a lone token matching
-                # some level spacing is weak evidence (weights, counts);
-                # only circle diameters / view extents bind then.
-                if existing_scale and ms["kind"] == "level_spacing":
-                    continue
-                pred = ms["pt"] * scale
-                rel = abs(pred - t["value_mm"]) / max(t["value_mm"], 1e-9)
-                if rel <= 0.005 and (best is None or rel < best[2]):
-                    best = (t, ms, rel)
+            for j in (i - 1, i):
+                if 0 <= j < len(_sorted):
+                    ms = _sorted[j]
+                    rel = abs(ms["pt"] * scale - t["value_mm"]) / \
+                        max(t["value_mm"], 1e-9)
+                    if rel <= 0.005 and (best is None or rel < best[2]):
+                        best = (t, ms, rel)
             if best:
                 out.append(best)
         return out
@@ -17621,11 +18393,20 @@ def _bind_unarrowed_dimensions(
     best_scale = existing_scale or 0.0
     if existing_scale:
         best_matches = match_at(existing_scale)
+    _anchors = measures
+    if len(tokens) * len(measures) > 2_000_000:
+        _anchors = [ms for ms in measures
+                    if ms["kind"] != "level_spacing"] or measures
+    _seen_scales = set()
     for t in ([] if existing_scale else tokens):
-        for ms in measures:
+        for ms in _anchors:
             if ms["pt"] <= 0:
                 continue
             scale = t["value_mm"] / ms["pt"]
+            _key = round(scale, 9)
+            if _key in _seen_scales:
+                continue
+            _seen_scales.add(_key)
             matches = match_at(scale)
             score = (len(matches), -sum(m[2] for m in matches))
             if score > (len(best_matches), -sum(m[2] for m in best_matches)):
@@ -17998,6 +18779,39 @@ def _resolve_identical_step_ambiguities(fdg: Dict[str, Any]) -> None:
                     f"Diameter {float(value):g} mm callout matches "
                     f"feature '{fid}' exactly — resolved, not ambiguous.")
                 continue
+        # Tied identical steps, callout diameter != step diameter:
+        # the tie is not missing information about which step --
+        # the callout dimensions a groove/feature on those steps
+        # that is not modeled.  Keep it unassigned (blocking) with
+        # that precise note instead of a false step ambiguity.
+        if isinstance(value, (int, float)) and dim.get("role") in (
+                "diameter", "outer_diameter") and len(tied_ids) >= 2:
+            _tied_dias = []
+            for fid in tied_ids:
+                feat = features.get(fid) or {}
+                if str(feat.get("feature_type") or "") not in (
+                        "stepped_segment", "boss"):
+                    _tied_dias = []
+                    break
+                _d = (feat.get("params") or {}).get(
+                    "outer_diameter_mm")
+                if not isinstance(_d, (int, float)):
+                    _tied_dias = []
+                    break
+                _tied_dias.append(float(_d))
+            if _tied_dias and max(_tied_dias) - min(_tied_dias) <= 0.1 \
+                    and abs(_tied_dias[0] - float(value)) > 0.1:
+                dim["note"] = (
+                    f"Unassigned — Ø{float(value):g} mm is not the "
+                    f"diameter of the identical Ø{_tied_dias[0]:g} "
+                    f"mm steps it ties between; it dimensions an "
+                    f"unmodeled groove/feature on those steps.")
+                kept_unassigned.append(dim)
+                resolved.append(
+                    f"Diameter {float(value):g} mm callout ties "
+                    f"identical Ø{_tied_dias[0]:g} mm steps — "
+                    f"unmodeled groove/feature, not ambiguous.")
+                continue
         identical = (
             len(identical_ids) >= 2
             and scores and min(scores) <= MATCH_SCORE_THRESHOLD
@@ -18345,6 +19159,141 @@ def _is_raster_variant_bound_echo(
         return True
     return False
 
+def _apply_ordinate_chains(sheet, parsed, classified, bound_callouts):
+    """Phase 22: ordinate datum chains -> bound position dimensions.
+
+    A row/column of bare labels including a 0 datum whose label
+    coordinate is affine in value (geometry_assignment) is an
+    ordinate dimension set: each label is a position from the
+    datum, bound to the datum chain -- not an unclassified bare
+    number and not an unarrowed circle/extent guess.  Positions
+    enter parsed linear_dims (source ordinate_dimension, flagged
+    ordinate_position_mm so builders/shaft binding treat them as
+    positions, not lengths) and bound_callouts (kind
+    ordinate_dimension; reconciliation matches modeled segment
+    boundaries/levels, unmatched positions block precisely).
+    Requires explicit sheet unit: bare ordinate values with no
+    unit evidence stay unclassified/blocking.
+    """
+    if not parsed.get("unit_explicit"):
+        return []
+    try:
+        from app.services.geometry_assignment import (
+            detect_ordinate_chains)
+        chains = detect_ordinate_chains(
+            sheet.get("words") or [],
+            excluded_boxes=sheet.get("excluded_boxes") or [])
+    except Exception as exc:
+        logger.warning("Ordinate chain detection failed: %s", exc)
+        return []
+    if not chains:
+        return []
+    unit = str(parsed.get("unit_used") or "mm")
+    per_unit = 25.4 if unit == "in" else 1.0
+    linear = parsed.setdefault("linear_dims", [])
+    claimed = []  # (text, bbox) of chain labels, for unclass prune
+    summary = []
+    for chain in chains:
+        # View whose extent the chain spans (datum to farthest tick
+        # inside the view's axis range, label row beside it).
+        _view_type = None
+        _max_v = max(p["value"] for p in chain["positions"])
+        _lo = chain["datum_coord_pt"]
+        _hi = _lo + chain["pt_per_unit"] * _max_v
+        _lo, _hi = min(_lo, _hi), max(_lo, _hi)
+        for _v in sheet.get("views") or []:
+            _bb = _v.get("bbox") or []
+            if len(_bb) < 4:
+                continue
+            if chain["axis"] == "H":
+                _ok = (_bb[0] - 0.1 * (_hi - _lo) <= _lo
+                       and _hi <= _bb[2] + 0.1 * (_hi - _lo))
+            else:
+                _ok = (_bb[1] - 0.1 * (_hi - _lo) <= _lo
+                       and _hi <= _bb[3] + 0.1 * (_hi - _lo))
+            if _ok and _v.get("view_type"):
+                _view_type = _v["view_type"]
+                break
+        positions = []
+        for pos in chain["positions"]:
+            claimed.append((pos["text"], pos["bbox"]))
+            if pos["value"] <= 0:
+                continue
+            value_mm = round(pos["value"] * per_unit, 4)
+            positions.append(value_mm)
+            dup = any(
+                str(ld.get("raw_text") or "") == pos["text"]
+                and abs(float(ld.get("value_mm") or 0) - value_mm) <= 0.1
+                and ld.get("bbox") and pos["bbox"]
+                and abs(float(ld["bbox"][0]) - pos["bbox"][0]) <= 3.0
+                and abs(float(ld["bbox"][1]) - pos["bbox"][1]) <= 3.0
+                for ld in linear)
+            if not dup:
+                linear.append({
+                    "raw_text": pos["text"],
+                    "value_raw": pos["value"],
+                    "value_mm": value_mm,
+                    "axis": chain["axis"],
+                    "view_type": _view_type,
+                    "bbox": pos["bbox"],
+                    "source": "ordinate_dimension",
+                    "ordinate_position_mm": value_mm,
+                    "measured_span_pt": round(
+                        abs(chain["pt_per_unit"]) * pos["value"], 3),
+                    "confidence": 0.92,
+                })
+            if not any(b.get("kind") == "ordinate_dimension"
+                       and str(b.get("text") or "") == pos["text"]
+                       and b.get("bbox") == pos["bbox"]
+                       for b in bound_callouts):
+                bound_callouts.append({
+                    "text": pos["text"], "texts": [pos["text"]],
+                    "bbox": pos["bbox"],
+                    "kind": "ordinate_dimension",
+                    "value_mm": value_mm,
+                    "nominal": pos["value"], "unit": unit,
+                    "reason": (
+                        f"Ordinate dimension: position {value_mm:g} "
+                        f"mm from datum 0 along {chain['axis']} "
+                        f"(label coordinate affine in value, "
+                        f"residual {chain['residual_pt']} pt; "
+                        f"binds to the datum chain, role is "
+                        f"position not length)."),
+                })
+        summary.append({"axis": chain["axis"],
+                        "positions_mm": sorted(set(positions)),
+                        "residual_pt": chain["residual_pt"]})
+    if claimed:
+        classified["unclassified_callouts"] = [
+            u for u in classified.get("unclassified_callouts") or []
+            if not any(str(u.get("text") or "").strip() == text
+                       and u.get("bbox") and bbox
+                       and abs(float(u["bbox"][0]) - bbox[0]) <= 3.0
+                       and abs(float(u["bbox"][1]) - bbox[1]) <= 3.0
+                       for text, bbox in claimed)]
+    parsed["ordinate_chains"] = summary
+    # Ordinate label spacing IS drawing scale evidence: label
+    # centres sit on their datum ticks, so pt-per-unit from the
+    # affine fit calibrates mm_per_pt when no arrowhead scale
+    # exists.  An existing calibrated scale is never overridden;
+    # disagreement is recorded for the scale gate to judge.
+    _best = max(chains, key=lambda c: len(c["positions"]))
+    _chain_scale = per_unit / abs(_best["pt_per_unit"])
+    _span_pt = abs(_best["pt_per_unit"]) * max(
+        p["value"] for p in _best["positions"])
+    if parsed.get("scale_calibrated") and parsed.get("mm_per_pt"):
+        _rel = abs(float(parsed["mm_per_pt"]) - _chain_scale) \
+            / _chain_scale
+        parsed["ordinate_scale_rel_diff"] = round(_rel, 5)
+    elif _span_pt > 40.0:
+        parsed["mm_per_pt"] = _chain_scale
+        parsed["scale_calibrated"] = True
+        parsed["scale_residual_rel"] = round(
+            _best["residual_pt"] / _span_pt, 5)
+        parsed["scale_source"] = "ordinate_chain"
+    return summary
+
+
 def reconstruct_cad_vector_pdf(
     pdf_path: Path,
     prep: Dict[str, Any],
@@ -18358,6 +19307,94 @@ def reconstruct_cad_vector_pdf(
     Returns None ONLY when the PDF is NOT a CAD-exported geometric sheet (e.g., simple prose-label
     synthetic PDF with 0 arrowheads and not an assembly) so existing synthetic path runs untouched.
     """
+    # Phase 21: early assembly/weldment routing from extractable
+    # text (BOM table / assembly title + balloons) BEFORE sheet
+    # segmentation and glyph OCR. Dense assembly sheets carry
+    # 3k-18k vector paths; segmenting/OCR-ing them as a single part
+    # cost ~265 s/page and still ended in a breakdown refusal.
+    # Routing first is both the honest verdict and the runtime fix.
+    # Phase 22: outline-text sheets (no extractable text) take the
+    # OCR-word path -- rendered page OCR detections group into
+    # lines and feed the same BOM header/row detection, with a
+    # confidence floor so garbled OCR cannot manufacture a BOM.
+    # Only dense vector sheets qualify (assembly sheets carry
+    # thousands of paths); sparse detail pages skip the OCR cost.
+    try:
+        import fitz as _fitz0
+        from app.services.bom_extraction import (
+            assess_assembly_sheet as _assess_asm,
+            lines_from_ocr_words as _lines_from_ocr,
+            lines_from_words as _lines_from_words)
+        _doc0 = _fitz0.open(str(pdf_path))
+        try:
+            _page0 = _doc0[page_index]
+            _words0 = _page0.get_text("words") or []
+            _n_paths = len(_page0.get_drawings() or [])
+            _pix = None
+            if not _words0 and _n_paths >= 800:
+                _pix = _page0.get_pixmap(
+                    matrix=_fitz0.Matrix(2.0, 2.0))
+        finally:
+            _doc0.close()
+        _asm = _assess_asm(_lines_from_words(_words0)) if _words0 else None
+        if _asm is None and _pix is not None:
+            import tempfile as _tf
+            from pathlib import Path as _Path
+            from app.services.ocr_engine import run_ocr_on_image
+            with _tf.NamedTemporaryFile(
+                    suffix=".png", delete=False) as _fh:
+                _tmp_png = _fh.name
+            try:
+                _pix.save(_tmp_png)
+                _dets = run_ocr_on_image(_Path(_tmp_png),
+                                         fast_mode=True)
+            finally:
+                try:
+                    _Path(_tmp_png).unlink()
+                except OSError:
+                    pass
+            _asm = _assess_asm(_lines_from_ocr(_dets))
+            if _asm is not None:
+                _asm["evidence"] = list(_asm.get("evidence") or []) \
+                    + ["outline-text sheet: BOM from OCR words"]
+    except Exception as exc:
+        logger.warning("Phase 21/22 early assembly routing failed: %s",
+                       exc)
+        _asm = None
+    if _asm is not None:
+        return {
+            "handled": True,
+            "is_assembly": True,
+            "spec": None,
+            "dims": [],
+            "fdg": None,
+            "views_present": [],
+            "view_bounds_map": {},
+            "missing_info": [_asm["question"]],
+            "non_geometric_callouts": [],
+            "unclassified_callouts": [],
+            "bound_callouts": [],
+            "units_converted_from": None,
+            "scale_calibrated": False,
+            "scale_residual_rel": None,
+            "parametric": None,
+            "multipart": None,
+            "selected_variant": selected_variant,
+            "bom_rows": _asm["bom_rows"],
+            "assembly_evidence": _asm["evidence"],
+            "sheet_summary": {
+                "excluded_kinds": [],
+                "arrowheads": 0,
+                "unit_explicit": False,
+                "unit_assumed": False,
+                "page_selected": page_index,
+                "page_scores": [],
+                "bound_callouts": 0,
+                "bound_unmatched": 0,
+                "early_assembly_routing": True,
+                "bom_items": len(_asm["bom_rows"]),
+            },
+        }
     sheet = _segment_pdf_sheet_cached(pdf_path, page_index=page_index)
     # Phase 10: multi-page catalog PDFs — dimension views often live on a
     # later page while page 0 is a cover/overview.  Score every page by
@@ -18431,7 +19468,7 @@ def reconstruct_cad_vector_pdf(
                                          pdf_path=pdf_path, page_index=page_index)
     _correct_raster_variant_linear_dims(parsed, selected_variant,
                                         symbol_values)
-    classified = classify_remaining_callouts(parsed.get("remaining_callouts") or [], sheet.get("excluded_boxes") or [])
+    classified = classify_remaining_callouts(parsed.get("remaining_callouts") or [], sheet.get("excluded_boxes") or [], unit_context=parsed.get("unit_used"))
     # Phase 12 round 2: forward bound callouts (deduped), correct a
     # dual-unit scale consumed from the wrong side, and bind bare
     # numeric dims by explicit unit + common-scale geometry when
@@ -18447,7 +19484,8 @@ def reconstruct_cad_vector_pdf(
                 and isinstance(_b.get("nominal"), (int, float)) \
                 and _b.get("kind") in ("fit_dimension",
                                        "tolerance_dimension",
-                                       "quantity_dimension") \
+                                       "quantity_dimension",
+                                       "explicit_unit_dimension") \
                 and not _b.get("unit"):
             _b["value_mm"] = round(float(_b["nominal"]) * (
                 25.4 if parsed.get("unit_used") == "in" else 1.0), 4)
@@ -18459,6 +19497,8 @@ def reconstruct_cad_vector_pdf(
     parsed["_bound_callouts"] = bound_callouts
     parsed["_thin_segs"] = sheet.get("thin_segs") or []
     dual_unit_correction = _correct_dual_unit_scale(parsed, bound_callouts)
+    _apply_ordinate_chains(sheet, parsed, classified, bound_callouts)
+    parsed["_bound_callouts"] = bound_callouts
     unarrowed_binding = _bind_unarrowed_dimensions(
         sheet, parsed, classified, bound_callouts)
     if unarrowed_binding:
@@ -18502,10 +19542,12 @@ def reconstruct_cad_vector_pdf(
     parametric = None
     multipart = None
     try:
-        from app.services.parametric_table import detect_parametric_sheet, extract_text_elements
+        from app.services.parametric_table import detect_parametric_for_pdf
         from app.services.multipart_sheet import detect_multipart_sheet
-        _els = extract_text_elements(str(pdf_path), page_index=page_index)
-        parametric = detect_parametric_sheet(_els)
+        # Phase 40: vector grid columns + outline-text grid-region OCR.
+        parametric, _els = detect_parametric_for_pdf(
+            str(pdf_path), page_index=page_index,
+            grid_lines=sheet.get("thin_segs") or None)
         _mp = detect_multipart_sheet(_els)
         # Only strong multi-part evidence becomes a clarification question;
         # title-only heuristics on catalog sheets are false positives.

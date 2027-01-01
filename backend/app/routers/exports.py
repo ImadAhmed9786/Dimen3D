@@ -141,6 +141,21 @@ def export_conversion(
             },
         )
 
+    # Phase 16: an unverified placeholder solid never exports, even
+    # if a future verdict path mislabels it.
+    if report.get("preview_is_placeholder"):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "EXPORT_BLOCKED_PLACEHOLDER",
+                "verification_status": v_status,
+                "message": "Export blocked: preview solid is an "
+                           "UNVERIFIED PLACEHOLDER (classification "
+                           "evidence too weak), not the part.",
+                "missing_information": (report.get("missing_information") or [])[:10],
+            },
+        )
+
     unverified_items: list[str] = []
     override_used = False
     override_at = None

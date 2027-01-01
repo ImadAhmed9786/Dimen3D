@@ -74,8 +74,145 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+
+def _resolve_glyph_symbol(name: Any, values: Any) -> Optional[str]:
+    # Phase 38: quantity/diameter/fit/prime/confusable label forms
+    # resolve to the bound row symbol (unique matches only).
+    from app.services.symbol_span_binding import parse_symbol_label
+    parsed = parse_symbol_label(name, values or {})
+    return parsed["symbol"] if parsed else None
+
+
+def _fold_duplicate_symbol_outliers(linear_dims: List[Dict[str, Any]],
+                                    issues: List[str]) -> List[str]:
+    """Phase 31 duplicate-depiction label-span reconciliation.
+
+    Catalog sheets depict the same part twice (two series/families);
+    the same symbol label + value + axis then pairs once correctly
+    (inlier) and once against the other depiction's span (outlier).
+    The inlier pairing proves the feature; the duplicate outlier is
+    a second depiction, not an unidentified feature. Fold only that
+    exact duplicate issue -- distinct labels/values/axes and
+    outliers with no inlier twin keep blocking.
+    """
+    inliers = {(str(d.get("raw_text")), round(float(d["value_mm"]), 3),
+                str(d.get("axis")))
+               for d in linear_dims
+               if not d.get("scale_outlier")
+               and float(d.get("callout_delta_mm") or 0.0)
+               <= float(d.get("crosscheck_tol_mm") or 0.1)}
+    folded = []
+    for d in linear_dims:
+        key = (str(d.get("raw_text")), round(float(d["value_mm"]), 3),
+               str(d.get("axis")))
+        if d.get("scale_outlier") and key in inliers:
+            d["duplicate_depiction"] = True
+            folded.append(d)
+    if not folded:
+        return issues
+    out = []
+    for issue in issues:
+        drop = False
+        for d in folded:
+            if issue.startswith("Label-span mismatch") \
+                    and f"label '{d.get('raw_text')}' = " \
+                    f"{float(d['value_mm']):.2f} mm" in issue \
+                    and f"measures {float(d.get('measured_mm') or 0):.2f} mm" in issue:
+                drop = True
+                break
+        if not drop:
+            out.append(issue)
+    return out
+
 SCALE_CONSISTENCY_MAX_REL = 0.005  # ±0.5% across parsed linear dims
 DIM_CROSSCHECK_TOL_MM = 0.1        # ±0.1 mm parsed value vs measured geometry × scale
+
+def _isolate_depiction_groups(groups, views):
+    """Phase 44 depiction isolation for multi-model datasheet pages.
+
+    Named ortho views merge by type (fragmented clusters of one
+    projection cross-check each other). On a multi-model page two
+    separate depictions share a type (two 'front' drawings of
+    different variants at different scales); merging poisons the
+    median and every label of the smaller depiction becomes a
+    label-span outlier. Split a merged group into per-instance
+    depiction groups ONLY when all of: >=2 view instances, each
+    with >=2 dims, each internally consistent (strict-majority
+    inliers at its own median within the locked +/-0.5% gate),
+    instance medians differing by more than that gate, and view
+    bboxes disjoint (separated depictions, not overlapping
+    fragments of one projection). Anything else keeps the merged
+    group unchanged. Each isolated depiction then calibrates and
+    reconciles label-spans at its own scale; gates unchanged."""
+    out = {}
+    for key, g in groups.items():
+        vt, vi = key
+        if vi is not None or vt not in ("top", "front", "side",
+                                        "section"):
+            out[key] = g
+            continue
+        by_inst = {}
+        for d in g["dims"]:
+            by_inst.setdefault(d.get("view_index"), []).append(d)
+        insts = {k: v for k, v in by_inst.items()
+                 if k is not None and len(v) >= 2}
+        if len(insts) < 2 or sum(len(v) for v in insts.values()) \
+                != len(g["dims"]):
+            out[key] = g
+            continue
+        medians = {}
+        ok = True
+        for k, dims in insts.items():
+            ratios = sorted(d["value_mm"] / d["measured_span_pt"]
+                            for d in dims)
+            med = ratios[len(ratios) // 2] if len(ratios) % 2 else \
+                0.5 * (ratios[len(ratios) // 2 - 1]
+                       + ratios[len(ratios) // 2])
+            inl = sum(1 for d in dims
+                      if abs(d["value_mm"]
+                             - med * d["measured_span_pt"])
+                      <= max(DIM_CROSSCHECK_TOL_MM,
+                             SCALE_CONSISTENCY_MAX_REL
+                             * d["value_mm"]))
+            if inl * 2 <= len(dims):
+                ok = False
+                break
+            medians[k] = med
+        if not ok:
+            out[key] = g
+            continue
+        vals = list(medians.values())
+        if max(vals) / min(vals) - 1.0 <= SCALE_CONSISTENCY_MAX_REL:
+            out[key] = g  # same scale: merging is harmless
+            continue
+        boxes = []
+        for k in insts:
+            bb = (views[k].get("bbox") if 0 <= k < len(views)
+                  else None) or []
+            if len(bb) != 4:
+                boxes = None
+                break
+            boxes.append([float(x) for x in bb])
+        if boxes is None:
+            out[key] = g
+            continue
+        disjoint = all(
+            boxes[a][2] < boxes[b][0] or boxes[b][2] < boxes[a][0]
+            or boxes[a][3] < boxes[b][1] or boxes[b][3] < boxes[a][1]
+            for a in range(len(boxes)) for b in range(a + 1, len(boxes)))
+        if not disjoint:
+            out[key] = g
+            continue
+        for k, dims in insts.items():
+            for d in dims:
+                d["depiction_isolated"] = True
+            out[(vt, k)] = {"view_type": vt, "view_index": k,
+                            "dims": dims,
+                            "area": _view_area(views[k]),
+                            "depiction_isolated": True,
+                            "depiction_scale": medians[k]}
+    return out
+
 
 _NUM_RE = re.compile(r"^(\d+(?:[.,]\d+)?|\.\d+)$")
 _HOLE_CALLOUT_RE = re.compile(
@@ -90,6 +227,17 @@ _RADIUS_RE = re.compile(
     r"(?:\s*(TYP\.?))?(?:\s*(\d+)\s*[x×X])?",
     re.IGNORECASE,
 )
+# Phase 29: catalog/part numbers are never dimensions. A letter +
+# 6+ digit token (R123456789) or a 7+ digit integer cannot be a
+# radius/diameter/linear value (>> plausible maximum); such lines
+# stay in remaining callouts for catalog_meta classification.
+_CATALOG_TOKEN_RE = re.compile(r"\b[A-Za-z]{1,3}\d{6,}\b|\b\d{7,}\b")
+
+
+def _is_catalog_number_text(txt: str) -> bool:
+    return bool(_CATALOG_TOKEN_RE.search(txt or ""))
+
+
 # Dual diameter leader in one string: "6.0mm[Ø0.24in] THRU HOLE",
 # "Ø22.9mm (Ø0.90in) CLEAR APERTURE", "Ø0.24in [6.0mm] THRU".
 _DUAL_DIAM_RE = re.compile(
@@ -312,13 +460,27 @@ def _mark_non_span_labels(callouts: List[Dict[str, Any]],
     Tagged callouts are excluded from linear pairing; surface/thread
     tags carry bound_evidence so they classify downstream instead of
     landing as unclassified numbers."""
+    # Phase 42: prefilter partner candidates once. The inner checks
+    # can only fire for surface-symbol / thread / stock / diameter-
+    # descriptor texts, so scanning every callout pair (quadratic on
+    # dense sheets) is wasted work; candidate order is preserved.
+    _partners = []
+    for _oc in callouts:
+        _ot = str(_oc.get("text") or "").strip()
+        if _SURFACE_MARK_RE.match(_ot) \
+                or _thread_major_mm(_ot) is not None \
+                or re.match(r"^(\d+(?:\.\d+)?|\.\d+)\s*(?:STK|THK|"
+                            r"STOCK|THICK(?:NESS)?)\b", _ot,
+                            re.IGNORECASE) \
+                or _DIAMETER_DESCRIPTOR_RE.match(_ot):
+            _partners.append(_oc)
     for c in callouts:
         txt = str(c.get("text") or "").strip()
         if not _NUM_RE.match(txt) or c.get("dual") is not None:
             continue
         val = _to_float(txt)
         bb = c.get("bbox") or [0, 0, 0, 0]
-        for oc in callouts:
+        for oc in _partners:
             if oc is c:
                 continue
             otxt = str(oc.get("text") or "").strip()
@@ -744,20 +906,30 @@ def _consensus_scale(
             "scale": scale, "inliers": inl,
             "inlier_ids": {id(d) for d in inl},
             "n_independent": _independent(inl),
+            # Phase 42: witnessed-endpoint inliers break ties between
+            # equal-size scale clusters (a coincidental cluster from
+            # cross-paired spans rarely has witness lines at both
+            # tips). Tie-break only; gates unchanged.
+            "n_witnessed": sum(1 for d in inl
+                               if (d.get("witness_tips") or 0) >= 2),
             "residual_rel": resid,
         })
     clusters = [c for c in clusters if c["n_independent"] >= 2
                 and c["residual_rel"] <= SCALE_CONSISTENCY_MAX_REL]
     if not clusters:
         return None
-    clusters.sort(key=lambda c: (-c["n_independent"], -len(c["inliers"]),
+    clusters.sort(key=lambda c: (-c["n_independent"],
+                                 -c.get("n_witnessed", 0),
+                                 -len(c["inliers"]),
                                  c["residual_rel"]))
     best = clusters[0]
     competing = [c for c in clusters[1:]
                  if abs(c["scale"] - best["scale"]) / best["scale"]
                  > SCALE_CONSISTENCY_MAX_REL]
     if competing and competing[0]["n_independent"] \
-            >= best["n_independent"]:
+            >= best["n_independent"] \
+            and competing[0].get("n_witnessed", 0) \
+            >= best.get("n_witnessed", 0):
         return None  # tied scales: ambiguous, do not guess
     best["competing"] = competing
     return best
@@ -2158,6 +2330,15 @@ def parse_vector_pdf_dimensions(
                 (min(_s[1], _s[3]), max(_s[1], _s[3])))
 
     _evidence_segs = _norm_thin_segs(sheet.get("thin_segs")) + page_segs
+    _seg_grid: Dict[Tuple[int, int], List[int]] = {}
+    for _si, _s in enumerate(_evidence_segs):
+        _sl = math.hypot(_s[2] - _s[0], _s[3] - _s[1])
+        _steps = max(1, int(_sl // 20.0) + 1)
+        for _k in range(_steps + 1):
+            _px = _s[0] + (_s[2] - _s[0]) * _k / _steps
+            _py = _s[1] + (_s[3] - _s[1]) * _k / _steps
+            _seg_grid.setdefault(
+                (int(_px // 25.0), int(_py // 25.0)), []).append(_si)
 
     # Dimension-line segment support (Phase 15 round 2): a real arrow
     # pair is joined by its dimension line — thin collinear segments
@@ -2237,6 +2418,65 @@ def parse_vector_pdf_dimensions(
         return min(36.0, 1.1 * uncovered
                    + 22.0 * uncovered / span)
 
+    # Phase 42 witness-line endpoint scoring: a real dimension's
+    # terminators sit on extension (witness) lines running from the
+    # dimensioned feature to the dimension line. The support penalty
+    # above checks the dimension line itself; this checks its two
+    # endpoints. A cross-pair (chain start to overall-dim far arrow,
+    # neighbouring view's arrow) typically has a witness line at at
+    # most one tip. Score-only, never a hard gate, and only when
+    # segment evidence exists at all (same >=30-seg condition as the
+    # support penalty) so sheets without an annotation layer keep
+    # legacy scores. Criteria mirror _trace_extensions: thin segment
+    # perpendicular to the dim axis, collinear with the tip within
+    # 3 pt, tip projection within the segment span +-8 pt.
+    _wit_v: Dict[int, List[Tuple[float, float, float]]] = {}
+    _wit_h: Dict[int, List[Tuple[float, float, float]]] = {}
+    if len(_evidence_segs) >= 30:
+        for _s in _evidence_segs:
+            if math.hypot(_s[2] - _s[0], _s[3] - _s[1]) < 4.0:
+                continue
+            if abs(_s[0] - _s[2]) <= 0.6:  # vertical: witness for H dims
+                _wit_v.setdefault(round(_s[0] / 2.0), []).append(
+                    (_s[0], min(_s[1], _s[3]), max(_s[1], _s[3])))
+            elif abs(_s[1] - _s[3]) <= 0.6:  # horizontal: witness for V
+                _wit_h.setdefault(round(_s[1] / 2.0), []).append(
+                    (_s[1], min(_s[0], _s[2]), max(_s[0], _s[2])))
+    _wit_cache: Dict[Tuple[int, str], bool] = {}
+
+    def _witness_at(idx: int, tip, axis: str) -> bool:
+        if axis not in ("H", "V") or not (_wit_v or _wit_h):
+            return False
+        key = (idx, axis)
+        if key in _wit_cache:
+            return _wit_cache[key]
+        found = False
+        if axis == "H":
+            index, coord, cross = _wit_v, tip[0], tip[1]
+        else:
+            index, coord, cross = _wit_h, tip[1], tip[0]
+        for k in (round(coord / 2.0) - 2, round(coord / 2.0) - 1,
+                  round(coord / 2.0), round(coord / 2.0) + 1,
+                  round(coord / 2.0) + 2):
+            for seg_coord, lo, hi in index.get(k, []):
+                if abs(seg_coord - coord) <= 3.0 \
+                        and lo - 8.0 <= cross <= hi + 8.0:
+                    found = True
+                    break
+            if found:
+                break
+        _wit_cache[key] = found
+        return found
+
+    def _witness_penalty(i, j, ti, tj, axis: str) -> float:
+        if axis not in ("H", "V") or not (_wit_v or _wit_h):
+            return 0.0
+        n = int(_witness_at(i, ti, axis)) + int(_witness_at(j, tj, axis))
+        # Both endpoints witnessed: strong assignment evidence.
+        # Neither: likely a cross-pair. One: neutral (witness lines
+        # are often omitted on one side / hidden under the view).
+        return -6.0 if n == 2 else (8.0 if n == 0 else 0.0)
+
     def _extension_toward_label(axis: str, ti, tj, c) -> bool:
         if axis == "H":
             line_c, tips_c, label_c = ti[1], (ti[0], tj[0]), c["cx"]
@@ -2285,7 +2525,19 @@ def parse_vector_pdf_dimensions(
                 # evidence at BOTH tips (thin segment perpendicular to the
                 # dimension axis crossing near the tip).
                 def _ext_evidence(tip):
-                    for sx1, sy1, sx2, sy2 in _evidence_segs:
+                    # Phase 42: spatial-grid candidates (exact check
+                    # below unchanged). Segments are sampled every
+                    # 20 pt into 25 pt cells; a segment passing
+                    # within 3 pt of the tip has a sample within
+                    # ~13 pt, inside the tip cell +-1.
+                    _cand = set()
+                    _gx, _gy = int(tip[0] // 25.0), int(tip[1] // 25.0)
+                    for _dx in (-1, 0, 1):
+                        for _dy in (-1, 0, 1):
+                            _cand.update(_seg_grid.get(
+                                (_gx + _dx, _gy + _dy), ()))
+                    for _si in _cand:
+                        sx1, sy1, sx2, sy2 = _evidence_segs[_si]
                         sdx, sdy = sx2 - sx1, sy2 - sy1
                         sl = math.hypot(sdx, sdy)
                         if sl < 8.0:
@@ -2331,13 +2583,13 @@ def parse_vector_pdf_dimensions(
                 # labels (D, L, dH7, ØD) to concrete mm values.
                 sym = None
                 if symbol_values:
+                    from app.services.parametric_table import resolve_symbol as _rsym
                     cand = s_clean.lstrip("Øø∅Φφ⌀").strip()
-                    if cand in symbol_values:
-                        sym = cand
-                    else:
+                    sym = _rsym(cand, symbol_values)
+                    if sym is None:
                         m_fit = re.match(r"^([A-Za-z][A-Za-z0-9]?)[A-Za-z]\d{1,2}$", cand)
-                        if m_fit and m_fit.group(1) in symbol_values:
-                            sym = m_fit.group(1)
+                        if m_fit:
+                            sym = _rsym(m_fit.group(1), symbol_values)
                 label_val = None
                 if ci not in label_info and sym is None:
                     m_sn = _SYM_NUM_RE.match(s_clean)
@@ -2376,6 +2628,7 @@ def parse_vector_pdf_dimensions(
                              + (0.0 if is_outward else 3.0) + axis_penalty + rec_penalty
                              + _support_penalty(i, j, ti, tj, span,
                                                 ux, uy, c)
+                             + _witness_penalty(i, j, ti, tj, axis)
                              + 0.03 * span)
                     matched_triples.append((score, span, i, j, axis, ci, span, sym, label_val))
                 elif span <= 50.0 or (_has_ext := _extension_toward_label(axis, ti, tj, c)):
@@ -2394,6 +2647,7 @@ def parse_vector_pdf_dimensions(
                                  + (4.0 if is_outward else 2.0) + axis_penalty + rec_penalty
                                  + _support_penalty(i, j, ti, tj, span,
                                                     ux, uy, c)
+                                 + _witness_penalty(i, j, ti, tj, axis)
                                  + 0.03 * span)
                         matched_triples.append((score, span, i, j, axis, ci, span, sym, label_val))
 
@@ -2429,7 +2683,8 @@ def parse_vector_pdf_dimensions(
         else:
             val_raw = _to_float(c["text"].strip())
             val_mm = round(val_raw * unit_factor, 4)
-        if val_raw > 0.0:
+        if val_raw > 0.0 and val_mm <= 10000.0 and \
+                not _is_catalog_number_text(raw_text):
             v_idx, v_near = _nearest_view(mx, my, views)
             ld_new: Dict[str, Any] = {
                 "value_raw": val_raw,
@@ -2444,6 +2699,11 @@ def parse_vector_pdf_dimensions(
                 "view_index": v_idx,
                 "raw_text": raw_text,
                 "bbox": c["bbox"],
+                # Phase 42: witness-line endpoints (0/1/2) as
+                # assignment evidence for scale-consensus tie-breaks.
+                "witness_tips": (int(_witness_at(i, ti, axis))
+                                 + int(_witness_at(j, tj, axis)))
+                if axis in ("H", "V") else 0,
             }
             if info is not None and info.get("dual") is not None:
                 _d = info["dual"]
@@ -2475,15 +2735,25 @@ def parse_vector_pdf_dimensions(
         if ci in consumed_idxs:
             continue
         txt = c["text"].strip()
+        if _is_catalog_number_text(txt):
+            continue
         # Phase 9: symbol diameter leader (Ød, dH7) bound by variant selection.
         if symbol_values:
+            from app.services.parametric_table import resolve_symbol as _rsym2
             cand = txt.lstrip("Øø∅Φφ⌀").strip()
-            sym = cand if cand in symbol_values else None
+            sym = _rsym2(cand, symbol_values)
+            _fit_sym = None
             if sym is None:
                 m_fit = re.match(r"^([A-Za-z][A-Za-z0-9]?)[A-Za-z]\d{1,2}$", cand)
-                if m_fit and m_fit.group(1) in symbol_values:
-                    sym = m_fit.group(1)
-            if sym is not None and ("Ø" in txt or "ø" in txt or "⌀" in txt or re.search(r"[A-Za-z]\d{1,2}$", cand)):
+                if m_fit:
+                    _fit_sym = _rsym2(m_fit.group(1), symbol_values)
+                    sym = _fit_sym
+            # Phase 31: an exact bound symbol (A1, W2, K2) is a plain
+            # axial/linear label, never a diameter leader -- the fit
+            # pattern [A-Za-z]\d$ matches the symbol itself. Diameter
+            # only on an explicit Ø or a fit suffix on a shorter base
+            # symbol (dH7 -> d).
+            if sym is not None and ("Ø" in txt or "ø" in txt or "⌀" in txt or "φ" in txt or "Φ" in txt or _fit_sym is not None):
                 leader_callouts.append({
                     "kind": "diameter",
                     "quantity": 1,
@@ -2913,6 +3183,34 @@ def parse_vector_pdf_dimensions(
                 _doc.close()
                 glyph_labels = _res.get("labels") or []
                 _dual_bound_spans: set = set()
+                # Phase 38: symbol-span arbitration.  An unbound
+                # glyph label whose OCR candidates include bound
+                # variant symbols binds when exactly one symbol's
+                # row value fits the measured span at a scale
+                # corroborated by >=2 bound dims / >=3 glyph spans
+                # within the locked +/-0.5% gate.  Ambiguous or
+                # uncorroborated spans keep their clarification.
+                _arb38: Dict[str, Any] = {}
+                if symbol_values:
+                    try:
+                        from app.services.symbol_span_binding import (
+                            arbitrate_glyph_spans as _arb_fn38)
+                        _known38 = [
+                            float(_ld38["value_mm"])
+                            / float(_ld38["measured_span_pt"])
+                            for _ld38 in linear_dims
+                            if float(_ld38.get("measured_span_pt")
+                                     or 0) > 3.0
+                            and float(_ld38.get("value_mm") or 0) > 0]
+                        _arb38 = _arb_fn38(
+                            [l for l in glyph_labels
+                             if l.get("status") != "bound"],
+                            symbol_values, known_scales=_known38)
+                    except Exception as _exc38:
+                        logger.warning(
+                            "Phase 38 glyph arbitration failed: %s",
+                            _exc38)
+                        _arb38 = {}
                 for _lab in glyph_labels:
                     # Phase 12: a stacked dual-unit glyph label OCRs as two
                     # rival candidates ("8.0mm" vs "0.31in") and stays
@@ -2921,6 +3219,16 @@ def parse_vector_pdf_dimensions(
                     # within printed rounding), bind ONE dim; a misread
                     # side fails the ratio and the clarification stands.
                     _gdual = None
+                    _bind38 = _arb38.get(str(_lab.get("span_id")))
+                    if _lab.get("status") != "bound" and _bind38:
+                        _lab = dict(_lab)
+                        _lab["status"] = "bound"
+                        _lab["symbol"] = _bind38["symbol"]
+                        _lab["value"] = None
+                        _lab["raw_text"] = _bind38["symbol"]
+                        _lab["confidence"] = _bind38["confidence"]
+                        _lab["span_arbitration"] = _bind38
+                        _dual_bound_spans.add(_lab.get("span_id"))
                     if _lab.get("status") != "bound" and uc is not None:
                         _cands = [cd for cd in (_lab.get("candidates") or [])
                                   if float(cd.get("confidence") or 0) >= 0.85]
@@ -2967,7 +3275,8 @@ def parse_vector_pdf_dimensions(
                             if _lab_unit else unit_factor
                         _dim_unit = _lab_unit or unit_used
                         _val_raw, _val_mm = float(_val), round(float(_val) * _factor, 4)
-                    elif _sym and symbol_values and _sym in symbol_values:
+                    elif _sym and symbol_values and _resolve_glyph_symbol(_sym, symbol_values):
+                        _sym = _resolve_glyph_symbol(_sym, symbol_values)
                         _val_raw = float(symbol_values[_sym])
                         _val_mm = round(_val_raw, 4)  # variant values already mm
                     else:
@@ -2992,6 +3301,9 @@ def parse_vector_pdf_dimensions(
                         "source": "glyph_ocr",
                         "ocr_confidence": _lab.get("confidence"),
                     }
+                    if _lab.get("span_arbitration"):
+                        _gld["span_arbitration"] = _lab[
+                            "span_arbitration"]
                     if _gdual is not None:
                         _gld["dual"] = True
                         _gld["secondary_value"] = float(_gdual["secondary_value"])
@@ -3001,8 +3313,9 @@ def parse_vector_pdf_dimensions(
                 for _cl in _res.get("clarifications") or []:
                     if _cl.get("span_id") in _dual_bound_spans:
                         continue
-                    issues.append(
-                        "Glyph dimension label unreadable: " + str(_cl.get("question") or _cl.get("reason")))
+                    _q31 = str(_cl.get("question") or _cl.get("reason"))
+                    issues.append(_q31 if _q31.startswith("Span is labeled")
+                                  else "Glyph dimension label unreadable: " + _q31)
         except Exception as exc:
             logger.warning("Phase 11 glyph OCR failed: %s", exc)
 
@@ -3215,6 +3528,10 @@ def parse_vector_pdf_dimensions(
             vi = ld.get("view_index")
             g["area"] = max(g.get("area", 0.0),
                             _view_area(views[vi]) if vi is not None and vi < len(views) else 0.0)
+
+        # Phase 44: isolate separate depictions sharing a view
+        # type before any median/consensus/outlier judgement.
+        groups = _isolate_depiction_groups(groups, views)
 
         def _group_median(g: Dict[str, Any]) -> float:
             return float(np.median([d["value_mm"] / d["measured_span_pt"] for d in g["dims"]]))
@@ -4196,6 +4513,8 @@ def parse_vector_pdf_dimensions(
                 issues.append(
                     f"Dimension-line scale residual {max_rel * 100.0:.2f}% exceeds ±0.5% tolerance."
                 )
+
+    issues[:] = _fold_duplicate_symbol_outliers(linear_dims, issues)
 
     # Systematic label-span offset diagnostic: >=3 outliers sharing
     # the same signed delta (label - measured) within 0.06 mm is not

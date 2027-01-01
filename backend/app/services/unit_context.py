@@ -60,6 +60,7 @@ _CAPS = {
     "thread": 1.6,
     "tolerance_block": 0.8,
     "standalone_token": 0.3,
+    "decimal_comma": 1.8,
     "standard_reference": 0.3,
     "value_range": 0.25,
 }
@@ -350,7 +351,7 @@ def _dual_primary(a_s: str, a_unit: Optional[str],
 
 _DIM_TOKEN_RE = re.compile(
     r"^\s*(?P<qty>\d+\s*[xX×]\s*)?(?P<br1>[\[\(])?\s*(?P<sym>[Ø⌀∅Rr]\s*)?"
-    r"(?P<br2>[\[\(])?\s*(?P<num>\d+(?:\.\d+)?|\.\d+)"
+    r"(?P<br2>[\[\(])?\s*(?P<num>\d+(?:[.,]\d+)?|\.\d+)"
     r"\s*(?P<unit>mm|millimetres?|millimeters?|inch(?:es)?|in\.?|\")?"
     r"\s*(?P<brc>[\]\)])?\s*$",
     re.I,
@@ -368,6 +369,15 @@ def parse_dimension_token(text: Any) -> Optional[Dict[str, Any]]:
     if not m:
         return None
     num_s = m.group("num")
+    if "," in num_s:
+        # Decimal comma (European drafting: [139,7] = 139.7).
+        # A comma followed by exactly three digits after a
+        # non-zero integer part is ambiguous with a thousands
+        # separator (1,000) and never parses as a dimension.
+        _int, _frac = num_s.split(",", 1)
+        if len(_frac) == 3 and _int not in ("0", "00"):
+            return None
+        num_s = _int + "." + _frac
     qty = None
     if m.group("qty"):
         qty = int(re.match(r"\d+", m.group("qty")).group(0))  # type: ignore[union-attr]
@@ -441,9 +451,9 @@ def validate_dual_pair(a_text: Any, b_text: Any,
 
 _DUAL_STRING_RE = re.compile(
     r"^\s*(?P<qty>\d+\s*[xX×]\s*)?(?P<sym>[Ø⌀∅Rr]\s*)?"
-    r"(?P<a>\d+(?:\.\d+)?|\.\d+)\s*(?P<au>mm|inch(?:es)?|in\.?|\")?"
-    r"\s*(?:[\[\(]\s*(?P<bsym>[Ø⌀∅]\s*)?(?P<b>\d+(?:\.\d+)?|\.\d+)\s*(?P<bu>mm|inch(?:es)?|in\.?|\")?\s*[\]\)]"
-    r"|(?P<b2>\d+(?:\.\d+)?|\.\d+)\s*(?P<bu2>mm|inch(?:es)?|in\.?|\"))\s*$",
+    r"(?P<a>\d+(?:[.,]\d+)?|\.\d+)\s*(?P<au>mm|inch(?:es)?|in\.?|\")?"
+    r"\s*(?:[\[\(]\s*(?P<bsym>[Ø⌀∅]\s*)?(?P<b>\d+(?:[.,]\d+)?|\.\d+)\s*(?P<bu>mm|inch(?:es)?|in\.?|\")?\s*[\]\)]"
+    r"|(?P<b2>\d+(?:[.,]\d+)?|\.\d+)\s*(?P<bu2>mm|inch(?:es)?|in\.?|\"))\s*$",
     re.I,
 )
 
@@ -718,6 +728,17 @@ def detect_unit_context(texts: Any = None, dims: Any = None) -> Dict[str, Any]:
         _mask_alt, rest, flags=re.I)
     rest = re.sub(r"\[[^\]]{0,32}\]", _mask_alt, rest)
     rest = re.sub(r"\([^)]{0,32}\)", _mask_alt, rest)
+
+    # 2d. Decimal-comma dimension labels (120,6 / 9,3 / \u00d812,5)
+    #     are a metric drafting convention; inch sheets print a
+    #     decimal point. Two or more such labels are strong mm
+    #     evidence (a lone comma could be a list separator).
+    _comma_labels = re.findall(
+        r"(?<![\d.,])\d+,\d{1,3}(?![\d.,])", rest)
+    if len(_comma_labels) >= 2:
+        for _lab in _comma_labels[:6]:
+            ev.add("decimal_comma", "mm", 0.6, _lab,
+                   "decimal-comma dimension label (metric convention)")
 
     # 3. Unit suffixes on values.
     for m in _SUFFIX_MM_RE.finditer(rest):

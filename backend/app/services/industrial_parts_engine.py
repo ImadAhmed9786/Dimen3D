@@ -621,3 +621,187 @@ def build_sheet_side_frame(
     if length >= 600:
         return build_main_frame_gabled(length, width, height, plate_t, cut_w=cut_w, cut_h=cut_h, bore_d=bore_d)
     return build_swing_frame_exact(length, width, height, plate_t)
+
+
+def tapered_bushing_params(
+    bore_d: float,
+    od_large_d: float,
+    length: float,
+    taper_rate: float,
+    large_end: str = "start",
+) -> dict:
+    """End diameters/angle for a tapered bushing barrel.
+
+    ``taper_rate`` is diameter change per axial length (mm/mm,
+    e.g. 1.6783 in/ft = 0.13986).  Large-end diameter is the
+    dimensioned OD; the small end follows from rate x length.
+    """
+    if bore_d <= 0 or od_large_d <= bore_d or length <= 0 \
+            or taper_rate < 0:
+        raise ValueError("invalid tapered bushing parameters")
+    od_small_d = od_large_d - taper_rate * length
+    if od_small_d <= bore_d + 1.0:
+        raise ValueError(
+            "taper consumes the wall: small-end OD "
+            f"{od_small_d:g} <= bore {bore_d:g}")
+    if large_end not in ("start", "end"):
+        raise ValueError("large_end must be 'start' or 'end'")
+    d_start = od_large_d if large_end == "start" else od_small_d
+    d_end = od_small_d if large_end == "start" else od_large_d
+    return {
+        "bore_diameter_mm": round(bore_d, 3),
+        "diameter_start_mm": round(d_start, 3),
+        "diameter_end_mm": round(d_end, 3),
+        "length_mm": round(length, 3),
+        "taper_rate": round(taper_rate, 6),
+        "taper_angle_deg": round(
+            2.0 * math.degrees(math.atan(taper_rate / 2.0)), 4),
+        "large_end": large_end,
+    }
+
+
+def build_tapered_split_bushing_spec(
+    bore_d: float,
+    od_large_d: float,
+    length: float,
+    taper_rate: float,
+    large_end: str = "start",
+    keyway_width: float = 0.0,
+    keyway_depth: float = 0.0,
+    keyway_angle_deg: float = 90.0,
+    split_width: float = 0.0,
+    split_angle_deg: float = -90.0,
+    screw_holes: Sequence[Tuple[float, float, float]] = (),
+    flange_d: float = 0.0,
+    flange_t: float = 0.0,
+):
+    """Parametric spec + FDG features for a tapered split bushing.
+
+    Axis X, axial from the start face.  Screw holes are axial
+    through holes ``(diameter, centre_radius, angle_deg)`` in the
+    flange (or barrel wall when no flange).  Every parameter must
+    be caller-evidenced (callout/depiction); this builder invents
+    nothing — missing split/screw/keyway values simply omit those
+    features and their callouts keep blocking upstream.
+    """
+    from app.schemas import ParametricModelSpec
+    from app.services.vector_pdf_reconstructor import (
+        hub_keyway_top_radius)
+
+    p = tapered_bushing_params(bore_d, od_large_d, length,
+                               taper_rate, large_end)
+    segs = []
+    barrel_lo = flange_t if flange_d > od_large_d and flange_t > 0 \
+        else 0.0
+    if barrel_lo > 0:
+        segs.append({"x0": 0.0, "x1": round(flange_t, 3),
+                     "r_out": round(flange_d / 2.0, 3),
+                     "r_in": round(bore_d / 2.0, 3)})
+    # Barrel taper spans the full length; with a flange the barrel
+    # segment starts after it at the interpolated diameter.
+    def _od_at(x):
+        return p["diameter_start_mm"] + (
+            p["diameter_end_mm"] - p["diameter_start_mm"]) * x / length
+    segs.append({
+        "x0": round(barrel_lo, 3), "x1": round(length, 3),
+        "r_out": round(max(_od_at(barrel_lo), _od_at(length)) / 2.0, 3),
+        "r_out0": round(_od_at(barrel_lo) / 2.0, 3),
+        "r_out1": round(_od_at(length) / 2.0, 3),
+        "r_in": round(bore_d / 2.0, 3)})
+    fg: dict = {"source": "tapered_split_bushing",
+                "revolve_axis": "X", "revolve_segments": segs}
+    features: List[dict] = [{
+        "id": "tapered_barrel", "feature_type": "tapered_outer",
+        "position_mm": [0.0, 0.0, 0.0],
+        "orientation": [1.0, 0.0, 0.0],
+        "source_view": "front",
+        "explicit_or_inferred": "explicit",
+        "params": dict(p),
+        "note": (f"Tapered barrel Ø{p['diameter_start_mm']:g}→"
+                 f"Ø{p['diameter_end_mm']:g} mm over "
+                 f"{length:g} mm (rate {taper_rate:.5f} mm/mm, "
+                 f"included angle {p['taper_angle_deg']:g}°), "
+                 f"bore Ø{bore_d:g} mm.")},
+        {"id": "central_bore", "feature_type": "central_bore",
+         "position_mm": [0.0, 0.0, 0.0],
+         "orientation": [1.0, 0.0, 0.0], "source_view": "front",
+         "explicit_or_inferred": "explicit",
+         "params": {"diameter_mm": round(bore_d, 3),
+                    "depth_mm": round(length, 3)}}]
+    if keyway_width > 0 and keyway_depth > 0:
+        top = hub_keyway_top_radius(bore_d, keyway_width,
+                                    keyway_depth, "chord")
+        fg["hub_keyway_cuts"] = [{
+            "width_mm": keyway_width, "depth_mm": keyway_depth,
+            "depth_convention": "chord",
+            "top_radius_mm": round(top, 3),
+            "bore_diameter_mm": bore_d,
+            "t_mm": round(top + bore_d / 2.0, 3),
+            "axial_lo_mm": 0.0, "axial_hi_mm": length,
+            "angle_deg": keyway_angle_deg}]
+        a = math.radians(keyway_angle_deg)
+        r_mid = (bore_d / 2.0 + top) / 2.0
+        features.append({
+            "id": "keyway_1", "feature_type": "hub_keyway",
+            "position_mm": [0.0, round(r_mid * math.cos(a), 3),
+                            round(r_mid * math.sin(a), 3)],
+            "orientation": [1.0, 0.0, 0.0], "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"width_mm": keyway_width,
+                       "depth_mm": keyway_depth,
+                       "top_radius_mm": round(top, 3),
+                       "angle_deg": keyway_angle_deg}})
+    if split_width > 0:
+        fg["split_slot_cuts"] = [{
+            "width_mm": split_width,
+            "bore_diameter_mm": bore_d,
+            "outer_radius_mm": round(od_large_d / 2.0, 3),
+            "axial_lo_mm": 0.0, "axial_hi_mm": length,
+            "angle_deg": split_angle_deg}]
+        a = math.radians(split_angle_deg)
+        r_mid = (bore_d / 2.0 + od_large_d / 2.0) / 2.0
+        features.append({
+            "id": "split_slot_1", "feature_type": "split_slot",
+            "position_mm": [0.0, round(r_mid * math.cos(a), 3),
+                            round(r_mid * math.sin(a), 3)],
+            "orientation": [1.0, 0.0, 0.0], "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"width_mm": split_width,
+                       "angle_deg": split_angle_deg}})
+    ops = []
+    for i, (dia, centre_r, ang_deg) in enumerate(screw_holes):
+        a = math.radians(ang_deg)
+        y, z = centre_r * math.cos(a), centre_r * math.sin(a)
+        ops.append({
+            "id": f"screw_hole_{i + 1}",
+            "name": f"Screw hole Ø{dia:g} mm",
+            "op_type": "extrude_cut",
+            "sketch_plane": {"kind": "face", "plane": "YZ",
+                             "offset": 0.0,
+                             "origin": [-length / 2.0 - 1.0, 0, 0],
+                             "normal": [1, 0, 0],
+                             "x_dir": [0, 1, 0]},
+            "entities": [{"id": f"screw_hole_{i + 1}_c",
+                          "kind": "circle", "cx": round(y, 3),
+                          "cy": round(z, 3), "r": round(dia / 2.0, 3)}],
+            "constraints": [],
+            "params": {"depth": round(length + 2.0, 3),
+                       "direction": "+", "both": False}})
+        features.append({
+            "id": f"screw_hole_{i + 1}",
+            "feature_type": "through_hole",
+            "position_mm": [0.0, round(y, 3), round(z, 3)],
+            "orientation": [1.0, 0.0, 0.0], "source_view": "front",
+            "explicit_or_inferred": "explicit",
+            "params": {"diameter_mm": dia,
+                       "depth_mm": round(length, 3)}})
+    env_d = max(od_large_d, flange_d)
+    spec = ParametricModelSpec(
+        part_type="multiview_feature_graph",
+        part_name=(f"Tapered split bushing Ø{bore_d:g} bore, "
+                   f"Ø{od_large_d:g} large end x {length:g} mm"),
+        units="mm", length=length, width=env_d, height=env_d,
+        outer_diameter=env_d, inner_diameter=bore_d,
+        hole_pattern_type="none", hole_pattern_count=0,
+        operations=ops, feature_graph=fg)
+    return spec, features

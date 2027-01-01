@@ -184,6 +184,193 @@ def _build_multiview_feature_graph(spec: ParametricModelSpec, feature_log: List[
                     "status": "ok",
                 })
 
+                # Phase 23: bound parallel keyways (width/length/
+                # depth/position/end shape all callout-bound by
+                # the shaft binder).  Slot cut on +Y in the Z-axis
+                # frame (axial z centred, lo face at -L/2), then
+                # rotated with the part frame.  Rounded ends are
+                # end-mill semicircles (centres inset width/2);
+                # square/open ends are proven shapes, not defaults.
+                for kw_idx, kw in enumerate(
+                        fg.get("keyway_cuts") or []):
+                    kw_w = float(kw["width_mm"])
+                    kw_d = float(kw["depth_mm"])
+                    kw_r = float(kw["host_diameter_mm"]) / 2.0
+                    kw_lo = float(kw["axial_lo_mm"]) - axial_len / 2.0
+                    kw_hi = float(kw["axial_hi_mm"]) - axial_len / 2.0
+                    kw_end = str(kw.get("end_type") or "square")
+                    y0 = kw_r - kw_d
+                    y1 = kw_r + 2.0
+                    z0, z1 = kw_lo, kw_hi
+                    if kw_end.startswith("open"):
+                        if kw_lo <= -axial_len / 2.0 + 0.11:
+                            z0 -= 2.0
+                        if kw_hi >= axial_len / 2.0 - 0.11:
+                            z1 += 2.0
+                    cut = bd.Box(
+                        kw_w, y1 - y0, z1 - z0,
+                        align=(bd.Align.CENTER, bd.Align.MIN,
+                               bd.Align.MIN)).moved(
+                        bd.Location((0.0, y0, z0)))
+                    cyl_centres = []
+                    if kw_end in ("rounded", "open_rounded"):
+                        # Capsule profile: box spans centre-to-
+                        # centre only; semicircles close the ends.
+                        if kw_lo > -axial_len / 2.0 + 0.11:
+                            cyl_centres.append(kw_lo + kw_w / 2.0)
+                            z0 = kw_lo + kw_w / 2.0
+                        if kw_hi < axial_len / 2.0 - 0.11:
+                            cyl_centres.append(kw_hi - kw_w / 2.0)
+                            z1 = kw_hi - kw_w / 2.0
+                        cut = bd.Box(
+                            kw_w, y1 - y0, max(z1 - z0, 0.01),
+                            align=(bd.Align.CENTER, bd.Align.MIN,
+                                   bd.Align.MIN)).moved(
+                            bd.Location((0.0, y0, z0)))
+                    for zc in cyl_centres:
+                        cyl = bd.Cylinder(
+                            radius=kw_w / 2.0, height=y1 - y0).rotate(
+                            bd.Axis.X, 90.0).moved(
+                            bd.Location((0.0, (y0 + y1) / 2.0, zc)))
+                        cut = _as_single_solid(cut + cyl)
+                    if rev_axis == "X":
+                        cut = cut.rotate(bd.Axis.Y, 90.0)
+                    elif rev_axis != "Z":
+                        cut = cut.rotate(bd.Axis.X, -90.0)
+                    part = _as_single_solid(part - cut)
+                    feature_log.append({
+                        "id": f"mv_keyway_{kw_idx}",
+                        "name": (f"Keyway {kw_w:g}×"
+                                 f"{float(kw['length_mm']):g} depth "
+                                 f"{kw_d:g} ({kw_end}) in "
+                                 f"Ø{2 * kw_r:g} step"),
+                        "type": "keyway",
+                        "parameters": {
+                            "width_mm": kw_w,
+                            "length_mm": float(kw["length_mm"]),
+                            "depth_mm": kw_d,
+                            "end_type": kw_end},
+                        "status": "ok",
+                    })
+
+                # Phase 27: hub keyway / split-slot box cuts and
+                # radial (setscrew) hole cuts on the revolve.
+                # angle_deg is in the radial plane: 0 = +Y (axis X,
+                # CCW toward +Z), +X (axis Z, toward +Y), +X
+                # (axis Y, toward +Z).  Axial positions are from
+                # the revolve start face; the solid is centred.
+                def _radial_box(axial_lo, axial_hi, width,
+                                r_lo, r_hi, angle_deg):
+                    a_c = 0.5 * (axial_lo + axial_hi) - axial_len / 2.0
+                    a_len = max(axial_hi - axial_lo, 0.01)
+                    r_c = 0.5 * (r_lo + r_hi)
+                    r_h = max(r_hi - r_lo, 0.01)
+                    if rev_axis == "X":
+                        cut = bd.Box(a_len, width, r_h).moved(
+                            bd.Location((a_c, 0.0, r_c)))
+                        return cut.rotate(bd.Axis.X, angle_deg - 90.0)
+                    if rev_axis == "Z":
+                        cut = bd.Box(width, r_h, a_len).moved(
+                            bd.Location((0.0, r_c, a_c)))
+                        return cut.rotate(bd.Axis.Z, angle_deg - 90.0)
+                    cut = bd.Box(r_h, a_len, width).moved(
+                        bd.Location((r_c, a_c, 0.0)))
+                    return cut.rotate(bd.Axis.Y, -angle_deg)
+
+                for hk_idx, hk in enumerate(
+                        fg.get("hub_keyway_cuts") or []):
+                    bore_r = float(hk["bore_diameter_mm"]) / 2.0
+                    top_r = float(hk["top_radius_mm"])
+                    lo = float(hk["axial_lo_mm"])
+                    hi = float(hk["axial_hi_mm"])
+                    # Open at a part end face when the extent
+                    # reaches it; closed ends stay exact.
+                    lo_c = lo - 2.0 if lo <= 0.11 else lo
+                    hi_c = hi + 2.0 if hi >= axial_len - 0.11 else hi
+                    cut = _radial_box(
+                        lo_c, hi_c, float(hk["width_mm"]),
+                        bore_r - 1.0, top_r,
+                        float((hk.get("angle_deg") if hk.get("angle_deg") is not None else 90.0)))
+                    part = _as_single_solid(part - cut)
+                    feature_log.append({
+                        "id": f"mv_hub_keyway_{hk_idx}",
+                        "name": (f"Hub keyway "
+                                 f"{float(hk['width_mm']):g} wide, "
+                                 f"floor radius {top_r:g} mm "
+                                 f"({hk.get('depth_convention', '')} "
+                                 "depth convention)"),
+                        "type": "keyway",
+                        "parameters": {
+                            "width_mm": float(hk["width_mm"]),
+                            "depth_mm": float(hk["depth_mm"]),
+                            "top_radius_mm": top_r,
+                            "angle_deg": float(
+                                (hk.get("angle_deg") if hk.get("angle_deg") is not None else 90.0))},
+                        "status": "ok",
+                    })
+                for sp_idx, sp in enumerate(
+                        fg.get("split_slot_cuts") or []):
+                    bore_r = float(sp["bore_diameter_mm"]) / 2.0
+                    lo = float(sp.get("axial_lo_mm") or 0.0)
+                    hi = float(sp.get("axial_hi_mm") or axial_len)
+                    cut = _radial_box(
+                        lo - 2.0 if lo <= 0.11 else lo,
+                        hi + 2.0 if hi >= axial_len - 0.11 else hi,
+                        float(sp["width_mm"]), bore_r - 1.0,
+                        float(sp["outer_radius_mm"]) + 2.0,
+                        float((sp.get("angle_deg") if sp.get("angle_deg") is not None else 90.0)))
+                    part = _as_single_solid(part - cut)
+                    feature_log.append({
+                        "id": f"mv_split_slot_{sp_idx}",
+                        "name": (f"Split slot "
+                                 f"{float(sp['width_mm']):g} wide"),
+                        "type": "split_slot",
+                        "parameters": {
+                            "width_mm": float(sp["width_mm"]),
+                            "angle_deg": float(
+                                (sp.get("angle_deg") if sp.get("angle_deg") is not None else 90.0))},
+                        "status": "ok",
+                    })
+                for rh_idx, rh in enumerate(
+                        fg.get("radial_hole_cuts") or []):
+                    bore_r = float(rh["bore_diameter_mm"]) / 2.0
+                    out_r = float(rh["outer_radius_mm"])
+                    ang = float((rh.get("angle_deg") if rh.get("angle_deg") is not None else 90.0))
+                    a_c = float(rh["axial_mm"]) - axial_len / 2.0
+                    r_lo, r_hi = bore_r - 1.0, out_r + 2.0
+                    r_c = 0.5 * (r_lo + r_hi)
+                    cyl = bd.Cylinder(
+                        radius=float(rh["diameter_mm"]) / 2.0,
+                        height=r_hi - r_lo)
+                    if rev_axis == "X":
+                        cyl = cyl.moved(bd.Location((a_c, 0.0, r_c)))
+                        cyl = cyl.rotate(bd.Axis.X, ang - 90.0)
+                    elif rev_axis == "Z":
+                        cyl = cyl.rotate(bd.Axis.X, -90.0).moved(
+                            bd.Location((0.0, r_c, a_c)))
+                        cyl = cyl.rotate(bd.Axis.Z, ang - 90.0)
+                    else:
+                        cyl = cyl.rotate(bd.Axis.Y, 90.0).moved(
+                            bd.Location((r_c, a_c, 0.0)))
+                        cyl = cyl.rotate(bd.Axis.Y, -ang)
+                    part = _as_single_solid(part - cyl)
+                    feature_log.append({
+                        "id": f"mv_radial_hole_{rh_idx}",
+                        "name": (f"{rh.get('kind', 'Radial')} hole "
+                                 f"Ø{float(rh['diameter_mm']):g} mm "
+                                 f"at axial "
+                                 f"{float(rh['axial_mm']):g} mm, "
+                                 f"{ang:g}°"),
+                        "type": "setscrew_hole"
+                        if rh.get("kind") == "setscrew"
+                        else "radial_hole",
+                        "parameters": {
+                            "diameter_mm": float(rh["diameter_mm"]),
+                            "axial_mm": float(rh["axial_mm"]),
+                            "angle_deg": ang},
+                        "status": "ok",
+                    })
+
     if part is None and isinstance(fg.get("base_box"), dict):
         # Explicit prismatic base member (e.g. gusset-bracket base leg);
         # remaining members/holes arrive as spec.operations.  Size is
@@ -963,11 +1150,29 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
             cx = (max(xs) + min(xs)) / 2.0
             cy = (max(ys) + min(ys)) / 2.0
             outer_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in poly_pts]
-            with bd.BuildPart() as bp_prof:
-                with bd.BuildSketch(prof_bd_plane):
-                    bd.Polygon(*outer_scaled, align=None)
-                bd.extrude(amount=depth)
-            part = bp_prof.part
+            _profile_failed = False
+            try:
+                with bd.BuildPart() as bp_prof:
+                    with bd.BuildSketch(prof_bd_plane):
+                        bd.Polygon(*outer_scaled, align=None)
+                    bd.extrude(amount=depth)
+                part = bp_prof.part
+            except Exception as exc:
+                # Degenerate/self-intersecting extracted silhouette:
+                # never crash the conversion.  Placeholder box, flagged
+                # fallback so VERIFIED stays blocked.
+                logger.warning("Profile polygon extrude failed: %s", exc)
+                part = bd.Box(L, W, H)
+                _profile_failed = True
+                feature_log.append({
+                    "id": "profile_polygon_failed",
+                    "name": "Profile polygon invalid — placeholder block",
+                    "type": "extrude",
+                    "parameters": {"length": L, "width": W, "height": H},
+                    "status": "fallback",
+                    "fallback_used": True,
+                    "note": f"Silhouette polygon rejected by CAD kernel: {exc}",
+                })
             if profile_plane in ("XY", "YZ"):
                 # Plate planes are centred on the normal axis (XZ keeps
                 # its legacy Y in [-depth, 0] front-profile frame).
@@ -1027,11 +1232,13 @@ def build_solid_part(spec: ParametricModelSpec) -> Tuple[Any, List[Dict[str, Any
                 "type": "extrude",
                 "parameters": {"width": target_w, "depth": depth, "vertices": len(outer_scaled),
                                "profile_plane": profile_plane},
-                "status": "ok",
+                "status": "fallback" if _profile_failed else "ok",
+                **({"fallback_used": True} if _profile_failed else {}),
             })
             # Cut detected inner holes/slots (through the extrusion axis)
             holes_cut = 0
-            for idx_h, h_pts in enumerate(spec.profile_holes):
+            for idx_h, h_pts in enumerate(
+                    [] if _profile_failed else spec.profile_holes):
                 if len(h_pts) < 3:
                     continue
                 h_scaled = [((float(p[0]) - cx) * scale, (float(p[1]) - cy) * scale) for p in h_pts]

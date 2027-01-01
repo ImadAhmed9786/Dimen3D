@@ -1038,8 +1038,47 @@ def _measured_spans(views: List[Dict[str, Any]],
                             "levels": [round(a, 3), round(b_, 3)]})
     arrows = [a for a in (arrowheads or [])
               if isinstance(a, dict) and a.get("tip") and a.get("dir")]
-    for i, a in enumerate(arrows):
-        for b_ in arrows[i + 1:]:
+    # Phase 42: bucket arrowheads by cross-track coordinate so dense
+    # sheets do not pay O(A^2). A qualifying pair has cross-track
+    # <=2.5 pt; for an H-dominant arrow (|dir_x|>=0.85) that bounds
+    # |dy|<=2.5/0.85<3 pt, so 3 pt y-buckets +-1 contain every
+    # possible partner (symmetrically x-buckets for V-dominant).
+    # Diagonal arrows pair against all. The exact dot/span/cross
+    # checks below are unchanged, and pairs are replayed in original
+    # (i, j) order.
+    def _arrow_bucket(a):
+        try:
+            _dx, _dy = float(a["dir"][0]), float(a["dir"][1])
+            _tx, _ty = float(a["tip"][0]), float(a["tip"][1])
+        except (TypeError, ValueError, IndexError):
+            return None
+        if abs(_dx) >= 0.85:
+            return ("H", int(_ty // 3.0))
+        if abs(_dy) >= 0.85:
+            return ("V", int(_tx // 3.0))
+        return ("D", 0)
+    _buckets: Dict[Any, List[int]] = {}
+    for _i, _a in enumerate(arrows):
+        _bk = _arrow_bucket(_a)
+        if _bk is not None:
+            _buckets.setdefault(_bk, []).append(_i)
+    _pair_idxs = set()
+    for _i, _a in enumerate(arrows):
+        _bk = _arrow_bucket(_a)
+        if _bk is None:
+            continue
+        _cands = list(_buckets.get(("D", 0), []))
+        if _bk[0] == "D":
+            _cands = list(range(len(arrows)))
+        else:
+            for _off in (-1, 0, 1):
+                _cands += _buckets.get((_bk[0], _bk[1] + _off), [])
+        for _j in _cands:
+            if _j > _i:
+                _pair_idxs.add((_i, _j))
+    for i, j in sorted(_pair_idxs):
+        a, b_ = arrows[i], arrows[j]
+        if True:
             try:
                 dot = (float(a["dir"][0]) * float(b_["dir"][0])
                        + float(a["dir"][1]) * float(b_["dir"][1]))
@@ -1098,15 +1137,72 @@ def calibrate_dual_unit_scale(
         # values print to 0.1 mm / 0.01 in) for small values.
         return max(_SCALE_GATE_REL, 0.06 / v)
 
+    # Phase 42 dense-sheet speed: the legacy seed loop was
+    # O(seeds x values x spans) with seeds = values x spans, i.e.
+    # quartic on vector-heavy sheets (a 962 s sheet profiled inside
+    # this loop). Exact-preserving reductions only:
+    #  * duplicate spans (same length/kind/view/axis) are one piece of
+    #    evidence for scoring; keep the first occurrence.
+    #  * for a seed scale, a value v can only match spans in the
+    #    bisect window [v(1-tol)/seed, v(1+tol)/seed] -- the same
+    #    candidate set the full scan tested, replayed in original
+    #    span order so tie-breaking is unchanged.
+    #  * if seeds x values still exceeds the work budget, thin seeds
+    #    to a 0.1%-spaced subset. Thinning can only miss a consensus
+    #    (honest calibrated=False / NEEDS), never loosen the +-0.5%
+    #    residual/extent gates applied to any scale it does return.
+    _seen_span = set()
+    _dedup_spans = []
+    for s in spans:
+        _k = (round(s["span"], 3), s["kind"], s.get("view_type"),
+              s.get("axis"))
+        if _k in _seen_span:
+            continue
+        _seen_span.add(_k)
+        _dedup_spans.append(s)
+    spans = _dedup_spans
+    result["n_spans_deduped"] = len(spans)
+    import bisect as _bisect
+    import os as _os
+    import time as _time
+    _order = sorted(range(len(spans)), key=lambda _i: spans[_i]["span"])
+    _sorted_spans = [spans[_i]["span"] for _i in _order]
     seeds = sorted({round(v / s["span"], 6)
                     for v in values for s in spans if s["span"] >= 3.0})
+    _budget = int(_os.environ.get("DIMEN3D_DUAL_SEED_BUDGET", "4000000"))
+    if len(seeds) * max(1, len(values)) > _budget and seeds:
+        _thinned = [seeds[0]]
+        for _sd in seeds[1:]:
+            if _sd > _thinned[-1] * 1.001:
+                _thinned.append(_sd)
+        result["seed_thinned"] = {"from": len(seeds), "to": len(_thinned)}
+        seeds = _thinned
+    _deadline_s = float(_os.environ.get(
+        "DIMEN3D_DUAL_SCALE_BUDGET_S", "120"))
+    _t0 = _time.monotonic()
     scored = []
-    for seed in seeds:
+    for _seed_i, seed in enumerate(seeds):
+        if _seed_i and _seed_i % 8192 == 0 \
+                and _time.monotonic() - _t0 > _deadline_s:
+            result["reason"] = (
+                f"dense sheet: dual-unit scale consensus exceeded "
+                f"{_deadline_s:g}s work budget after {_seed_i}/"
+                f"{len(seeds)} candidate scales ({len(spans)} measured "
+                f"spans, {len(values)} values) — scale not calibrated, "
+                f"clarification required rather than a guessed scale")
+            result["budget_exceeded"] = True
+            return result
         best_per_value: Dict[float, Dict[str, Any]] = {}
         for v in values:
-            for s in spans:
+            _tol_v = _tol(v)
+            _lo = _bisect.bisect_left(
+                _sorted_spans, v * (1.0 - _tol_v) / seed)
+            _hi = _bisect.bisect_right(
+                _sorted_spans, v * (1.0 + _tol_v) / seed)
+            for _oi in sorted(_order[_lo:_hi]):
+                s = spans[_oi]
                 err = abs(v - seed * s["span"]) / v
-                if err <= _tol(v):
+                if err <= _tol_v:
                     cur = best_per_value.get(v)
                     cand = {**s, "value_mm": v, "rel_err": err,
                             "span": round(s["span"], 3)}
@@ -2520,22 +2616,32 @@ def _infer_parameters(
         width = round(float(bbox["height"]), 2)
         bbox_seeded.add("width")
 
+    # Phase 16: ranked-unknown seeding is a display guess, not evidence.
+    # The 2nd-largest unknown is routinely a hole-spacing dimension
+    # (e.g. 28 mm spacing seeded as width on a 34x21 housing), so any
+    # width/height that came only from rank order — not an explicit
+    # kind, envelope tag, or vector bbox — is an assumed default and
+    # must block as "seeded for display only" downstream.
+    seeded_unknown = set()
     if length is None and len(unknowns_sorted) >= 1:
         length = unknowns_sorted[0]
+        seeded_unknown.add("length")
     if width is None and len(unknowns_sorted) >= 2:
         width = unknowns_sorted[1]
+        seeded_unknown.add("width")
     if height is None and len(unknowns_sorted) >= 3 and unknowns_sorted[2] <= (length or 100) * 0.6:
         height = unknowns_sorted[2]
+        seeded_unknown.add("height")
 
     # Envelope roles whose pairing evidence was examined and rejected are
     # assumed defaults even when a display seed exists: downstream scale
     # calibration must never run on a mismatched envelope/view pairing (the
-    # 93-98% sx/sy residual failure mode). Roles with no pairing evidence
-    # either way keep their seed (missing_info still blocks the verdict).
+    # 93-98% sx/sy residual failure mode).
     rejected_roles = set(envelope.get("rejected_roles") or [])
     for role, val in (("length", length), ("width", width), ("height", height)):
         if (val and env_tags[role] is None and role not in bbox_seeded
-                and (role == "length" or role in rejected_roles)):
+                and (role == "length" or role in rejected_roles
+                     or role in seeded_unknown)):
             assumed_defaults.append(role)
 
     if not (length and length > 0):
